@@ -504,7 +504,7 @@ def _build_bilingual_docx_from_source(
             or [0]
         )
     ]
-    if translated_path:
+    if translated_path and os.path.exists(translated_path):
         translation_lookup = _docx_translation_lookup(source_document, Document(translated_path))
     else:
         targets = [str(item.get("target") or "") for item in pairs or []]

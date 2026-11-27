@@ -261,6 +261,38 @@ class TranslationBilingualExportTest(unittest.TestCase):
         self.assertEqual([cell.text for cell in nested_left.rows[0].cells], ["表头甲", "表头乙"])
         self.assertEqual([cell.text for cell in nested_right.rows[0].cells], ["Header A", "Header B"])
 
+    def test_missing_translated_file_keeps_source_formatting(self):
+        source_path = Path(tempfile.mkdtemp()) / "source.docx"
+        missing_translated_path = source_path.with_name("missing_en.docx")
+        self.assertFalse(missing_translated_path.exists())
+
+        source = Document()
+        source.add_heading("产品概述", level=1)
+        source.add_paragraph("正文内容")
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename=missing_translated_path.name,
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [
+            {"source": "产品概述", "target": "Product overview"},
+            {"source": "正文内容", "target": "Body text"},
+        ]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), str(missing_translated_path), pairs
+        )
+
+        exported = Document(BytesIO(content))
+        export_table = exported.tables[0]
+        heading_cell = export_table.rows[1].cells[0].paragraphs[0]
+        self.assertEqual(heading_cell.text, "产品概述")
+        self.assertEqual(heading_cell.style.name, "Heading 1")
+        self.assertEqual(export_table.rows[1].cells[1].paragraphs[0].text, "Product overview")
+        self.assertEqual(export_table.rows[2].cells[1].paragraphs[0].text, "Body text")
+
     def test_exported_docx_identifiers_are_unique(self):
         source_path = Path(tempfile.mkdtemp()) / "ids.docx"
         translated_path = source_path.with_name("ids_en.docx")
