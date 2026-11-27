@@ -502,6 +502,16 @@ export const translationAPI = {
     }
   }),
   downloadTranslatedDoc: (id, filename) => downloadBlob(`/translation/download/${id}`, filename),
+  downloadBilingualDoc: (id, filename) => downloadBlob(`/translation/docs/${id}/export/bilingual`, filename),
+  downloadBilingualText: (data, filename) => {
+    return instance.post('/translation/export/bilingual', data, {
+      responseType: 'blob',
+      transformResponse: [(payload) => payload]
+    }).then((response) => {
+      triggerBlobDownload(response.data, filename)
+      return response
+    })
+  },
   previewTranslatedDoc: (id) => instance.get(`/translation/docs/${id}/preview`),
   previewTranslatedDocRaw: (id) => instance.get(`/translation/docs/${id}/raw`, { responseType: 'blob' }),
   getDoc: (id) => instance.get(`/translation/docs/${id}`),

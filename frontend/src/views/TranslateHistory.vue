@@ -50,7 +50,7 @@
               {{ formatDateTime(row.created_at) }}
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="280" fixed="right" align="center">
+          <el-table-column label="操作" width="400" fixed="right" align="center">
             <template #default="{ row }">
               <el-button size="small" @click="handlePreview(row)">
                 <el-icon><View /></el-icon>
@@ -59,6 +59,10 @@
               <el-button size="small" @click="handleDownload(row)">
                 <el-icon><Download /></el-icon>
                 下载
+              </el-button>
+              <el-button size="small" :disabled="!row.bilingual_available" :loading="exportingId === row.id" @click="handleBilingualDownload(row)">
+                <el-icon><Document /></el-icon>
+                双语对照
               </el-button>
               <el-button size="small" type="danger" @click="handleDelete(row)">
                 <el-icon><Delete /></el-icon>
@@ -76,13 +80,14 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Download, View, Delete } from '@element-plus/icons-vue'
+import { Download, View, Delete, Document } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
 
 const router = useRouter()
 const documents = ref([])
 const selectedIds = ref([])
 const loading = ref(false)
+const exportingId = ref(null)
 
 function handleSelectionChange(selection) {
   selectedIds.value = selection.map(row => row.id)
@@ -159,6 +164,20 @@ async function handleDownload(doc) {
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')
     ElMessage.error(message)
+  }
+}
+
+async function handleBilingualDownload(doc) {
+  exportingId.value = doc.id
+  try {
+    const baseName = String(doc.filename || doc.translated_filename || 'document').replace(/\.[^.]+$/, '')
+    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_双语对照.docx`)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingId.value = null
   }
 }
 

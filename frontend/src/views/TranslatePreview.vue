@@ -26,6 +26,14 @@
             <el-icon><Download /></el-icon>
             下载文档
           </el-button>
+          <el-button
+            :disabled="preview.bilingual_available === false"
+            :loading="exportingBilingual"
+            @click="handleBilingualDownload"
+          >
+            <el-icon><Document /></el-icon>
+            导出双语对照
+          </el-button>
         </div>
       </div>
 
@@ -61,6 +69,7 @@ const loading = ref(true)
 const error = ref('')
 const preview = ref({})
 const objectUrl = ref('')
+const exportingBilingual = ref(false)
 
 function goBack() {
   router.push({ name: 'TranslateHistory' })
@@ -107,6 +116,22 @@ async function handleDownload() {
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')
     ElMessage.error(message)
+  }
+}
+
+async function handleBilingualDownload() {
+  const id = route.params.id
+  if (!id) return
+  exportingBilingual.value = true
+  try {
+    const baseName = String(preview.value.filename || preview.value.translated_filename || 'document').replace(/\.[^.]+$/, '')
+    await translationAPI.downloadBilingualDoc(id, `${baseName}_双语对照.docx`)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingBilingual.value = false
   }
 }
 

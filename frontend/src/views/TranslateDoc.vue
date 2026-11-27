@@ -149,6 +149,10 @@
                       <el-icon><Download /></el-icon>
                       下载
                     </el-button>
+                    <el-button :loading="exportingJobKey === job.jobKey" @click="downloadBilingualFile(job)">
+                      <el-icon><Document /></el-icon>
+                      双语对照
+                    </el-button>
                   </template>
                 </el-result>
               </div>
@@ -181,7 +185,7 @@
 <script setup>
 import { ref, onMounted, computed, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
-import { UploadFilled, Switch, FolderOpened, Download, Sort, Delete } from '@element-plus/icons-vue'
+import { UploadFilled, Switch, FolderOpened, Download, Document, Sort, Delete } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, knowledgeAPI, translationAPI, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_BATCH_EVENT, TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
@@ -220,6 +224,7 @@ const memoryFileIds = ref([])
 const memoryLibraryFiles = ref([])
 const memoryLibraryLoading = ref(false)
 const translationJobs = ref([])
+const exportingJobKey = ref('')
 const pollingTimers = new Map()
 const hasActiveJobs = computed(() => translationJobs.value.some(job => job.status === 'submitting' || job.status === 'processing'))
 const canClearTranslation = computed(() => (
@@ -615,6 +620,21 @@ function downloadTranslatedFile(job) {
       const message = await getBlobErrorMessage(error, '下载译文失败')
       ElMessage.error(message)
     })
+}
+
+async function downloadBilingualFile(job) {
+  if (!job?.doc_id) return
+  exportingJobKey.value = job.jobKey
+  try {
+    const baseName = String(job.original_filename || job.translated_filename || 'document').replace(/\.[^.]+$/, '')
+    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_双语对照.docx`)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingJobKey.value = ''
+  }
 }
 
 async function openTranslatedPreview(job) {

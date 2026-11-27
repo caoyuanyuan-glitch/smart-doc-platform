@@ -42,6 +42,14 @@ class TranslationResponse(BaseModel):
     memory_matches: List[MemoryMatchDetail] = []
 
 
+class BilingualExportRequest(BaseModel):
+    source_text: str
+    translated_text: str
+    source_lang: str = "auto"
+    target_lang: str = "en"
+    filename: str = "text"
+
+
 class MemoryEntry(BaseModel):
     source_text: str
     translated_text: str
@@ -87,6 +95,7 @@ class TranslationDocOut(BaseModel):
     translated_filename: str = ""
     file_size: int = 0
     duration_ms: int = 0
+    bilingual_available: bool = False
     created_at: Optional[datetime] = None
 
     class Config:

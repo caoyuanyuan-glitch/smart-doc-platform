@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
@@ -22,12 +22,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from functools import lru_cache
+from itertools import zip_longest
+from urllib.parse import quote
 
 from app.api.auth import get_current_active_user, require_admin
 from app.database import get_db, SessionLocal
 from app.schemas.translation import (
     TranslationRequest,
     TranslationResponse,
+    BilingualExportRequest,
     MemoryMatchDetail,
     MemoryEntry,
     MemoryEntryOut,
@@ -66,6 +69,7 @@ _memory_file_cache_lock = threading.Lock()
 _translation_stats_cache = {}
 _translation_stats_cache_lock = threading.Lock()
 CANCELED_TRANSLATION_PREFIX = "CANCELED:"
+BILINGUAL_PAIRS_TEXT_LIMIT = 2_000_000
 
 
 def _translation_task_timeout_seconds() -> int:
@@ -189,6 +193,147 @@ def _read_translation_file_preview(doc: TranslationDoc) -> str:
             return str(doc.translated_preview or "")
 
 
+def _dump_bilingual_pairs(pairs) -> str:
+    """Store paragraph-level source/target pairs for bilingual export."""
+    cleaned = []
+    for source, target in pairs or []:
+        source_text = str(source or "").strip()
+        target_text = str(target or "").strip()
+        if not source_text and not target_text:
+            continue
+        cleaned.append({"source": source_text, "target": target_text})
+    if not cleaned:
+        return ""
+    payload = json.dumps(cleaned, ensure_ascii=False)
+    if len(payload) <= BILINGUAL_PAIRS_TEXT_LIMIT:
+        return payload
+
+    # Oversized documents keep as many aligned paragraphs as the storage budget allows.
+    trimmed = []
+    budget = BILINGUAL_PAIRS_TEXT_LIMIT
+    for item in cleaned:
+        cost = len(json.dumps(item, ensure_ascii=False)) + 2
+        if cost > budget:
+            break
+        trimmed.append(item)
+        budget -= cost
+    return json.dumps(trimmed, ensure_ascii=False)
+
+
+def _load_bilingual_pairs(doc: TranslationDoc) -> list[dict]:
+    raw = str(getattr(doc, "bilingual_pairs", "") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, list):
+            pairs = []
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                source_text = str(item.get("source") or "").strip()
+                target_text = str(item.get("target") or "").strip()
+                if source_text or target_text:
+                    pairs.append({"source": source_text, "target": target_text})
+            if pairs:
+                return pairs
+
+    # Legacy rows only keep 8000-character previews; split them paragraph by paragraph.
+    original = str(getattr(doc, "original_content", "") or "").strip()
+    translated = str(getattr(doc, "translated_content", "") or "").strip()
+    if not original and not translated:
+        return []
+    original_parts = [part.strip() for part in original.split("\n\n") if part.strip()]
+    translated_parts = [part.strip() for part in translated.split("\n\n") if part.strip()]
+    if len(original_parts) == len(translated_parts) and original_parts:
+        return [{"source": s, "target": t} for s, t in zip(original_parts, translated_parts)]
+    return [{"source": original, "target": translated}]
+
+
+_LANGUAGE_DISPLAY_NAMES = {
+    "zh": "中文",
+    "en": "英文",
+    "ja": "日文",
+    "ko": "韩文",
+    "fr": "法文",
+    "de": "德文",
+    "es": "西班牙文",
+    "ru": "俄文",
+}
+
+
+def _language_display_name(code: str) -> str:
+    normalized = str(code or "").strip().lower()
+    if normalized in {"", "auto"}:
+        return "原文"
+    return _LANGUAGE_DISPLAY_NAMES.get(normalized, normalized.upper() or "原文")
+
+
+def _build_bilingual_docx(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes, str]:
+    """Render a two-column source/target comparison document."""
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.shared import Cm, Pt
+
+    document = Document()
+    normal_style = document.styles["Normal"]
+    normal_style.font.name = "微软雅黑"
+    normal_style.font.size = Pt(10)
+    normal_style.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "微软雅黑")
+
+    section = document.sections[0]
+    section.orientation = WD_ORIENT.LANDSCAPE
+    section.page_width, section.page_height = section.page_height, section.page_width
+    section.left_margin = section.right_margin = Cm(1.8)
+
+    title = document.add_heading("双语对照", level=1)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    meta = document.add_paragraph()
+    meta.add_run("原文件：").bold = True
+    meta.add_run(str(doc.filename or "-"))
+    meta.add_run("    翻译方向：").bold = True
+    meta.add_run(f"{_language_display_name(doc.source_lang)} → {_language_display_name(doc.target_lang)}")
+
+    table = document.add_table(rows=1, cols=2)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    header_cells = table.rows[0].cells
+    header_cells[0].text = f"原文（{_language_display_name(doc.source_lang)}）"
+    header_cells[1].text = f"译文（{_language_display_name(doc.target_lang)}）"
+    for cell in header_cells:
+        for paragraph in cell.paragraphs:
+            for run in paragraph.runs:
+                run.bold = True
+
+    for item in pairs or [{"source": "", "target": ""}]:
+        row_cells = table.add_row().cells
+        row_cells[0].text = item.get("source") or ""
+        row_cells[1].text = item.get("target") or ""
+        for cell in row_cells:
+            for paragraph in cell.paragraphs:
+                for run in paragraph.runs:
+                    run.font.size = Pt(10)
+
+    usable_width = section.page_width - section.left_margin - section.right_margin
+    column_width = int(usable_width / 2)
+    for row in table.rows:
+        for cell in row.cells:
+            cell.width = column_width
+
+    out_buf = io.BytesIO()
+    document.save(out_buf)
+    out_buf.seek(0)
+    raw_name = os.path.basename(str(doc.filename or doc.translated_filename or "bilingual"))
+    base_name = os.path.splitext(raw_name)[0] or "bilingual"
+    return out_buf.read(), f"{base_name}_双语对照.docx"
+
+
 def _translation_doc_file_type(doc: TranslationDoc) -> str:
     file_type = str(doc.file_type or "").replace(".", "").strip().lower()
     if file_type:
@@ -217,6 +362,7 @@ def _build_translation_preview_payload(doc: TranslationDoc) -> dict:
         "content": "",
         "type": "text",
         "file_path": "",
+        "bilingual_available": bool(doc.bilingual_available),
     }
     if file_type in {"png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"} and output_path and os.path.exists(output_path):
         payload["type"] = "image"
@@ -4765,6 +4911,9 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
 
         original_content = "\n\n".join(all_original_parts)
         translated_content = "\n\n".join(all_translated_parts)
+        bilingual_pairs = _dump_bilingual_pairs(
+            (orig, trans) for orig, trans in zip_longest(all_original_parts, all_translated_parts, fillvalue="")
+        )
         _set_translation_progress("saving", 95)
 
         doc = db.query(TranslationDoc).filter(TranslationDoc.id == doc_id).first()
@@ -4773,6 +4922,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             doc.translated_filename = output_filename
             doc.original_content = original_content[:8000]
             doc.translated_content = translated_content[:8000]
+            doc.bilingual_pairs = bilingual_pairs
             doc.original_preview = original_content[:500] + "..." if len(original_content) > 500 else original_content
             doc.translated_preview = translated_content[:500] + "..." if len(translated_content) > 500 else translated_content
             total_chars = len(original_content)
@@ -4884,6 +5034,7 @@ async def translate_text(
         model=req.model,
         original_content=req.content[:8000],
         translated_content=translated[:8000],
+        bilingual_pairs=_dump_bilingual_pairs([(req.content, translated)]),
         source_char_count=source_char_count,
         ai_char_count=usage_stats["ai_char_count"],
         memory_char_count=usage_stats["memory_char_count"],
@@ -5181,6 +5332,53 @@ async def download_translated_file(
         )
 
     raise HTTPException(status_code=404, detail="文件不存在")
+
+
+@router.get("/docs/{doc_id}/export/bilingual")
+async def export_bilingual_document(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserOut = Depends(get_current_active_user),
+):
+    doc = _require_translation_doc_access(db, doc_id, current_user)
+    if not _is_completed_translation_filename(str(doc.translated_filename or "")):
+        raise HTTPException(status_code=404, detail="翻译尚未完成或失败")
+
+    pairs = _load_bilingual_pairs(doc)
+    if not pairs:
+        raise HTTPException(status_code=404, detail="暂无可导出的双语对照内容")
+
+    content, filename = _build_bilingual_docx(doc, pairs)
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers=headers,
+    )
+
+
+@router.post("/export/bilingual")
+async def export_bilingual_text(
+    req: BilingualExportRequest,
+    _: UserOut = Depends(get_current_active_user),
+):
+    source_text = str(req.source_text or "").strip()
+    translated_text = str(req.translated_text or "").strip()
+    if not source_text and not translated_text:
+        raise HTTPException(status_code=400, detail="原文和译文不能为空")
+
+    doc = TranslationDoc(
+        filename=req.filename or "text",
+        source_lang=req.source_lang,
+        target_lang=req.target_lang,
+    )
+    content, filename = _build_bilingual_docx(doc, [{"source": source_text, "target": translated_text}])
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers=headers,
+    )
 
 
 @router.get("/docs/{doc_id}/preview")

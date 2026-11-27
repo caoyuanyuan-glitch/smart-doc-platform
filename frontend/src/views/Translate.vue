@@ -197,6 +197,10 @@
                 <el-icon><Download /></el-icon>
                 下载译文
               </el-button>
+              <el-button size="small" :loading="exportingBilingual" @click="downloadBilingualResult">
+                <el-icon><Document /></el-icon>
+                导出双语对照
+              </el-button>
             </div>
             <p class="memory-write-hint">写入记忆库会追加到【知识库管理】>【资源库】>【记忆库】下当前选中的 Excel 文件。</p>
             <p v-if="writableMemoryLibraryFiles.length === 0" class="memory-write-warning">当前路径下还没有可写入的 Excel 记忆库文件。</p>
@@ -212,7 +216,7 @@
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Switch, Document, CopyDocument, Download, EditPen, Check, Close, Plus, Sort, Delete } from '@element-plus/icons-vue'
-import { knowledgeAPI, translationAPI, getAPIErrorMessage, getKnowledgeLoadErrorMessage } from '@/api'
+import { knowledgeAPI, translationAPI, getAPIErrorMessage, getBlobErrorMessage, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
 import {
@@ -253,6 +257,7 @@ const ocrRecognizing = ref(false)
 const result = ref(null)
 const editingResult = ref(false)
 const translatedDraft = ref('')
+const exportingBilingual = ref(false)
 const writingMemory = ref(false)
 const writableMemoryFileTypes = ['xlsx', 'xlsm', 'xltx', 'xltm']
 
@@ -653,6 +658,31 @@ function downloadResult() {
     a.download = `translation_${Date.now()}.txt`
     a.click()
     URL.revokeObjectURL(url)
+  }
+}
+
+async function downloadBilingualResult() {
+  const originalText = String(result.value?.original || '').trim()
+  const translatedText = String(currentTranslatedText.value || '').trim()
+  if (!originalText && !translatedText) {
+    ElMessage.warning('当前没有可导出的内容')
+    return
+  }
+  exportingBilingual.value = true
+  try {
+    await translationAPI.downloadBilingualText({
+      source_text: originalText,
+      translated_text: translatedText,
+      source_lang: sourceLang.value,
+      target_lang: targetLang.value,
+      filename: 'text'
+    }, `translate_${Date.now()}_双语对照.docx`)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingBilingual.value = false
   }
 }
 </script>
