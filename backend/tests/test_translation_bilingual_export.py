@@ -1,5 +1,7 @@
 import json
+import re
 import sys
+import tempfile
 import unittest
 import zipfile
 from io import BytesIO
@@ -8,6 +10,9 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt, RGBColor
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -173,6 +178,129 @@ class TranslationBilingualExportTest(unittest.TestCase):
             json.loads(payload),
             [{"source": "原文", "target": "target"}, {"source": "", "target": "Tail"}],
         )
+
+    def test_source_formatting_is_preserved_in_docx_export(self):
+        source_path = Path(tempfile.mkdtemp()) / "source.docx"
+        translated_path = source_path.with_name("translated.docx")
+
+        source = Document()
+        source.add_heading("1 产品概述", level=1)
+        paragraph = source.add_paragraph()
+        bold_run = paragraph.add_run("加粗标题：")
+        bold_run.bold = True
+        bold_run.font.size = Pt(14)
+        body_run = paragraph.add_run("普通正文 ABC-123。")
+        body_run.font.size = Pt(10)
+        body_run.font.color.rgb = RGBColor(0x33, 0x66, 0x99)
+        aligned = source.add_paragraph("居中段落")
+        aligned.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        table = source.add_table(rows=1, cols=2)
+        table.style = "Table Grid"
+        table.rows[0].cells[0].text = "表头甲"
+        table.rows[0].cells[1].text = "表头乙"
+        source.save(source_path)
+
+        translated = Document(str(source_path))
+        replacements = {
+            "1 产品概述": "1 Overview",
+            "加粗标题：普通正文 ABC-123。": "Bold title: body text ABC-123.",
+            "居中段落": "Centered paragraph",
+            "表头甲": "Header A",
+            "表头乙": "Header B",
+        }
+        for para in translated.paragraphs:
+            if para.text in replacements and para.runs:
+                para.runs[0].text = replacements[para.text]
+                for run in para.runs[1:]:
+                    run.text = ""
+        for table_item in translated.tables:
+            for row in table_item.rows:
+                for cell in row.cells:
+                    if cell.text in replacements:
+                        for para in cell.paragraphs:
+                            if para.runs:
+                                para.runs[0].text = replacements[cell.text]
+                                for run in para.runs[1:]:
+                                    run.text = ""
+                            else:
+                                para.text = replacements[cell.text]
+        translated.save(translated_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename=translated_path.name,
+            source_lang="zh",
+            target_lang="en",
+        )
+        content, filename = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), str(translated_path)
+        )
+        self.assertTrue(filename.endswith("_双语对照.docx"))
+
+        exported = Document(BytesIO(content))
+        export_table = exported.tables[0]
+        self.assertEqual(len(export_table.columns), 2)
+
+        heading = export_table.rows[1].cells[0].paragraphs[0]
+        self.assertEqual(heading.text, "1 产品概述")
+        self.assertEqual(heading.style.name, "Heading 1")
+        self.assertEqual(export_table.rows[1].cells[1].paragraphs[0].text, "1 Overview")
+
+        left_paragraph = export_table.rows[2].cells[0].paragraphs[0]
+        runs = left_paragraph.runs
+        self.assertTrue(runs[0].bold)
+        self.assertEqual(runs[0].font.size, Pt(14))
+        self.assertEqual(runs[1].font.size, Pt(10))
+        self.assertEqual(str(runs[1].font.color.rgb), "336699")
+
+        self.assertEqual(export_table.rows[3].cells[0].paragraphs[0].alignment, WD_ALIGN_PARAGRAPH.CENTER)
+        self.assertEqual(str(export_table.rows[2].cells[1].paragraphs[0].text), "Bold title: body text ABC-123.")
+
+        nested_left = export_table.rows[4].cells[0].tables[0]
+        nested_right = export_table.rows[4].cells[1].tables[0]
+        self.assertEqual([cell.text for cell in nested_left.rows[0].cells], ["表头甲", "表头乙"])
+        self.assertEqual([cell.text for cell in nested_right.rows[0].cells], ["Header A", "Header B"])
+
+    def test_exported_docx_identifiers_are_unique(self):
+        source_path = Path(tempfile.mkdtemp()) / "ids.docx"
+        translated_path = source_path.with_name("ids_en.docx")
+
+        source = Document()
+        source.add_heading("标题", level=1)
+        for index in range(3):
+            source.add_paragraph(f"正文段落 {index}")
+        source.save(source_path)
+
+        translated = Document(str(source_path))
+        for paragraph in translated.paragraphs:
+            if paragraph.runs:
+                paragraph.runs[0].text = f"EN {paragraph.text}"
+                for run in paragraph.runs[1:]:
+                    run.text = ""
+        translated.save(translated_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename=translated_path.name,
+            source_lang="zh",
+            target_lang="en",
+        )
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), str(translated_path)
+        )
+
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            document_xml = archive.read("word/document.xml").decode("utf-8")
+        drawing_ids = re.findall(r'<wp:docPr id="(\d+)"', document_xml)
+        self.assertEqual(len(drawing_ids), len(set(drawing_ids)))
+
+        exported = Document(BytesIO(content))
+        texts = [
+            paragraph.text
+            for row in exported.tables[0].rows
+            for paragraph in row.cells[0].paragraphs
+        ]
+        self.assertEqual(texts[:4], ["原文（中文）", "标题", "正文段落 0", "正文段落 1"])
 
 
 if __name__ == "__main__":

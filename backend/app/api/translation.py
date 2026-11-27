@@ -9,11 +9,12 @@ import shutil
 from pathlib import Path
 import csv
 import json
+import logging
 import zipfile
 import tempfile
 import sys
 import threading
-from copy import copy
+from copy import copy, deepcopy
 import xml.etree.ElementTree as ET
 import lxml.etree as ET_LXML
 import re
@@ -70,6 +71,7 @@ _translation_stats_cache = {}
 _translation_stats_cache_lock = threading.Lock()
 CANCELED_TRANSLATION_PREFIX = "CANCELED:"
 BILINGUAL_PAIRS_TEXT_LIMIT = 2_000_000
+logger = logging.getLogger(__name__)
 
 
 def _translation_task_timeout_seconds() -> int:
@@ -329,9 +331,259 @@ def _build_bilingual_docx(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes
     out_buf = io.BytesIO()
     document.save(out_buf)
     out_buf.seek(0)
+    return out_buf.read(), _bilingual_output_filename(doc)
+
+
+def _bilingual_output_filename(doc: TranslationDoc) -> str:
     raw_name = os.path.basename(str(doc.filename or doc.translated_filename or "bilingual"))
     base_name = os.path.splitext(raw_name)[0] or "bilingual"
-    return out_buf.read(), f"{base_name}_双语对照.docx"
+    return f"{base_name}_双语对照.docx"
+
+
+def _translation_source_path(doc: TranslationDoc) -> str:
+    """Return the uploaded source file path when it is still on disk."""
+    filename = str(doc.filename or "").strip()
+    if not filename:
+        return ""
+    source_path = os.path.join(UPLOAD_DIR, filename)
+    return source_path if os.path.exists(source_path) else ""
+
+
+_WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_DOCX_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_DOCX_BODY_BLOCK_TAGS = {f"{_WORD_NS}p", f"{_WORD_NS}tbl", f"{_WORD_NS}sdt"}
+
+
+def _docx_element_text(element) -> str:
+    return "".join(node.text or "" for node in element.iter(f"{_WORD_NS}t")).strip()
+
+
+def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
+    """Replace paragraph text while keeping the original run formatting."""
+    text_nodes = list(paragraph.iter(f"{_WORD_NS}t"))
+    if not text_nodes:
+        return
+    text = str(translated or "")
+    if not text:
+        for node in text_nodes:
+            node.text = ""
+        return
+
+    weights = [len(node.text or "") for node in text_nodes]
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        weights = [1] * len(text_nodes)
+        total_weight = len(text_nodes)
+
+    assigned = 0
+    for index, node in enumerate(text_nodes):
+        if index == len(text_nodes) - 1:
+            chunk = text[assigned:]
+        else:
+            take = int(len(text) * weights[index] / total_weight)
+            chunk = text[assigned:assigned + take]
+        node.text = chunk
+        node.set(_DOCX_XML_SPACE, "preserve")
+        assigned += len(chunk)
+
+
+def _replace_cell_block(cell, block_element):
+    """Put a cloned body block inside a table cell."""
+    cell_element = cell._tc
+    for child in list(cell_element):
+        if child.tag == f"{_WORD_NS}p":
+            cell_element.remove(child)
+    cell_element.append(block_element)
+    if cell_element[-1].tag != f"{_WORD_NS}p":
+        # Word requires a paragraph as the final block inside a table cell.
+        cell_element.append(cell_element.makeelement(f"{_WORD_NS}p", {}))
+
+
+_DOCX_TABLE_WIDTH_TAGS = (f"{_WORD_NS}tblW", f"{_WORD_NS}gridCol", f"{_WORD_NS}tcW")
+_DOCX_DRAWING_EXTENT_TAGS = ("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}extent",)
+
+
+def _fit_docx_block_to_width(element, max_width_emu: int, table_scale: float):
+    """Keep original sizes when they fit; shrink only what overflows the column."""
+    for tag in _DOCX_TABLE_WIDTH_TAGS:
+        for node in element.iter(tag):
+            width_type = node.get(f"{_WORD_NS}type")
+            if width_type in {"auto", "pct"}:
+                continue
+            raw = node.get(f"{_WORD_NS}w")
+            if not raw or not raw.isdigit():
+                continue
+            width = int(raw)
+            if width <= max_width_emu:
+                continue
+            node.set(f"{_WORD_NS}w", str(max(1, int(width * table_scale))))
+    for tag in _DOCX_DRAWING_EXTENT_TAGS:
+        for node in element.iter(tag):
+            raw = node.get("cx")
+            if not raw or not raw.isdigit():
+                continue
+            width = int(raw)
+            if width <= max_width_emu:
+                continue
+            scale = max_width_emu / width
+            height = node.get("cy")
+            node.set("cx", str(max(1, int(width * scale))))
+            if height and height.isdigit():
+                node.set("cy", str(max(1, int(int(height) * scale))))
+    for height_node in element.iter(f"{_WORD_NS}trHeight"):
+        if height_node.get(f"{_WORD_NS}hRule") == "exact":
+            height_node.set(f"{_WORD_NS}hRule", "atLeast")
+
+
+def _strip_docx_section_breaks(element):
+    """Section breaks must not be cloned into a table cell."""
+    for node in list(element.iter(f"{_WORD_NS}sectPr")):
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
+    for node in list(element.iter(f"{_WORD_NS}headerReference")) + list(
+        element.iter(f"{_WORD_NS}footerReference")
+    ):
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
+
+
+_DOCX_DOC_PR_TAG = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr"
+
+
+def _reassign_docx_drawing_ids(element, counter: list):
+    """Word requires unique drawing ids; clones would otherwise duplicate them."""
+    for node in element.iter(_DOCX_DOC_PR_TAG):
+        counter[0] += 1
+        node.set("id", str(counter[0]))
+
+
+def _strip_docx_bookmarks(element):
+    """TOC bookmarks in the cloned column would collide with the original ones."""
+    for tag in (f"{_WORD_NS}bookmarkStart", f"{_WORD_NS}bookmarkEnd"):
+        for node in list(element.iter(tag)):
+            parent = node.getparent()
+            if parent is not None:
+                parent.remove(node)
+
+
+def _iter_docx_container_paragraphs(container):
+    """Mirror the traversal order used by ``_translate_docx``."""
+    for paragraph in getattr(container, "paragraphs", []):
+        if paragraph.text.strip():
+            yield paragraph
+    for table in getattr(container, "tables", []):
+        for row in table.rows:
+            for cell in row.cells:
+                yield from _iter_docx_container_paragraphs(cell)
+
+
+def _docx_translation_lookup(source_document, translated_document) -> dict:
+    """Pair each source paragraph with the translated text of its counterpart."""
+    source_paragraphs = list(_iter_docx_container_paragraphs(source_document))
+    translated_paragraphs = list(_iter_docx_container_paragraphs(translated_document))
+    lookup = {}
+    for index, paragraph in enumerate(source_paragraphs):
+        translated = translated_paragraphs[index].text if index < len(translated_paragraphs) else ""
+        lookup[paragraph._p] = translated or paragraph.text
+    return lookup
+
+
+def _build_bilingual_docx_from_source(
+    doc: TranslationDoc, source_path: str, translated_path: str = "", pairs: list[dict] | None = None
+) -> tuple[bytes, str]:
+    """Build the comparison table from the original DOCX so source formatting survives."""
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+
+    source_document = Document(source_path)
+    drawing_ids = [
+        max(
+            [int(node.get("id") or 0) for node in source_document.element.body.iter(_DOCX_DOC_PR_TAG)]
+            or [0]
+        )
+    ]
+    if translated_path:
+        translation_lookup = _docx_translation_lookup(source_document, Document(translated_path))
+    else:
+        targets = [str(item.get("target") or "") for item in pairs or []]
+        translation_lookup = {
+            paragraph._p: targets[index] if index < len(targets) else ""
+            for index, paragraph in enumerate(_iter_docx_container_paragraphs(source_document))
+        }
+
+    body = source_document.element.body
+    blocks = [child for child in list(body) if child.tag in _DOCX_BODY_BLOCK_TAGS]
+    if not blocks:
+        raise ValueError("原始文档没有可导出的内容")
+
+    for child in list(body):
+        if child.tag != f"{_WORD_NS}sectPr":
+            body.remove(child)
+
+    table = source_document.add_table(rows=1, cols=2)
+    try:
+        table.style = "Table Grid"
+    except Exception:
+        pass
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+
+    header_cells = table.rows[0].cells
+    header_cells[0].text = f"原文（{_language_display_name(doc.source_lang)}）"
+    header_cells[1].text = f"译文（{_language_display_name(doc.target_lang)}）"
+    for cell in header_cells:
+        for paragraph in cell.paragraphs:
+            for run in paragraph.runs:
+                run.bold = True
+
+    section = source_document.sections[0]
+    usable_width = section.page_width - section.left_margin - section.right_margin
+    column_width = int(usable_width / 2)
+    column_width_emu = int(column_width)
+
+    for block in blocks:
+        row = table.add_row()
+        source_block = deepcopy(block)
+        _fit_docx_block_to_width(source_block, column_width_emu, 0.5)
+        _strip_docx_section_breaks(source_block)
+        _replace_cell_block(row.cells[0], source_block)
+
+        translated_block = deepcopy(block)
+        _fit_docx_block_to_width(translated_block, column_width_emu, 0.5)
+        _strip_docx_section_breaks(translated_block)
+        _strip_docx_bookmarks(translated_block)
+        _reassign_docx_drawing_ids(translated_block, drawing_ids)
+        for original_paragraph, cloned_paragraph in zip(
+            block.iter(f"{_WORD_NS}p"), translated_block.iter(f"{_WORD_NS}p")
+        ):
+            translation = translation_lookup.get(original_paragraph, _docx_element_text(original_paragraph))
+            _apply_text_to_docx_element_preserving_format(cloned_paragraph, translation)
+        _replace_cell_block(row.cells[1], translated_block)
+
+    for row in table.rows:
+        for cell in row.cells:
+            cell.width = column_width
+
+    out_buf = io.BytesIO()
+    source_document.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read(), _bilingual_output_filename(doc)
+
+
+def _render_bilingual_export(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes, str]:
+    """Prefer the original DOCX layout so the source column keeps its formatting."""
+    file_type = _translation_doc_file_type(doc)
+    if file_type == "docx":
+        source_path = _translation_source_path(doc)
+        translated_path = _translation_output_path(doc)
+        if source_path:
+            try:
+                return _build_bilingual_docx_from_source(doc, source_path, translated_path, pairs)
+            except Exception as exc:
+                logger.warning("双语对照按原格式导出失败，回退为纯文本表格: %s", exc)
+    return _build_bilingual_docx(doc, pairs)
 
 
 def _translation_doc_file_type(doc: TranslationDoc) -> str:
@@ -3292,7 +3544,6 @@ def _collect_docx_container_paragraphs(container, paragraphs_to_translate):
                 _collect_docx_container_paragraphs(cell, paragraphs_to_translate)
 
 
-_WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _DOCX_HEADER_FOOTER_PART_RE = re.compile(r"/word/(header|footer)\d*\.xml$")
 _DOCX_PAGE_NUMBER_ONLY_RE = re.compile(r"^[0-9IVXLCDMivxlcdm\s\-./]+$")
 
@@ -5348,7 +5599,7 @@ async def export_bilingual_document(
     if not pairs:
         raise HTTPException(status_code=404, detail="暂无可导出的双语对照内容")
 
-    content, filename = _build_bilingual_docx(doc, pairs)
+    content, filename = _render_bilingual_export(doc, pairs)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
     return StreamingResponse(
         io.BytesIO(content),
