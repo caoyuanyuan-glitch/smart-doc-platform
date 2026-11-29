@@ -22,7 +22,21 @@
           <el-tag type="info">{{ preview.file_type || '文档' }}</el-tag>
         </div>
         <div class="header-actions">
-          <el-button type="primary" @click="handleDownload">
+          <el-radio-group v-if="hasBilingual" v-model="previewVariant" size="small" @change="loadPreview">
+            <el-radio-button value="monolingual">单语</el-radio-button>
+            <el-radio-button value="bilingual">双语</el-radio-button>
+          </el-radio-group>
+          <template v-if="hasBilingual && previewVariant === 'bilingual'">
+            <el-button type="primary" plain @click="handleDownload('bilingual')">
+              <el-icon><Download /></el-icon>
+              下载双语
+            </el-button>
+            <el-button @click="handleDownload('monolingual')">
+              <el-icon><Download /></el-icon>
+              下载单语
+            </el-button>
+          </template>
+          <el-button v-else type="primary" @click="handleDownload('monolingual')">
             <el-icon><Download /></el-icon>
             下载文档
           </el-button>
@@ -61,6 +75,8 @@ const loading = ref(true)
 const error = ref('')
 const preview = ref({})
 const objectUrl = ref('')
+const previewVariant = ref('monolingual')
+const hasBilingual = ref(false)
 
 function goBack() {
   router.push({ name: 'TranslateHistory' })
@@ -85,8 +101,10 @@ async function loadPreview() {
   error.value = ''
   clearObjectUrl()
   try {
-    const resp = await translationAPI.previewTranslatedDoc(id)
+    const resp = await translationAPI.previewTranslatedDoc(id, previewVariant.value)
     preview.value = resp.data || {}
+    const meta = await translationAPI.getDoc(id)
+    hasBilingual.value = Boolean(meta.data?.bilingual_filename)
     if (preview.value.type === 'image' || preview.value.type === 'pdf') {
       const raw = await translationAPI.previewTranslatedDocRaw(id)
       objectUrl.value = URL.createObjectURL(raw.data)
@@ -98,11 +116,16 @@ async function loadPreview() {
   }
 }
 
-async function handleDownload() {
+async function handleDownload(variant = 'monolingual') {
   const id = route.params.id
   if (!id) return
   try {
-    await translationAPI.downloadTranslatedDoc(id, preview.value.translated_filename || preview.value.filename)
+    let filename = preview.value.translated_filename || preview.value.filename
+    if (variant === 'bilingual') {
+      const meta = await translationAPI.getDoc(id)
+      filename = meta.data?.bilingual_filename || filename
+    }
+    await translationAPI.downloadTranslatedDoc(id, filename, variant)
     ElMessage.success('下载已开始')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')

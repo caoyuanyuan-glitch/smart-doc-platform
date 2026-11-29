@@ -50,13 +50,23 @@
               {{ formatDateTime(row.created_at) }}
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="280" fixed="right" align="center">
+          <el-table-column label="操作" width="380" fixed="right" align="center">
             <template #default="{ row }">
               <el-button size="small" @click="handlePreview(row)">
                 <el-icon><View /></el-icon>
                 预览
               </el-button>
-              <el-button size="small" @click="handleDownload(row)">
+              <template v-if="row.bilingual_filename">
+                <el-button size="small" type="primary" plain @click="handleDownload(row, 'bilingual')">
+                  <el-icon><Download /></el-icon>
+                  双语
+                </el-button>
+                <el-button size="small" @click="handleDownload(row, 'monolingual')">
+                  <el-icon><Download /></el-icon>
+                  单语
+                </el-button>
+              </template>
+              <el-button v-else size="small" @click="handleDownload(row)">
                 <el-icon><Download /></el-icon>
                 下载
               </el-button>
@@ -152,9 +162,12 @@ function handlePreview(doc) {
   router.push({ name: 'TranslatePreview', params: { id: String(doc.id) } })
 }
 
-async function handleDownload(doc) {
+async function handleDownload(doc, variant) {
   try {
-    await translationAPI.downloadTranslatedDoc(doc.id, doc.translated_filename || doc.filename)
+    const filename = variant === 'bilingual'
+      ? (doc.bilingual_filename || doc.translated_filename || doc.filename)
+      : (doc.translated_filename || doc.filename)
+    await translationAPI.downloadTranslatedDoc(doc.id, filename, variant)
     ElMessage.success('下载已开始')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')

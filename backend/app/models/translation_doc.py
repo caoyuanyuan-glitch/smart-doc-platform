@@ -16,6 +16,7 @@ class TranslationDoc(Base):
     original_content = Column(Text, default="")
     translated_content = Column(Text, default="")
     translated_filename = Column(String, default="")
+    bilingual_filename = Column(String, default="")
     original_preview = Column(Text, default="")
     translated_preview = Column(Text, default="")
     source_char_count = Column(Integer, default=0)

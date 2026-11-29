@@ -145,7 +145,17 @@
                       <el-icon><FolderOpened /></el-icon>
                       预览
                     </el-button>
-                    <el-button type="primary" @click="downloadTranslatedFile(job)">
+                    <template v-if="isBilingualVariantJob(job)">
+                      <el-button type="primary" plain @click="downloadBilingualFile(job)">
+                        <el-icon><Download /></el-icon>
+                        双语
+                      </el-button>
+                      <el-button type="primary" @click="downloadTranslatedFile(job)">
+                        <el-icon><Download /></el-icon>
+                        单语
+                      </el-button>
+                    </template>
+                    <el-button v-else type="primary" @click="downloadTranslatedFile(job)">
                       <el-icon><Download /></el-icon>
                       下载
                     </el-button>
@@ -363,6 +373,10 @@ function clearTranslationSession() {
   ElMessage.success('已清空当前翻译文档')
 }
 
+function isBilingualVariantJob(job) {
+  return Boolean(job?.bilingual_filename || job?.bilingual_download_url)
+}
+
 function handleFileTranslate(options) {
   const job = createJob(options.file.name)
   const batchId = currentBatchId.value || createBatchId()
@@ -404,8 +418,10 @@ function createJob(filename) {
     doc_id: null,
     original_filename: filename,
     translated_filename: '',
+    bilingual_filename: '',
     translated_preview: '',
     download_url: '',
+    bilingual_download_url: '',
     status: 'submitting',
     error: '',
     pollingCount: 0,
@@ -433,8 +449,10 @@ async function restoreLatestBatchJobs() {
       doc_id: doc.id,
       original_filename: doc.filename,
       translated_filename: doc.translated_filename || '',
+      bilingual_filename: doc.bilingual_filename || '',
       translated_preview: doc.translated_preview || '',
       download_url: doc.translated_filename ? `/api/translation/download/${doc.id}` : '',
+      bilingual_download_url: doc.bilingual_filename ? `/api/translation/download/${doc.id}?variant=bilingual` : '',
       status: doc.translated_filename
         ? (String(doc.translated_filename).startsWith('ERROR:') ? 'error' : (String(doc.translated_filename).startsWith('CANCELED:') ? 'canceled' : 'completed'))
         : 'processing',
@@ -485,8 +503,10 @@ function startPolling(jobKey, docId) {
           doc_id: docId,
           original_filename: statusData.original_filename || '',
           translated_filename: statusData.translated_filename || '',
+          bilingual_filename: statusData.bilingual_filename || '',
           translated_preview: statusData.translated_preview || currentJob.translated_preview || '',
           download_url: statusData.download_url || `/api/translation/download/${docId}`,
+          bilingual_download_url: statusData.bilingual_download_url || '',
           status: 'completed',
           error: '',
           source_word_count: Number(statusData.source_word_count || 0),
@@ -613,6 +633,16 @@ function downloadTranslatedFile(job) {
   translationAPI.downloadTranslatedDoc(job.doc_id, job.translated_filename || job.original_filename)
     .catch(async (error) => {
       const message = await getBlobErrorMessage(error, '下载译文失败')
+      ElMessage.error(message)
+    })
+}
+
+function downloadBilingualFile(job) {
+  if (!job?.doc_id) return
+  const filename = job.bilingual_filename || `${job.translated_filename || job.original_filename}`
+  translationAPI.downloadTranslatedDoc(job.doc_id, filename, 'bilingual')
+    .catch(async (error) => {
+      const message = await getBlobErrorMessage(error, '下载双语文档失败')
       ElMessage.error(message)
     })
 }
