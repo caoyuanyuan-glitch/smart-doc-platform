@@ -73,6 +73,7 @@ _translation_stats_cache = {}
 _translation_stats_cache_lock = threading.Lock()
 CANCELED_TRANSLATION_PREFIX = "CANCELED:"
 BILINGUAL_PAIRS_TEXT_LIMIT = 2_000_000
+MAX_STORED_MEMORY_MATCHES = 100
 logger = logging.getLogger(__name__)
 
 
@@ -937,6 +938,27 @@ def _collect_fuzzy_memory_matches():
             leftover_fragments=_collect_leftover_fragments(source_text, candidate_text, translated_text),
         ))
     return matches
+
+
+def _serialize_memory_matches(matches) -> str:
+    payload = []
+    for item in (matches or [])[:MAX_STORED_MEMORY_MATCHES]:
+        if hasattr(item, "model_dump"):
+            payload.append(item.model_dump())
+        elif isinstance(item, dict):
+            payload.append(item)
+    return json.dumps(payload, ensure_ascii=False) if payload else ""
+
+
+def _load_doc_memory_matches(doc) -> list[dict]:
+    raw = str(getattr(doc, "memory_matches", "") or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
 
 
 MEMORY_MATCH_METADATA_TOKEN_RE = re.compile(
@@ -5524,6 +5546,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
         doc = db.query(TranslationDoc).filter(TranslationDoc.id == doc_id).first()
         if doc:
             usage_stats = _snapshot_translation_usage_stats()
+            doc.memory_matches = _serialize_memory_matches(_collect_fuzzy_memory_matches())
             doc.translated_filename = output_filename
             doc.bilingual_filename = bilingual_filename
             doc.original_content = original_content[:8000]
@@ -5641,6 +5664,7 @@ async def translate_text(
             tags=req.memory_bank or ""
         )
 
+    memory_matches = _collect_fuzzy_memory_matches() if from_memory else []
     doc_record = TranslationDoc(
         filename=f"text_{datetime.now().strftime('%Y%m%d%H%M%S')}",
         file_type="text",
@@ -5657,6 +5681,7 @@ async def translate_text(
         source_word_count=source_word_count,
         ai_word_count=usage_stats["ai_word_count"],
         memory_word_count=usage_stats["memory_word_count"],
+        memory_matches=_serialize_memory_matches(memory_matches),
         user_id=current_user.id,
     )
     try:
@@ -5683,7 +5708,7 @@ async def translate_text(
         source_word_count=source_word_count,
         ai_word_count=usage_stats["ai_word_count"],
         memory_word_count=usage_stats["memory_word_count"],
-        memory_matches=_collect_fuzzy_memory_matches() if from_memory else [],
+        memory_matches=memory_matches,
     )
 
 
@@ -5843,6 +5868,7 @@ async def get_translate_file_status(
                 f"/api/translation/download/{doc_id}?variant=bilingual"
                 if doc.bilingual_filename else None
             ),
+            memory_matches=_load_doc_memory_matches(doc),
             self_check=_self_check_payload(doc),
             error=None,
         )
@@ -5888,6 +5914,7 @@ async def get_translate_file_status(
                 f"/api/translation/download/{doc_id}?variant=bilingual"
                 if task["status"] == "completed" and task_bilingual else None
             ),
+            memory_matches=_load_doc_memory_matches(doc),
             self_check=_self_check_payload(doc),
             stage=stage,
             progress=progress,

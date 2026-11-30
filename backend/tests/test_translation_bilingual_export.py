@@ -157,6 +157,64 @@ class TranslationBilingualExportTest(unittest.TestCase):
         doc = next(item for item in response.json() if item["id"] == doc_id)
         self.assertTrue(doc["bilingual_available"])
 
+    def test_list_docs_exposes_usage_counts_and_memory_matches(self):
+        memory_matches = [
+            {
+                "source_text": "第一段",
+                "candidate_text": "第一段内容",
+                "translated_text": "First paragraph",
+                "match_rate": 91.5,
+                "reason": "similarity_ranked",
+                "source_spans": [],
+                "candidate_spans": [],
+                "leftover_fragments": [],
+            }
+        ]
+        doc_id = self._create_doc(
+            source_word_count=12,
+            ai_word_count=10,
+            memory_word_count=2,
+            memory_matches=json.dumps(memory_matches, ensure_ascii=False),
+        )
+        response = self.client.get(
+            "/api/translation/docs",
+            headers=self._auth_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        doc = next(item for item in response.json() if item["id"] == doc_id)
+        self.assertEqual(doc["source_word_count"], 12)
+        self.assertEqual(doc["ai_word_count"], 10)
+        self.assertEqual(doc["memory_word_count"], 2)
+        self.assertEqual(json.loads(doc["memory_matches"])[0]["match_rate"], 91.5)
+
+    def test_translate_status_exposes_memory_matches(self):
+        memory_matches = [
+            {
+                "source_text": "第一段",
+                "candidate_text": "第一段内容",
+                "translated_text": "First paragraph",
+                "match_rate": 91.5,
+                "reason": "similarity_ranked",
+                "source_spans": [],
+                "candidate_spans": [],
+                "leftover_fragments": ["第一段"],
+            }
+        ]
+        doc_id = self._create_doc(
+            memory_matches=json.dumps(memory_matches, ensure_ascii=False),
+        )
+        response = self.client.get(
+            f"/api/translation/translate/file/{doc_id}/status",
+            headers=self._auth_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["memory_matches"][0]["match_rate"], 91.5)
+        self.assertEqual(payload["memory_matches"][0]["leftover_fragments"], ["第一段"])
+
     def test_export_text_bilingual_docx(self):
         response = self.client.post(
             "/api/translation/export/bilingual",

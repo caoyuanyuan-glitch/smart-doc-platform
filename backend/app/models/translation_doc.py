@@ -20,6 +20,7 @@ class TranslationDoc(Base):
     original_preview = Column(Text, default="")
     translated_preview = Column(Text, default="")
     bilingual_pairs = Column(Text, default="")
+    memory_matches = Column(Text, default="")
     self_check_status = Column(String, default="")
     self_check_summary = Column(Text, default="")
     self_check_issues = Column(Text, default="")

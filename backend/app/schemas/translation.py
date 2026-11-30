@@ -95,9 +95,13 @@ class TranslationDocOut(BaseModel):
     batch_id: str = ""
     translated_filename: str = ""
     bilingual_filename: str = ""
+    source_word_count: int = 0
+    ai_word_count: int = 0
+    memory_word_count: int = 0
     file_size: int = 0
     duration_ms: int = 0
     bilingual_available: bool = False
+    memory_matches: str = ""
     self_check_status: str = ""
     self_check_summary: str = ""
     self_check_issues: str = ""

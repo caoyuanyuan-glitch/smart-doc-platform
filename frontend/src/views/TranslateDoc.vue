@@ -138,6 +138,20 @@
                   <span>AI {{ Number(job.ai_word_count || 0).toLocaleString() }}</span>
                   <span>记忆库 {{ Number(job.memory_word_count || 0).toLocaleString() }}</span>
                 </div>
+                <div class="memory-match-summary">
+                  <span v-if="Number(job.memory_word_count || 0) > 0">记忆库命中 {{ Number(job.memory_word_count || 0).toLocaleString() }} 字</span>
+                  <span v-else>记忆库未命中，全部由 AI 翻译</span>
+                  <el-button
+                    v-if="(job.memory_matches || []).length"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="openMemoryMatches(job)"
+                  >
+                    查看 {{ job.memory_matches.length }} 条匹配详情
+                  </el-button>
+                  <span v-else-if="Number(job.memory_word_count || 0) > 0">均为完全匹配</span>
+                </div>
                 <div class="self-check-bar" :class="`is-${job.self_check?.status || 'none'}`">
                   <div class="self-check-info">
                     <el-tag :type="selfCheckTagType(job.self_check?.status)" size="small" effect="light">
@@ -246,6 +260,33 @@
       <el-empty v-else description="未发现漏译、错译或格式问题" />
     </template>
   </el-dialog>
+
+  <el-dialog v-model="memoryMatchDialogVisible" title="记忆库匹配详情" width="72%">
+    <div v-if="memoryMatchItems.length" class="memory-match-list">
+      <div v-for="(item, index) in memoryMatchItems" :key="`${item.source_text}-${index}`" class="memory-match-card">
+        <div class="memory-match-head">
+          <el-tag type="warning" size="small">匹配率 {{ formatMatchRate(item.match_rate) }}</el-tag>
+          <span class="memory-match-reason">{{ matchReasonLabel(item.reason) }}</span>
+        </div>
+        <div class="memory-match-row">
+          <span class="memory-match-label">当前原文</span>
+          <p class="memory-match-text">{{ item.source_text }}</p>
+        </div>
+        <div class="memory-match-row">
+          <span class="memory-match-label">记忆库原文</span>
+          <p class="memory-match-text">{{ item.candidate_text }}</p>
+        </div>
+        <div v-if="item.translated_text" class="memory-match-row">
+          <span class="memory-match-label">记忆库译文</span>
+          <p class="memory-match-text">{{ item.translated_text }}</p>
+        </div>
+        <p v-if="(item.leftover_fragments || []).length" class="memory-match-hint">
+          残留片段：{{ item.leftover_fragments.join('、') }}
+        </p>
+      </div>
+    </div>
+    <el-empty v-else description="本次翻译未命中记忆库" />
+  </el-dialog>
 </template>
 <script setup>
 import { ref, onMounted, computed, onBeforeUnmount } from 'vue'
@@ -320,6 +361,8 @@ const selfCheckDialogVisible = ref(false)
 const selfCheckLoading = ref(false)
 const selfCheckReport = ref(null)
 const selfCheckRunningKey = ref('')
+const memoryMatchDialogVisible = ref(false)
+const memoryMatchItems = ref([])
 
 onMounted(async () => {
   await Promise.all([loadMemoryBanks(), loadMemoryLibraryFiles(), loadProviders()])
@@ -488,7 +531,8 @@ function createJob(filename) {
     source_word_count: 0,
     ai_word_count: 0,
     memory_word_count: 0,
-    self_check: null
+    self_check: null,
+    memory_matches: []
   }
   translationJobs.value = [job, ...translationJobs.value]
   return job
@@ -524,6 +568,7 @@ async function restoreLatestBatchJobs() {
       source_word_count: Number(doc.source_word_count || 0),
       ai_word_count: Number(doc.ai_word_count || 0),
       memory_word_count: Number(doc.memory_word_count || 0),
+      memory_matches: parseMemoryMatches(doc.memory_matches),
       self_check: doc.self_check_status
         ? { status: doc.self_check_status, summary: doc.self_check_summary || '', issues: null }
         : null
@@ -576,6 +621,7 @@ function startPolling(jobKey, docId) {
           source_word_count: Number(statusData.source_word_count || 0),
           ai_word_count: Number(statusData.ai_word_count || 0),
           memory_word_count: Number(statusData.memory_word_count || 0),
+          memory_matches: Array.isArray(statusData.memory_matches) ? statusData.memory_matches : [],
           self_check: statusData.self_check || null
         })
         window.dispatchEvent(new CustomEvent(TRANSLATION_STATS_EVENT, { detail: { batchId: currentBatchId.value, docId, status: 'completed' } }))
@@ -695,6 +741,36 @@ function severityLabel(severity) {
   if (severity === 'high') return '高'
   if (severity === 'medium') return '中'
   return '低'
+}
+
+function parseMemoryMatches(raw) {
+  if (Array.isArray(raw)) return raw
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch (e) {
+    return []
+  }
+}
+
+function formatMatchRate(rate) {
+  const value = Number(rate)
+  if (!Number.isFinite(value)) return '—'
+  return `${Number.isInteger(value) ? value : value.toFixed(1)}%`
+}
+
+function matchReasonLabel(reason) {
+  const labels = {
+    similarity_ranked: '整句模糊匹配',
+    token_subsequence: '短语嵌入匹配'
+  }
+  return labels[reason] || '记忆库匹配'
+}
+
+function openMemoryMatches(job) {
+  memoryMatchItems.value = Array.isArray(job?.memory_matches) ? job.memory_matches : []
+  memoryMatchDialogVisible.value = true
 }
 
 async function openSelfCheck(job) {
@@ -1114,6 +1190,72 @@ async function openTranslatedPreview(job) {
   margin-bottom: 12px;
   font-size: 13px;
   color: #4b5563;
+}
+
+.memory-match-summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: -4px 0 12px;
+  font-size: 13px;
+  color: #6b7280;
+}
+
+.memory-match-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.memory-match-card {
+  padding: 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.memory-match-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.memory-match-reason {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.memory-match-row {
+  margin-top: 8px;
+}
+
+.memory-match-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.memory-match-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f9fafb;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #111827;
+  word-break: break-word;
+}
+
+.memory-match-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #b45309;
 }
 
 .self-check-bar {
