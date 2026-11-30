@@ -178,6 +178,18 @@ def _require_translation_doc_access(db: Session, doc_id: int, current_user: User
 
 
 def _read_translation_file_preview(doc: TranslationDoc, variant: str = "monolingual") -> str:
+    if (
+        variant == "bilingual"
+        and _translation_doc_file_type(doc) == "docx"
+        and _translation_source_path(doc)
+    ):
+        pairs = _load_bilingual_pairs(doc)
+        if pairs:
+            try:
+                content, _ = _render_bilingual_export(doc, pairs, "source")
+                return _docx_bytes_text(content)
+            except Exception:
+                pass
     if variant == "bilingual":
         output_filename = str(getattr(doc, "bilingual_filename", "") or "").strip()
     else:
@@ -196,6 +208,20 @@ def _read_translation_file_preview(doc: TranslationDoc, variant: str = "monoling
             return read_file_safe(output_path)
         except Exception:
             return str(doc.translated_preview or "")
+
+
+def _docx_bytes_text(content: bytes) -> str:
+    """Extract paragraph and table text from in-memory DOCX bytes."""
+    from docx import Document
+
+    document = Document(io.BytesIO(content))
+    lines = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+    for table in document.tables:
+        for row in table.rows:
+            row_text = " | ".join(cell.text.strip() for cell in row.cells)
+            if row_text.strip():
+                lines.append(row_text)
+    return "\n".join(lines).strip()
 
 
 def _dump_bilingual_pairs(pairs) -> str:
@@ -361,7 +387,11 @@ def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
     # needs readable text. Leaving the cloned <w:tab> elements in place would
     # insert stale tabs in the middle of re-flowed sentences.
     _remove_docx_tab_stops(paragraph)
-    text_nodes = list(paragraph.iter(f"{_WORD_NS}t"))
+    _apply_text_to_docx_text_nodes(_docx_paragraph_text_nodes(paragraph), translated)
+
+
+def _apply_text_to_docx_text_nodes(text_nodes: list, translated: str):
+    """Distribute ``translated`` across ``text_nodes``, keeping run formats."""
     if not text_nodes:
         return
     text = _normalize_docx_text(str(translated or ""))
@@ -383,6 +413,28 @@ def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
         node.text = text[start:end]
         node.set(_DOCX_XML_SPACE, "preserve")
         start = end
+
+
+def _docx_paragraph_text_nodes(paragraph) -> list:
+    """Return a paragraph's own text nodes, excluding nested text boxes.
+
+    A body paragraph that anchors a drawing can also contain a text box. Its
+    ``iter(w:t)`` therefore returns both the outer text and every text-box run.
+    Text-box paragraphs are visited separately, so counting them here would
+    concatenate the same sentence several times and misalign bilingual pairs.
+    """
+    nodes = []
+    for node in paragraph.iter(f"{_WORD_NS}t"):
+        ancestor = node.getparent()
+        nested_text_box = False
+        while ancestor is not None and ancestor is not paragraph:
+            if ancestor.tag == f"{_WORD_NS}txbxContent":
+                nested_text_box = True
+                break
+            ancestor = ancestor.getparent()
+        if not nested_text_box:
+            nodes.append(node)
+    return nodes
 
 
 def _is_docx_word_char(char: str) -> bool:
@@ -452,6 +504,22 @@ def _strip_docx_numbering(paragraph):
         pPr.remove(numPr)
 
 
+def _strip_docx_fields(paragraph):
+    """Remove PAGE/NUMPAGES field instructions from a cloned paragraph.
+
+    Keeping a cloned field would make Word evaluate the same page counter twice
+    on the translation line. The visible field result stays as static text.
+    """
+    for tag in (f"{_WORD_NS}fldChar", f"{_WORD_NS}instrText"):
+        for node in list(paragraph.iter(tag)):
+            run = node.getparent()
+            if run is None:
+                continue
+            owner = run.getparent()
+            if owner is not None:
+                owner.remove(run)
+
+
 def _build_bilingual_docx_from_source(
     doc: TranslationDoc,
     source_path: str,
@@ -464,20 +532,33 @@ def _build_bilingual_docx_from_source(
 
     source_document = Document(source_path)
     translation_map = {}
+    covered_keys = set()
+
+    def add_translation(source_text: str, target_text: str) -> None:
+        source_text = str(source_text or "")
+        target_text = str(target_text or "")
+        if not source_text.strip() or not target_text.strip():
+            return
+        # The source file often keeps leading/trailing spaces that stored pairs
+        # have already trimmed. Normalize the key so a correct pair always wins
+        # over positional fallback data.
+        key = _docx_bilingual_lookup_key(source_text)
+        if key in covered_keys:
+            return
+        covered_keys.add(key)
+        translation_map[source_text.strip()] = target_text
+
     # Stored pairs are keyed by exact source text, so they stay correct even when
     # the translated file gains extra paragraphs (e.g. text boxes). Fill them
     # first and only fall back to positional pairing for anything still missing.
     for item in pairs or []:
-        source_text = str(item.get("source") or "")
-        target_text = str(item.get("target") or "")
-        if source_text and target_text:
-            translation_map.setdefault(source_text, target_text)
+        add_translation(item.get("source"), item.get("target"))
     if translated_path and os.path.exists(translated_path):
         translated_document = Document(translated_path)
         source_entries = _docx_bilingual_text_entries(source_document)
         translated_entries = _docx_bilingual_text_entries(translated_document)
         for (_, _, source_text), (_, _, target_text) in zip(source_entries, translated_entries):
-            translation_map.setdefault(source_text, target_text)
+            add_translation(source_text, target_text)
 
     if not translation_map:
         raise ValueError("原始文档没有可导出的内容")
@@ -509,10 +590,10 @@ def _render_bilingual_export(
             try:
                 translation_map = {}
                 for item in pairs or []:
-                    source_text = str(item.get("source") or "").strip()
-                    target_text = str(item.get("target") or "").strip()
+                    source_text = str(item.get("source") or "")
+                    target_text = str(item.get("target") or "")
                     if source_text and target_text:
-                        translation_map.setdefault(source_text, target_text)
+                        translation_map.setdefault(source_text.strip(), target_text)
                 if translation_map:
                     content = _build_bilingual_xlsx(source_path, translation_map, order)
                     return content, _bilingual_output_filename(doc)
@@ -3647,19 +3728,22 @@ def _docx_bilingual_text_entries(doc):
             key = id(para)
             if key in seen:
                 continue
-            text_nodes = list(para.iter(f"{_WORD_NS}t"))
+            text_nodes = _docx_paragraph_text_nodes(para)
             if not text_nodes:
                 continue
             text = "".join(node.text or "" for node in text_nodes)
             if not text.strip():
-                continue
-            if any(True for _ in para.iter(f"{_WORD_NS}instrText")) or any(True for _ in para.iter(f"{_WORD_NS}fldChar")):
                 continue
             if _DOCX_PAGE_NUMBER_ONLY_RE.fullmatch(text.strip()):
                 continue
             seen.add(key)
             entries.append((para, text_nodes, text))
     return entries
+
+
+def _docx_bilingual_lookup_key(text: str) -> str:
+    """Key used to match a paragraph against stored bilingual pairs."""
+    return re.sub(r"\s+", "", str(text or ""))
 
 
 def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "source"):
@@ -3672,17 +3756,17 @@ def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "sourc
 
     # Paragraph text drops <w:tab>/<w:br> elements, while stored pairs keep them as
     # whitespace. Match on a whitespace-free key so tab-separated text still pairs.
-    compact_map = {
-        re.sub(r"\s+", "", str(original)): translated
-        for original, translated in translation_map.items()
-        if str(original).strip()
-    }
+    compact_map = {}
+    for original, translated in translation_map.items():
+        if not str(original).strip():
+            continue
+        compact_map.setdefault(_docx_bilingual_lookup_key(original), translated)
 
     def lookup(text: str) -> str:
         translated = translation_map.get(text)
         if translated:
             return translated
-        return compact_map.get(re.sub(r"\s+", "", text), "")
+        return compact_map.get(_docx_bilingual_lookup_key(text), "")
 
     first_is_source = _normalize_bilingual_order(order) == "source"
     for para, _, text in _docx_bilingual_text_entries(doc):
@@ -3690,6 +3774,9 @@ def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "sourc
         if not translated or translated == text:
             continue
         clone = deepcopy(para)
+        # A field-based paragraph (e.g. "Page X of Y") keeps its fields on the
+        # original line; the clone must not duplicate PAGE/NUMPAGES results.
+        _strip_docx_fields(clone)
         # Drop embedded drawings/pictures so images are not duplicated in the
         # translation line (the original paragraph keeps them).
         for tag in (f"{_WORD_NS}drawing", f"{_WORD_NS}pict", f"{_WORD_NS}object"):
@@ -3872,6 +3959,17 @@ def _build_bilingual_xlsx(
     """
     wb = _load_xlsx_workbook_compat(source_path)
     first_is_source = _normalize_bilingual_order(order) == "source"
+    lookup_map = {}
+    for original, translated in translation_map.items():
+        if str(original).strip():
+            lookup_map.setdefault(_docx_bilingual_lookup_key(original), translated)
+
+    def lookup(text: str) -> str:
+        translated = translation_map.get(text)
+        if translated:
+            return str(translated)
+        return str(lookup_map.get(_docx_bilingual_lookup_key(text)) or "")
+
     for ws in wb.worksheets:
         for header_footer_name in ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"]:
             header_footer = getattr(ws, header_footer_name, None)
@@ -3882,7 +3980,7 @@ def _build_bilingual_xlsx(
                 text = str(getattr(part, "text", "") or "").strip()
                 if not text:
                     continue
-                translated = (translation_map.get(text) or "").strip()
+                translated = lookup(text).strip()
                 if not translated or translated == text:
                     continue
                 first, second = (text, translated) if first_is_source else (translated, text)
@@ -3894,7 +3992,7 @@ def _build_bilingual_xlsx(
                 if not isinstance(value, str) or not value.strip():
                     continue
                 text = value.strip()
-                translated = (translation_map.get(text) or "").strip()
+                translated = lookup(text).strip()
                 if not translated or translated == text:
                     continue
                 first, second = (text, translated) if first_is_source else (translated, text)
@@ -5729,6 +5827,33 @@ async def download_translated_file(
     doc = _require_translation_doc_access(db, doc_id, current_user)
 
     if variant == "bilingual":
+        # Rebuild from stored pairs so downloads always reflect the current
+        # pairing logic instead of a file generated by an older build.
+        pairs = _load_bilingual_pairs(doc)
+        file_type = _translation_doc_file_type(doc)
+        can_rebuild = (
+            pairs
+            and file_type in {"docx", "xlsx", "xlsm", "xltx", "xltm"}
+            and _translation_source_path(doc)
+            and _is_completed_translation_filename(str(doc.translated_filename or ""))
+        )
+        if can_rebuild:
+            try:
+                content, filename = _render_bilingual_export(doc, pairs, "source")
+            except Exception as exc:
+                logger.warning("双语下载重建失败，改用已存文件: %s", exc)
+            else:
+                media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                if filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
+                    media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                headers = {
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+                }
+                return StreamingResponse(
+                    io.BytesIO(content),
+                    media_type=media_type,
+                    headers=headers,
+                )
         output_filename = doc.bilingual_filename or ""
         if not output_filename:
             raise HTTPException(status_code=404, detail="该文档没有双语译文")

@@ -441,6 +441,120 @@ class TranslationBilingualExportTest(unittest.TestCase):
             ["Inspection purpose", "检验目的"],
         )
 
+    def test_stored_pair_wins_over_positional_fallback_for_trimmed_text(self):
+        source_path = Path(tempfile.mkdtemp()) / "spaces.docx"
+        translated_path = source_path.with_name("spaces_en.docx")
+
+        source = Document()
+        source.add_paragraph("  ★图10-1       ★图10-2  ")
+        source.save(source_path)
+
+        translated = Document(str(source_path))
+        # The translated file drifted: its paragraph no longer matches the source.
+        translated.paragraphs[0].runs[0].text = "Note: unrelated paragraph"
+        translated.save(translated_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename=translated_path.name,
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [{"source": "★图10-1       ★图10-2", "target": "★Figure 10-1       ★Figure 10-2"}]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), str(translated_path), pairs
+        )
+
+        exported = Document(BytesIO(content))
+        self.assertEqual(
+            [_block_text(block) for block in _body_blocks(exported)],
+            ["  ★图10-1       ★图10-2  ", "★Figure 10-1 ★Figure 10-2"],
+        )
+
+    def test_footer_with_page_fields_keeps_fields_on_source_line_only(self):
+        from docx.oxml import OxmlElement
+
+        source_path = Path(tempfile.mkdtemp()) / "footer.docx"
+
+        source = Document()
+        source.add_paragraph("正文")
+        footer_paragraph = source.sections[0].footer.paragraphs[0]
+        footer_paragraph.add_run("知识产权，属华大智造所有。")
+        field_run = footer_paragraph.add_run()
+        begin = OxmlElement("w:fldChar")
+        begin.set(f"{WORD_NS}fldCharType", "begin")
+        field_run._r.append(begin)
+        instr_run = footer_paragraph.add_run()
+        instr = OxmlElement("w:instrText")
+        instr.text = "PAGE"
+        instr_run._r.append(instr)
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename="",
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [
+            {"source": "正文", "target": "Body"},
+            {
+                "source": "知识产权，属华大智造所有。",
+                "target": "Intellectual property, owned by MGI.",
+            },
+        ]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), "", pairs
+        )
+
+        exported = Document(BytesIO(content))
+        footer_paragraphs = [
+            paragraph
+            for paragraph in exported.sections[0].footer.paragraphs
+            if paragraph.text.strip()
+        ]
+        self.assertEqual(
+            [paragraph.text for paragraph in footer_paragraphs],
+            ["知识产权，属华大智造所有。", "Intellectual property, owned by MGI."],
+        )
+        self.assertTrue(
+            any(True for _ in footer_paragraphs[0]._p.iter(f"{WORD_NS}fldChar"))
+        )
+        self.assertFalse(
+            any(True for _ in footer_paragraphs[1]._p.iter(f"{WORD_NS}fldChar"))
+        )
+
+    def test_outer_paragraph_ignores_nested_text_box_text(self):
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        paragraph = Document().add_paragraph("外层文字")._p
+        text_box = parse_xml(
+            f'<w:r {nsdecls("w")}><w:drawing><w:txbxContent>'
+            '<w:p><w:r><w:t>文本框文字</w:t></w:r></w:p>'
+            "</w:txbxContent></w:drawing></w:r>"
+        )
+        paragraph.append(text_box)
+
+        text_nodes = translation._docx_paragraph_text_nodes(paragraph)
+        self.assertEqual([node.text for node in text_nodes], ["外层文字"])
+
+    def test_xlsx_cell_pairing_ignores_surrounding_whitespace(self):
+        from openpyxl import Workbook, load_workbook
+
+        source_path = Path(tempfile.mkdtemp()) / "spaces.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet["A1"] = "  ★图10-1      "
+        workbook.save(source_path)
+
+        content = translation._build_bilingual_xlsx(
+            str(source_path), {"★图10-1": "★Figure 10-1"}
+        )
+        exported = load_workbook(BytesIO(content)).active
+        self.assertEqual(exported["A1"].value, "★图10-1\n★Figure 10-1")
+        self.assertTrue(exported["A1"].alignment.wrap_text)
+
     def test_export_text_order_is_configurable(self):
         response = self.client.post(
             "/api/translation/export/bilingual",
