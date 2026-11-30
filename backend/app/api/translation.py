@@ -360,10 +360,14 @@ def _docx_element_text(element) -> str:
 
 def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
     """Replace paragraph text while keeping the original run formatting."""
+    # The source column keeps its original tab stops; the translated column only
+    # needs readable text. Leaving the cloned <w:tab> elements in place would
+    # insert stale tabs in the middle of re-flowed sentences.
+    _remove_docx_tab_stops(paragraph)
     text_nodes = list(paragraph.iter(f"{_WORD_NS}t"))
     if not text_nodes:
         return
-    text = str(translated or "")
+    text = _normalize_docx_text(str(translated or ""))
     if not text:
         for node in text_nodes:
             node.text = ""
@@ -375,16 +379,65 @@ def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
         weights = [1] * len(text_nodes)
         total_weight = len(text_nodes)
 
-    assigned = 0
+    cuts = _docx_text_cut_points(text, weights, total_weight)
+    start = 0
     for index, node in enumerate(text_nodes):
-        if index == len(text_nodes) - 1:
-            chunk = text[assigned:]
-        else:
-            take = int(len(text) * weights[index] / total_weight)
-            chunk = text[assigned:assigned + take]
-        node.text = chunk
+        end = cuts[index] if index < len(cuts) else len(text)
+        node.text = text[start:end]
         node.set(_DOCX_XML_SPACE, "preserve")
-        assigned += len(chunk)
+        start = end
+
+
+def _is_docx_word_char(char: str) -> bool:
+    """Words that must stay whole when text is distributed across runs."""
+    return char.isascii() and (char.isalnum() or char in "'’")
+
+
+def _docx_text_cut_points(text: str, weights: list[int], total_weight: int) -> list[int]:
+    """Split translated text proportionally, snapping cuts to word boundaries.
+
+    Source runs often end mid-sentence (e.g. ``1. `` + ``检验目的`` + ``3``); cutting
+    the translation purely by character count would split words like ``Purpose``.
+    """
+    if not text or total_weight <= 0 or len(weights) < 2:
+        return []
+
+    boundaries = [
+        index
+        for index in range(1, len(text))
+        if not (_is_docx_word_char(text[index - 1]) and _is_docx_word_char(text[index]))
+    ]
+    if not boundaries:
+        boundaries = list(range(1, len(text)))
+
+    cuts = []
+    cumulative = 0
+    previous = 0
+    for weight in weights[:-1]:
+        cumulative += weight
+        desired = int(round(len(text) * cumulative / total_weight))
+        desired = min(max(desired, previous), len(text))
+        cut = min(boundaries, key=lambda item: (abs(item - desired), item))
+        cut = max(cut, previous)
+        cuts.append(cut)
+        previous = cut
+    return cuts
+
+
+_DOCX_CONTROL_CHARS = str.maketrans({char: " " for char in "\t\n\r\v\f\x0b"})
+
+
+def _normalize_docx_text(text: str) -> str:
+    """Collapse control characters into spaces so re-flowed text stays readable."""
+    return " ".join(text.translate(_DOCX_CONTROL_CHARS).split())
+
+
+def _remove_docx_tab_stops(paragraph):
+    """Drop source tab stops from the cloned paragraph before writing translations."""
+    for node in list(paragraph.iter(f"{_WORD_NS}tab")):
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
 
 
 def _replace_cell_block(cell, block_element):

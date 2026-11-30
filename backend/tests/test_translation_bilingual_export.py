@@ -261,6 +261,60 @@ class TranslationBilingualExportTest(unittest.TestCase):
         self.assertEqual([cell.text for cell in nested_left.rows[0].cells], ["表头甲", "表头乙"])
         self.assertEqual([cell.text for cell in nested_right.rows[0].cells], ["Header A", "Header B"])
 
+    def test_translated_text_is_not_split_mid_word(self):
+        source_path = Path(tempfile.mkdtemp()) / "toc.docx"
+
+        source = Document()
+        paragraph = source.add_paragraph()
+        paragraph.add_run("1. ")
+        paragraph.add_run("检验目的")
+        paragraph.add_run("3")
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename="",
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [{"source": "1. 检验目的3", "target": "1. Inspection Purpose\t3"}]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), "", pairs
+        )
+
+        exported = Document(BytesIO(content))
+        right_column = exported.tables[0].rows[1].cells[1].paragraphs[0]
+        self.assertEqual(right_column.text, "1. Inspection Purpose 3")
+        self.assertNotIn("Purpo", [run.text for run in right_column.runs])
+
+    def test_translated_column_drops_source_tab_stops(self):
+        source_path = Path(tempfile.mkdtemp()) / "tabs.docx"
+
+        source = Document()
+        paragraph = source.add_paragraph()
+        run = paragraph.add_run("检验目的")
+        run.add_tab()
+        run.add_text("3")
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename="",
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [{"source": "检验目的\t3", "target": "Inspection purpose\t3"}]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), "", pairs
+        )
+
+        exported = Document(BytesIO(content))
+        export_table = exported.tables[0]
+        self.assertIn("\t", export_table.rows[1].cells[0].paragraphs[0].text)
+        right_text = export_table.rows[1].cells[1].paragraphs[0].text
+        self.assertNotIn("\t", right_text)
+        self.assertEqual(right_text, "Inspection purpose 3")
+
     def test_missing_translated_file_keeps_source_formatting(self):
         source_path = Path(tempfile.mkdtemp()) / "source.docx"
         missing_translated_path = source_path.with_name("missing_en.docx")
