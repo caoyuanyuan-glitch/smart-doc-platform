@@ -177,8 +177,11 @@ def _require_translation_doc_access(db: Session, doc_id: int, current_user: User
     return doc
 
 
-def _read_translation_file_preview(doc: TranslationDoc) -> str:
-    output_filename = str(doc.translated_filename or "").strip()
+def _read_translation_file_preview(doc: TranslationDoc, variant: str = "monolingual") -> str:
+    if variant == "bilingual":
+        output_filename = str(getattr(doc, "bilingual_filename", "") or "").strip()
+    else:
+        output_filename = str(doc.translated_filename or "").strip()
     if not output_filename or output_filename.startswith("ERROR:") or output_filename.startswith(CANCELED_TRANSLATION_PREFIX):
         return ""
 
@@ -288,7 +291,7 @@ def _ordered_bilingual_pair(item: dict, order: str) -> tuple[str, str]:
     return source_text, target_text
 
 
-def _build_bilingual_docx(
+def _build_bilingual_text_docx(
     doc: TranslationDoc, pairs: list[dict], order: str = "source"
 ) -> tuple[bytes, str]:
     """Render each source/target pair as two consecutive lines."""
@@ -333,6 +336,9 @@ def _build_bilingual_docx(
 def _bilingual_output_filename(doc: TranslationDoc) -> str:
     raw_name = os.path.basename(str(doc.filename or doc.translated_filename or "bilingual"))
     base_name = os.path.splitext(raw_name)[0] or "bilingual"
+    extension = os.path.splitext(str(doc.filename or ""))[1].lower()
+    if extension in {".xlsx", ".xlsm", ".xltx", ".xltm"}:
+        return f"{base_name}_双语对照{extension}"
     return f"{base_name}_双语对照.docx"
 
 
@@ -347,11 +353,6 @@ def _translation_source_path(doc: TranslationDoc) -> str:
 
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _DOCX_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-_DOCX_BODY_BLOCK_TAGS = {f"{_WORD_NS}p", f"{_WORD_NS}tbl", f"{_WORD_NS}sdt"}
-
-
-def _docx_element_text(element) -> str:
-    return "".join(node.text or "" for node in element.iter(f"{_WORD_NS}t")).strip()
 
 
 def _apply_text_to_docx_element_preserving_format(paragraph, translated: str):
@@ -404,7 +405,8 @@ def _docx_text_cut_points(text: str, weights: list[int], total_weight: int) -> l
         if not (_is_docx_word_char(text[index - 1]) and _is_docx_word_char(text[index]))
     ]
     if not boundaries:
-        boundaries = list(range(1, len(text)))
+        # Very short translations (single character) cannot be split any further.
+        return [len(text)] * (len(weights) - 1)
 
     cuts = []
     cumulative = 0
@@ -436,61 +438,6 @@ def _remove_docx_tab_stops(paragraph):
             parent.remove(node)
 
 
-def _strip_docx_section_breaks(element):
-    """Section breaks must not be cloned into a table cell."""
-    for node in list(element.iter(f"{_WORD_NS}sectPr")):
-        parent = node.getparent()
-        if parent is not None:
-            parent.remove(node)
-    for node in list(element.iter(f"{_WORD_NS}headerReference")) + list(
-        element.iter(f"{_WORD_NS}footerReference")
-    ):
-        parent = node.getparent()
-        if parent is not None:
-            parent.remove(node)
-
-
-_DOCX_DOC_PR_TAG = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr"
-
-
-def _reassign_docx_drawing_ids(element, counter: list):
-    """Word requires unique drawing ids; clones would otherwise duplicate them."""
-    for node in element.iter(_DOCX_DOC_PR_TAG):
-        counter[0] += 1
-        node.set("id", str(counter[0]))
-
-
-def _strip_docx_bookmarks(element):
-    """TOC bookmarks in the cloned column would collide with the original ones."""
-    for tag in (f"{_WORD_NS}bookmarkStart", f"{_WORD_NS}bookmarkEnd"):
-        for node in list(element.iter(tag)):
-            parent = node.getparent()
-            if parent is not None:
-                parent.remove(node)
-
-
-def _iter_docx_container_paragraphs(container):
-    """Mirror the traversal order used by ``_translate_docx``."""
-    for paragraph in getattr(container, "paragraphs", []):
-        if paragraph.text.strip():
-            yield paragraph
-    for table in getattr(container, "tables", []):
-        for row in table.rows:
-            for cell in row.cells:
-                yield from _iter_docx_container_paragraphs(cell)
-
-
-def _docx_translation_lookup(source_document, translated_document) -> dict:
-    """Pair each source paragraph with the translated text of its counterpart."""
-    source_paragraphs = list(_iter_docx_container_paragraphs(source_document))
-    translated_paragraphs = list(_iter_docx_container_paragraphs(translated_document))
-    lookup = {}
-    for index, paragraph in enumerate(source_paragraphs):
-        translated = translated_paragraphs[index].text if index < len(translated_paragraphs) else ""
-        lookup[paragraph._p] = translated or paragraph.text
-    return lookup
-
-
 def _build_bilingual_docx_from_source(
     doc: TranslationDoc,
     source_path: str,
@@ -498,58 +445,29 @@ def _build_bilingual_docx_from_source(
     pairs: list[dict] | None = None,
     order: str = "source",
 ) -> tuple[bytes, str]:
-    """Stack each original block above its translation so the source keeps its formatting."""
+    """Stack each original paragraph above its translation, headers/footers included."""
     from docx import Document
 
     source_document = Document(source_path)
-    drawing_ids = [
-        max(
-            [int(node.get("id") or 0) for node in source_document.element.body.iter(_DOCX_DOC_PR_TAG)]
-            or [0]
-        )
-    ]
+    translation_map = {}
+    # Stored pairs are keyed by exact source text, so they stay correct even when
+    # the translated file gains extra paragraphs (e.g. text boxes). Fill them
+    # first and only fall back to positional pairing for anything still missing.
+    for item in pairs or []:
+        source_text = str(item.get("source") or "")
+        target_text = str(item.get("target") or "")
+        if source_text and target_text:
+            translation_map.setdefault(source_text, target_text)
     if translated_path and os.path.exists(translated_path):
-        translation_lookup = _docx_translation_lookup(source_document, Document(translated_path))
-    else:
-        targets = [str(item.get("target") or "") for item in pairs or []]
-        translation_lookup = {
-            paragraph._p: targets[index] if index < len(targets) else ""
-            for index, paragraph in enumerate(_iter_docx_container_paragraphs(source_document))
-        }
+        translated_document = Document(translated_path)
+        source_entries = _docx_bilingual_text_entries(source_document)
+        translated_entries = _docx_bilingual_text_entries(translated_document)
+        for (_, _, source_text), (_, _, target_text) in zip(source_entries, translated_entries):
+            translation_map.setdefault(source_text, target_text)
 
-    body = source_document.element.body
-    blocks = [child for child in list(body) if child.tag in _DOCX_BODY_BLOCK_TAGS]
-    if not blocks:
+    if not translation_map:
         raise ValueError("原始文档没有可导出的内容")
-
-    section_properties = body.find(f"{_WORD_NS}sectPr")
-    for child in list(body):
-        if child is not section_properties and child.tag != f"{_WORD_NS}sectPr":
-            body.remove(child)
-
-    first_is_source = _normalize_bilingual_order(order) == "source"
-
-    for block in blocks:
-        source_block = deepcopy(block)
-        _strip_docx_section_breaks(source_block)
-
-        translated_block = deepcopy(block)
-        _strip_docx_section_breaks(translated_block)
-        _strip_docx_bookmarks(translated_block)
-        _reassign_docx_drawing_ids(translated_block, drawing_ids)
-        for original_paragraph, cloned_paragraph in zip(
-            block.iter(f"{_WORD_NS}p"), translated_block.iter(f"{_WORD_NS}p")
-        ):
-            translation = translation_lookup.get(original_paragraph, _docx_element_text(original_paragraph))
-            _apply_text_to_docx_element_preserving_format(cloned_paragraph, translation)
-
-        pair = (source_block, translated_block) if first_is_source else (translated_block, source_block)
-        for element in pair:
-            if section_properties is not None:
-                section_properties.addprevious(element)
-            else:
-                body.append(element)
-
+    _insert_bilingual_paragraphs(source_document, translation_map, order)
     out_buf = io.BytesIO()
     source_document.save(out_buf)
     out_buf.seek(0)
@@ -559,7 +477,7 @@ def _build_bilingual_docx_from_source(
 def _render_bilingual_export(
     doc: TranslationDoc, pairs: list[dict], order: str = "source"
 ) -> tuple[bytes, str]:
-    """Prefer the original DOCX layout so the source column keeps its formatting."""
+    """Export bilingual output in the source format, keeping its layout intact."""
     file_type = _translation_doc_file_type(doc)
     if file_type == "docx":
         source_path = _translation_source_path(doc)
@@ -571,7 +489,22 @@ def _render_bilingual_export(
                 )
             except Exception as exc:
                 logger.warning("双语对照按原格式导出失败，回退为纯文本对照: %s", exc)
-    return _build_bilingual_docx(doc, pairs, order)
+    if file_type in {"xlsx", "xlsm", "xltx", "xltm"}:
+        source_path = _translation_source_path(doc)
+        if source_path:
+            try:
+                translation_map = {}
+                for item in pairs or []:
+                    source_text = str(item.get("source") or "").strip()
+                    target_text = str(item.get("target") or "").strip()
+                    if source_text and target_text:
+                        translation_map.setdefault(source_text, target_text)
+                if translation_map:
+                    content = _build_bilingual_xlsx(source_path, translation_map, order)
+                    return content, _bilingual_output_filename(doc)
+            except Exception as exc:
+                logger.warning("Excel 双语对照导出失败，回退为纯文本对照: %s", exc)
+    return _build_bilingual_text_docx(doc, pairs, order)
 
 
 def _translation_doc_file_type(doc: TranslationDoc) -> str:
@@ -589,16 +522,22 @@ def _translation_output_path(doc: TranslationDoc) -> str:
     return os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
 
 
-def _build_translation_preview_payload(doc: TranslationDoc) -> dict:
+def _build_translation_preview_payload(doc: TranslationDoc, variant: str = "monolingual") -> dict:
     file_type = _translation_doc_file_type(doc)
     output_path = _translation_output_path(doc)
     fallback = str(doc.translated_preview or doc.translated_content or "")
+    if variant == "bilingual":
+        output_filename = str(getattr(doc, "bilingual_filename", "") or "")
+        if output_filename:
+            output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
+    else:
+        output_filename = doc.translated_filename or ""
     payload = {
         "doc_id": doc.id,
         "filename": doc.filename or "",
-        "translated_filename": doc.translated_filename or "",
+        "translated_filename": output_filename or (doc.translated_filename or ""),
         "file_type": file_type,
-        "file_name": doc.translated_filename or doc.filename or "",
+        "file_name": output_filename or doc.filename or "",
         "content": "",
         "type": "text",
         "file_path": "",
@@ -611,9 +550,9 @@ def _build_translation_preview_payload(doc: TranslationDoc) -> dict:
     if file_type == "pdf" and output_path and os.path.exists(output_path):
         payload["type"] = "pdf"
         payload["file_path"] = f"/api/translation/docs/{doc.id}/raw"
-        payload["content"] = _read_translation_file_preview(doc) or fallback
+        payload["content"] = _read_translation_file_preview(doc, variant) or fallback
         return payload
-    content = _read_translation_file_preview(doc) or fallback
+    content = _read_translation_file_preview(doc, variant) or fallback
     if content.strip():
         payload["content"] = content
         payload["type"] = "text"
@@ -3533,31 +3472,61 @@ def _collect_docx_container_paragraphs(container, paragraphs_to_translate):
 
 
 _DOCX_HEADER_FOOTER_PART_RE = re.compile(r"/word/(header|footer)\d*\.xml$")
+_DOCX_BODY_PART_RE = re.compile(r"/word/document\.xml$")
 _DOCX_PAGE_NUMBER_ONLY_RE = re.compile(r"^[0-9IVXLCDMivxlcdm\s\-./]+$")
+
+
+def _docx_xml_paragraph_entries(part_name, paragraphs):
+    """Filter paragraphs worth translating into (part_name, para, text_nodes, text)."""
+    for para in paragraphs:
+        text_nodes = list(para.iter(f"{_WORD_NS}t"))
+        if not text_nodes:
+            continue
+        text = "".join(node.text or "" for node in text_nodes)
+        if not text.strip():
+            continue
+        # PAGE/NUMPAGES fields and page numbers are not translatable content.
+        if any(True for _ in para.iter(f"{_WORD_NS}instrText")) or any(True for _ in para.iter(f"{_WORD_NS}fldChar")):
+            continue
+        if _DOCX_PAGE_NUMBER_ONLY_RE.fullmatch(text.strip()):
+            continue
+        yield part_name, para, text_nodes, text
+
+
+def _docx_parts_matching(doc, part_re):
+    for part in doc.part.package.parts:
+        part_name = str(getattr(part, "partname", "") or "")
+        if not part_re.search(part_name):
+            continue
+        element = getattr(part, "element", None)
+        if element is not None:
+            yield part_name, element
 
 
 def _docx_header_footer_xml_paragraphs(doc):
     """Yield header/footer paragraphs, including text boxes missed by python-docx."""
-    for part in doc.part.package.parts:
-        part_name = str(getattr(part, "partname", "") or "")
-        if not _DOCX_HEADER_FOOTER_PART_RE.search(part_name):
-            continue
-        element = getattr(part, "element", None)
-        if element is None:
-            continue
-        for para in element.iter(f"{_WORD_NS}p"):
-            text_nodes = list(para.iter(f"{_WORD_NS}t"))
-            if not text_nodes:
-                continue
-            text = "".join(node.text or "" for node in text_nodes)
-            if not text.strip():
-                continue
-            # PAGE/NUMPAGES fields and page numbers are not translatable content.
-            if any(True for _ in para.iter(f"{_WORD_NS}instrText")) or any(True for _ in para.iter(f"{_WORD_NS}fldChar")):
-                continue
-            if _DOCX_PAGE_NUMBER_ONLY_RE.fullmatch(text.strip()):
-                continue
-            yield part_name, para, text_nodes, text
+    for part_name, element in _docx_parts_matching(doc, _DOCX_HEADER_FOOTER_PART_RE):
+        yield from _docx_xml_paragraph_entries(part_name, element.iter(f"{_WORD_NS}p"))
+
+
+def _docx_body_textbox_xml_paragraphs(doc):
+    """Yield body text-box paragraphs (including those inside table cells).
+
+    ``python-docx`` does not expose text-box paragraphs through its ``paragraphs``
+    or ``tables`` API. Both legacy VML (``w:pict``) and DrawingML (``w:drawing``)
+    text boxes keep their content in ``w:txbxContent``, so one scan covers both.
+    Ordinary body paragraphs are skipped: they are collected from the document
+    model and are already translated separately.
+    """
+    seen = set()
+    for part_name, element in _docx_parts_matching(doc, _DOCX_BODY_PART_RE):
+        for textbox in element.iter(f"{_WORD_NS}txbxContent"):
+            for entry in _docx_xml_paragraph_entries(part_name, textbox.iter(f"{_WORD_NS}p")):
+                key = id(entry[1])
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield entry
 
 
 def _apply_translated_text_to_docx_xml_paragraph(text_nodes, translated: str):
@@ -3611,12 +3580,21 @@ def _translate_docx(fpath: str, engine: str, model: str, source_lang: str, targe
                 known_translations[texts[i]] = translated
                 _apply_translated_text_to_docx_paragraph(para, translated)
 
-    # Text boxes in headers/footers are not exposed by python-docx's paragraph API.
-    # Translate them from the raw story XML so no visible header/footer text is missed.
-    header_footer_entries = list(_docx_header_footer_xml_paragraphs(doc))
+    # Text boxes are not exposed by python-docx's paragraph API. Translate them
+    # from the raw XML so no visible text in the body, tables, headers or footers
+    # is missed. Header/footer paragraphs already went through the document model
+    # above, so skip them here: applying a translation twice would produce
+    # "EN:EN:..." values.
+    translated_paragraph_ids = {id(paragraph._p) for paragraph in paragraphs_to_translate}
+    xml_entries = [
+        entry
+        for entry in _docx_header_footer_xml_paragraphs(doc)
+        if id(entry[1]) not in translated_paragraph_ids
+    ]
+    xml_entries.extend(_docx_body_textbox_xml_paragraphs(doc))
     missing_texts = []
     seen_missing = set()
-    for _, _, _, text in header_footer_entries:
+    for _, _, _, text in xml_entries:
         if text not in known_translations and text not in seen_missing:
             seen_missing.add(text)
             missing_texts.append(text)
@@ -3626,7 +3604,7 @@ def _translate_docx(fpath: str, engine: str, model: str, source_lang: str, targe
         missing_translations = dict(zip(missing_texts, translated_missing))
         known_translations.update(missing_translations)
 
-    for part_name, _, text_nodes, text in header_footer_entries:
+    for part_name, _, text_nodes, text in xml_entries:
         translated = known_translations.get(text, text)
         _apply_translated_text_to_docx_xml_paragraph(text_nodes, translated)
         all_original.append(text)
@@ -3636,6 +3614,99 @@ def _translate_docx(fpath: str, engine: str, model: str, source_lang: str, targe
     doc.save(out_buf)
     out_buf.seek(0)
     return out_buf.read(), all_original, all_translated
+
+
+def _docx_bilingual_text_entries(doc):
+    """Yield (paragraph, text_nodes, text) for every paragraph that should be bilingual.
+
+    Covers body paragraphs, table-cell paragraphs, text boxes and header/footer
+    paragraphs. Text-box entries are de-duplicated so nested shapes are not
+    translated twice.
+    """
+    from docx.oxml.ns import qn
+
+    entries = []
+    seen = set()
+
+    for part_name, element in _docx_parts_matching(doc, re.compile(r"/word/(document|header\d*|footer\d*)\.xml$")):
+        for para in element.iter(f"{_WORD_NS}p"):
+            key = id(para)
+            if key in seen:
+                continue
+            text_nodes = list(para.iter(f"{_WORD_NS}t"))
+            if not text_nodes:
+                continue
+            text = "".join(node.text or "" for node in text_nodes)
+            if not text.strip():
+                continue
+            if any(True for _ in para.iter(f"{_WORD_NS}instrText")) or any(True for _ in para.iter(f"{_WORD_NS}fldChar")):
+                continue
+            if _DOCX_PAGE_NUMBER_ONLY_RE.fullmatch(text.strip()):
+                continue
+            seen.add(key)
+            entries.append((para, text_nodes, text))
+    return entries
+
+
+def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "source"):
+    """Insert a translated clone next to every translated paragraph.
+
+    Works on body paragraphs, table cells, text boxes and header/footer parts so
+    Word headers and footers are bilingual as well.
+    """
+    from copy import deepcopy
+
+    # Paragraph text drops <w:tab>/<w:br> elements, while stored pairs keep them as
+    # whitespace. Match on a whitespace-free key so tab-separated text still pairs.
+    compact_map = {
+        re.sub(r"\s+", "", str(original)): translated
+        for original, translated in translation_map.items()
+        if str(original).strip()
+    }
+
+    def lookup(text: str) -> str:
+        translated = translation_map.get(text)
+        if translated:
+            return translated
+        return compact_map.get(re.sub(r"\s+", "", text), "")
+
+    first_is_source = _normalize_bilingual_order(order) == "source"
+    for para, _, text in _docx_bilingual_text_entries(doc):
+        translated = lookup(text).strip()
+        if not translated or translated == text:
+            continue
+        clone = deepcopy(para)
+        # Drop embedded drawings/pictures so images are not duplicated in the
+        # translation line (the original paragraph keeps them).
+        for tag in (f"{_WORD_NS}drawing", f"{_WORD_NS}pict", f"{_WORD_NS}object"):
+            for el in list(clone.iter(tag)):
+                parent = el.getparent()
+                if parent is not None:
+                    parent.remove(el)
+        _apply_text_to_docx_element_preserving_format(clone, translated)
+        if first_is_source:
+            para.addnext(clone)
+        else:
+            para.addprevious(clone)
+
+
+def _build_bilingual_docx(
+    source_path: str, translation_map: dict, order: str = "source"
+) -> bytes:
+    """Build a DOCX where each original paragraph is followed by its translation.
+
+    Covers body paragraphs, table cells, text boxes and header/footer paragraphs.
+    Reuses translations produced by ``_translate_docx`` (no extra AI calls).
+    Images and drawings are not duplicated in the inserted translation line.
+    """
+    from docx import Document
+
+    doc = Document(source_path)
+    _insert_bilingual_paragraphs(doc, translation_map, order)
+    out_buf = io.BytesIO()
+    doc.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read()
 
 
 _XLSX_INLINE_RPR_RE = re.compile(
@@ -3769,6 +3840,54 @@ def _translate_xlsx(fpath: str, engine: str, model: str, source_lang: str, targe
     wb.save(out_buf)
     out_buf.seek(0)
     return out_buf.read(), all_original, all_translated
+
+
+def _build_bilingual_xlsx(
+    source_path: str, translation_map: dict, order: str = "source"
+) -> bytes:
+    """Build an XLSX where every translated cell stacks original and translation.
+
+    Cell values become ``original\\ntranslation`` (or the reverse when the caller
+    asks for translation first) and wrap text so both lines stay visible in place.
+    Sheet names and header/footer text keep their original values.
+    """
+    wb = _load_xlsx_workbook_compat(source_path)
+    first_is_source = _normalize_bilingual_order(order) == "source"
+    for ws in wb.worksheets:
+        for header_footer_name in ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"]:
+            header_footer = getattr(ws, header_footer_name, None)
+            if not header_footer:
+                continue
+            for part_name in ["left", "center", "right"]:
+                part = getattr(header_footer, part_name, None)
+                text = str(getattr(part, "text", "") or "").strip()
+                if not text:
+                    continue
+                translated = (translation_map.get(text) or "").strip()
+                if not translated or translated == text:
+                    continue
+                first, second = (text, translated) if first_is_source else (translated, text)
+                part.text = f"{first}\n{second}"
+
+        for row in ws.iter_rows():
+            for cell in row:
+                value = cell.value
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                text = value.strip()
+                translated = (translation_map.get(text) or "").strip()
+                if not translated or translated == text:
+                    continue
+                first, second = (text, translated) if first_is_source else (translated, text)
+                cell.value = f"{first}\n{second}"
+                alignment = copy(cell.alignment)
+                alignment.wrap_text = True
+                cell.alignment = alignment
+
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read()
 
 
 def _translate_pdf(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
@@ -4972,6 +5091,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
         translated_filename = _translate_filename(base_name, source_lang, target_lang, model, engine=engine, db=db)
         output_filename = f"{translated_filename}{ext}"
         output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
+        bilingual_filename = ""
 
         all_original_parts = []
         all_translated_parts = []
@@ -5103,14 +5223,35 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             translated_bytes, orig, trans = _translate_docx(file_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
+            output_filename = f"{translated_filename}_单语{ext}"
+            output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
+            bilingual_filename = f"{translated_filename}_双语{ext}"
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
+            try:
+                bilingual_bytes = _build_bilingual_docx(file_path, dict(zip(orig, trans)))
+                with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
+                    f.write(bilingual_bytes)
+            except Exception as bilingual_exc:
+                # Single-language output is still valid; do not fail the whole job.
+                bilingual_filename = ""
+                print(f"[translation] bilingual docx build failed: {bilingual_exc}", file=sys.stderr)
         elif ext in (".xlsx", ".xls"):
             translated_bytes, orig, trans = _translate_xlsx(file_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
+            output_filename = f"{translated_filename}_单语{ext}"
+            output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
+            bilingual_filename = f"{translated_filename}_双语{ext}"
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
+            try:
+                bilingual_bytes = _build_bilingual_xlsx(file_path, dict(zip(orig, trans)))
+                with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
+                    f.write(bilingual_bytes)
+            except Exception as bilingual_exc:
+                bilingual_filename = ""
+                print(f"[translation] bilingual xlsx build failed: {bilingual_exc}", file=sys.stderr)
         elif ext == ".md":
             translated_bytes, orig, trans = _translate_markdown(file_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
@@ -5159,6 +5300,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
         if doc:
             usage_stats = _snapshot_translation_usage_stats()
             doc.translated_filename = output_filename
+            doc.bilingual_filename = bilingual_filename
             doc.original_content = original_content[:8000]
             doc.translated_content = translated_content[:8000]
             doc.bilingual_pairs = bilingual_pairs
@@ -5178,7 +5320,12 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             _clear_translation_stats_cache(doc.batch_id)
 
         with _translate_tasks_lock:
-            _translate_tasks[doc_id] = {"status": "completed", "error": None, "translated_filename": output_filename}
+            _translate_tasks[doc_id] = {
+                "status": "completed",
+                "error": None,
+                "translated_filename": output_filename,
+                "bilingual_filename": bilingual_filename,
+            }
 
     except Exception as e:
         error_msg = str(e)
@@ -5451,7 +5598,12 @@ async def get_translate_file_status(
         return _status_payload(
             status="completed",
             translated_filename=fn,
+            bilingual_filename=doc.bilingual_filename or "",
             download_url=f"/api/translation/download/{doc_id}",
+            bilingual_download_url=(
+                f"/api/translation/download/{doc_id}?variant=bilingual"
+                if doc.bilingual_filename else None
+            ),
             error=None,
         )
 
@@ -5485,11 +5637,17 @@ async def get_translate_file_status(
                     db.commit()
                     _clear_translation_stats_cache(doc.batch_id)
                 return _status_payload(status="error", error=error_msg)
+        task_bilingual = task.get("bilingual_filename", "")
         return _status_payload(
             status=task["status"],
             error=task.get("error"),
             translated_filename=task.get("translated_filename", ""),
+            bilingual_filename=task_bilingual,
             download_url=f"/api/translation/download/{doc_id}" if task["status"] == "completed" else None,
+            bilingual_download_url=(
+                f"/api/translation/download/{doc_id}?variant=bilingual"
+                if task["status"] == "completed" and task_bilingual else None
+            ),
             stage=stage,
             progress=progress,
         )
@@ -5545,12 +5703,18 @@ async def cancel_translate_file(
 @router.get("/download/{doc_id}")
 async def download_translated_file(
     doc_id: int,
+    variant: str = Query("monolingual", pattern="^(monolingual|bilingual)$"),
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
     doc = _require_translation_doc_access(db, doc_id, current_user)
 
-    output_filename = doc.translated_filename
+    if variant == "bilingual":
+        output_filename = doc.bilingual_filename or ""
+        if not output_filename:
+            raise HTTPException(status_code=404, detail="该文档没有双语译文")
+    else:
+        output_filename = doc.translated_filename
     if not output_filename or output_filename.startswith("ERROR:"):
         raise HTTPException(status_code=404, detail="翻译尚未完成或失败")
 
@@ -5590,9 +5754,12 @@ async def export_bilingual_document(
 
     content, filename = _render_bilingual_export(doc, pairs, order)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
+    media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     return StreamingResponse(
         io.BytesIO(content),
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        media_type=media_type,
         headers=headers,
     )
 
@@ -5613,7 +5780,7 @@ async def export_bilingual_text(
         target_lang=req.target_lang,
     )
     pairs = _split_text_pairs(source_text, translated_text)
-    content, filename = _build_bilingual_docx(
+    content, filename = _build_bilingual_text_docx(
         doc,
         pairs,
         req.order,
@@ -5638,11 +5805,12 @@ def _split_text_pairs(source_text: str, translated_text: str) -> list[dict]:
 @router.get("/docs/{doc_id}/preview")
 async def preview_translated_file(
     doc_id: int,
+    variant: str = Query("monolingual", pattern="^(monolingual|bilingual)$"),
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
     doc = _require_translation_doc_access(db, doc_id, current_user)
-    return _build_translation_preview_payload(doc)
+    return _build_translation_preview_payload(doc, variant)
 
 
 @router.get("/docs/{doc_id}/raw")

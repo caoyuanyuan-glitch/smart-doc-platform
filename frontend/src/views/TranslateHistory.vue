@@ -50,7 +50,7 @@
               {{ formatDateTime(row.created_at) }}
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="400" fixed="right" align="center">
+          <el-table-column label="操作" width="300" fixed="right" align="center">
             <template #default="{ row }">
               <el-button size="small" @click="handlePreview(row)">
                 <el-icon><View /></el-icon>
@@ -178,7 +178,8 @@ function handlePreview(doc) {
 
 async function handleDownload(doc) {
   try {
-    await translationAPI.downloadTranslatedDoc(doc.id, doc.translated_filename || doc.filename)
+    const filename = doc.translated_filename || doc.filename
+    await translationAPI.downloadTranslatedDoc(doc.id, filename)
     ElMessage.success('下载已开始')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')
@@ -189,9 +190,11 @@ async function handleDownload(doc) {
 async function handleBilingualDownload(doc, order = 'source') {
   exportingId.value = doc.id
   try {
-    const baseName = String(doc.filename || doc.translated_filename || 'document').replace(/\.[^.]+$/, '')
+    const sourceName = String(doc.filename || doc.translated_filename || 'document.docx')
+    const baseName = sourceName.replace(/\.[^.]+$/, '')
+    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
     const suffix = order === 'target' ? '译文-原文' : '原文-译文'
-    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_${suffix}.docx`, order)
+    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_${suffix}${extension}`, order)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')

@@ -501,7 +501,11 @@ export const translationAPI = {
       ...(completedOnly ? { completed_only: true } : {})
     }
   }),
-  downloadTranslatedDoc: (id, filename) => downloadBlob(`/translation/download/${id}`, filename),
+  downloadTranslatedDoc: (id, filename, variant) => downloadBlob(
+    `/translation/download/${id}`,
+    filename,
+    variant ? { params: { variant } } : {}
+  ),
   downloadBilingualDoc: (id, filename, order = 'source') =>
     downloadBlob(`/translation/docs/${id}/export/bilingual`, filename, { params: { order } }),
   downloadBilingualText: (data, filename) => {
@@ -513,7 +517,10 @@ export const translationAPI = {
       return response
     })
   },
-  previewTranslatedDoc: (id) => instance.get(`/translation/docs/${id}/preview`),
+  previewTranslatedDoc: (id, variant) => instance.get(
+    `/translation/docs/${id}/preview`,
+    variant ? { params: { variant } } : {}
+  ),
   previewTranslatedDocRaw: (id) => instance.get(`/translation/docs/${id}/raw`, { responseType: 'blob' }),
   getDoc: (id) => instance.get(`/translation/docs/${id}`),
   deleteDoc: (id) => instance.delete(`/translation/docs/${id}`),

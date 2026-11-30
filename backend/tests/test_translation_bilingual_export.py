@@ -262,7 +262,7 @@ class TranslationBilingualExportTest(unittest.TestCase):
 
         exported = Document(BytesIO(content))
         body_blocks = _body_blocks(exported)
-        self.assertEqual(len(body_blocks), 8)
+        self.assertEqual(len(body_blocks), 7)
         self.assertEqual([_block_text(item) for item in body_blocks], [
             "1 产品概述",
             "1 Overview",
@@ -270,8 +270,7 @@ class TranslationBilingualExportTest(unittest.TestCase):
             "Bold title: body text ABC-123.",
             "居中段落",
             "Centered paragraph",
-            "表头甲表头乙",
-            "Header AHeader B",
+            "表头甲\nHeader A表头乙\nHeader B",
         ])
 
         heading = body_blocks[0]
@@ -286,8 +285,12 @@ class TranslationBilingualExportTest(unittest.TestCase):
 
         self.assertEqual(body_blocks[4].alignment, WD_ALIGN_PARAGRAPH.CENTER)
 
-        self.assertEqual([cell.text for cell in body_blocks[6].rows[0].cells], ["表头甲", "表头乙"])
-        self.assertEqual(body_blocks[7].rows[0].cells[0].text, "Header A")
+        # Tables stay a single block; each cell stacks original above translation.
+        table_cells = body_blocks[6].rows[0].cells
+        self.assertEqual(
+            [[paragraph.text for paragraph in cell.paragraphs] for cell in table_cells],
+            [["表头甲", "Header A"], ["表头乙", "Header B"]],
+        )
 
     def test_translated_text_is_not_split_mid_word(self):
         source_path = Path(tempfile.mkdtemp()) / "toc.docx"

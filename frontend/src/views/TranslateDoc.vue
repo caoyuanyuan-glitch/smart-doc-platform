@@ -428,8 +428,10 @@ function createJob(filename) {
     doc_id: null,
     original_filename: filename,
     translated_filename: '',
+    bilingual_filename: '',
     translated_preview: '',
     download_url: '',
+    bilingual_download_url: '',
     status: 'submitting',
     error: '',
     pollingCount: 0,
@@ -457,8 +459,10 @@ async function restoreLatestBatchJobs() {
       doc_id: doc.id,
       original_filename: doc.filename,
       translated_filename: doc.translated_filename || '',
+      bilingual_filename: doc.bilingual_filename || '',
       translated_preview: doc.translated_preview || '',
       download_url: doc.translated_filename ? `/api/translation/download/${doc.id}` : '',
+      bilingual_download_url: doc.bilingual_filename ? `/api/translation/download/${doc.id}?variant=bilingual` : '',
       status: doc.translated_filename
         ? (String(doc.translated_filename).startsWith('ERROR:') ? 'error' : (String(doc.translated_filename).startsWith('CANCELED:') ? 'canceled' : 'completed'))
         : 'processing',
@@ -509,8 +513,10 @@ function startPolling(jobKey, docId) {
           doc_id: docId,
           original_filename: statusData.original_filename || '',
           translated_filename: statusData.translated_filename || '',
+          bilingual_filename: statusData.bilingual_filename || '',
           translated_preview: statusData.translated_preview || currentJob.translated_preview || '',
           download_url: statusData.download_url || `/api/translation/download/${docId}`,
+          bilingual_download_url: statusData.bilingual_download_url || '',
           status: 'completed',
           error: '',
           source_word_count: Number(statusData.source_word_count || 0),
@@ -645,9 +651,11 @@ async function downloadBilingualFile(job, order = 'source') {
   if (!job?.doc_id) return
   exportingJobKey.value = job.jobKey
   try {
-    const baseName = String(job.original_filename || job.translated_filename || 'document').replace(/\.[^.]+$/, '')
+    const sourceName = String(job.original_filename || job.translated_filename || 'document.docx')
+    const baseName = sourceName.replace(/\.[^.]+$/, '')
+    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
     const suffix = order === 'target' ? '译文-原文' : '原文-译文'
-    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_${suffix}.docx`, order)
+    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_${suffix}${extension}`, order)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')
