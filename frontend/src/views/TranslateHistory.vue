@@ -50,26 +50,39 @@
               {{ formatDateTime(row.created_at) }}
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="380" fixed="right" align="center">
+          <el-table-column label="操作" width="300" fixed="right" align="center">
             <template #default="{ row }">
               <el-button size="small" @click="handlePreview(row)">
                 <el-icon><View /></el-icon>
                 预览
               </el-button>
-              <template v-if="row.bilingual_filename">
-                <el-button size="small" type="primary" plain @click="handleDownload(row, 'bilingual')">
+              <el-dropdown
+                trigger="click"
+                :disabled="exportingId === row.id"
+                @command="(command) => handleDownloadCommand(row, command)"
+              >
+                <el-button size="small" :loading="exportingId === row.id">
                   <el-icon><Download /></el-icon>
-                  双语
+                  下载
+                  <el-icon class="el-icon--right"><ArrowDown /></el-icon>
                 </el-button>
-                <el-button size="small" @click="handleDownload(row, 'monolingual')">
-                  <el-icon><Download /></el-icon>
-                  单语
-                </el-button>
-              </template>
-              <el-button v-else size="small" @click="handleDownload(row)">
-                <el-icon><Download /></el-icon>
-                下载
-              </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="translated">
+                      <el-icon><Document /></el-icon>
+                      下载译文
+                    </el-dropdown-item>
+                    <el-dropdown-item command="source-target" divided :disabled="!row.bilingual_available">
+                      <el-icon><Sort /></el-icon>
+                      原文在上，译文在下
+                    </el-dropdown-item>
+                    <el-dropdown-item command="target-source" :disabled="!row.bilingual_available">
+                      <el-icon><Sort /></el-icon>
+                      译文在上，原文在下
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
               <el-button size="small" type="danger" @click="handleDelete(row)">
                 <el-icon><Delete /></el-icon>
                 删除
@@ -86,13 +99,14 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Download, View, Delete } from '@element-plus/icons-vue'
+import { Download, View, Delete, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
 
 const router = useRouter()
 const documents = ref([])
 const selectedIds = ref([])
 const loading = ref(false)
+const exportingId = ref(null)
 
 function handleSelectionChange(selection) {
   selectedIds.value = selection.map(row => row.id)
@@ -162,17 +176,40 @@ function handlePreview(doc) {
   router.push({ name: 'TranslatePreview', params: { id: String(doc.id) } })
 }
 
-async function handleDownload(doc, variant) {
+async function handleDownload(doc) {
   try {
-    const filename = variant === 'bilingual'
-      ? (doc.bilingual_filename || doc.translated_filename || doc.filename)
-      : (doc.translated_filename || doc.filename)
-    await translationAPI.downloadTranslatedDoc(doc.id, filename, variant)
+    const filename = doc.translated_filename || doc.filename
+    await translationAPI.downloadTranslatedDoc(doc.id, filename)
     ElMessage.success('下载已开始')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '下载译文失败')
     ElMessage.error(message)
   }
+}
+
+async function handleBilingualDownload(doc, order = 'source') {
+  exportingId.value = doc.id
+  try {
+    const sourceName = String(doc.filename || doc.translated_filename || 'document.docx')
+    const baseName = sourceName.replace(/\.[^.]+$/, '')
+    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_${suffix}${extension}`, order)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingId.value = null
+  }
+}
+
+function handleDownloadCommand(doc, command) {
+  if (command === 'translated') {
+    handleDownload(doc)
+    return
+  }
+  handleBilingualDownload(doc, command === 'target-source' ? 'target' : 'source')
 }
 
 async function handleDelete(doc) {

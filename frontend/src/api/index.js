@@ -506,11 +506,24 @@ export const translationAPI = {
     filename,
     variant ? { params: { variant } } : {}
   ),
+  downloadBilingualDoc: (id, filename, order = 'source') =>
+    downloadBlob(`/translation/docs/${id}/export/bilingual`, filename, { params: { order } }),
+  downloadBilingualText: (data, filename) => {
+    return instance.post('/translation/export/bilingual', data, {
+      responseType: 'blob',
+      transformResponse: [(payload) => payload]
+    }).then((response) => {
+      triggerBlobDownload(response.data, filename)
+      return response
+    })
+  },
   previewTranslatedDoc: (id, variant) => instance.get(
     `/translation/docs/${id}/preview`,
     variant ? { params: { variant } } : {}
   ),
   previewTranslatedDocRaw: (id) => instance.get(`/translation/docs/${id}/raw`, { responseType: 'blob' }),
+  getSelfCheck: (id) => instance.get(`/translation/docs/${id}/self-check`),
+  runSelfCheck: (id) => instance.post(`/translation/docs/${id}/self-check`, {}, { timeout: 120000 }),
   getDoc: (id) => instance.get(`/translation/docs/${id}`),
   deleteDoc: (id) => instance.delete(`/translation/docs/${id}`),
   getStats: (batchId) => instance.get('/translation/stats', {

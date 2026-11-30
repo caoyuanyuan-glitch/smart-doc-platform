@@ -1,8 +1,57 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
+import fs from 'node:fs'
+import path from 'node:path'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+
+const projectRoot = path.dirname(fileURLToPath(import.meta.url))
+const sourceDir = path.join(projectRoot, 'src')
+const elementPlusComponentsDir = path.join(
+  projectRoot,
+  'node_modules/element-plus/es/components'
+)
+
+function listSourceFiles(dir) {
+  if (!fs.existsSync(dir)) return []
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+  return entries.flatMap((entry) => {
+    const fullPath = path.join(dir, entry.name)
+    if (entry.isDirectory()) return listSourceFiles(fullPath)
+    return /\.(vue|js|ts)$/.test(entry.name) ? [fullPath] : []
+  })
+}
+
+function toKebabCase(name) {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1-$2')
+    .toLowerCase()
+}
+
+// 路由页为懒加载，unplugin-vue-components 在转换阶段才注入 Element Plus 样式，
+// 运行时首次访问会触发二次预构建并整页刷新。这里在启动前扫描模板标签，
+// 把对应组件样式一次性纳入预构建，避免运行中重载。
+function collectElementPlusStyleDeps() {
+  if (!fs.existsSync(elementPlusComponentsDir)) return []
+  const names = new Set()
+  for (const file of listSourceFiles(sourceDir)) {
+    const code = fs.readFileSync(file, 'utf8')
+    for (const match of code.matchAll(/<el-([a-z0-9-]+)/g)) {
+      names.add(match[1])
+    }
+    for (const match of code.matchAll(/<(El[A-Z][A-Za-z0-9]*)/g)) {
+      names.add(toKebabCase(match[1].slice(2)))
+    }
+  }
+  return [...names]
+    .filter((name) =>
+      fs.existsSync(path.join(elementPlusComponentsDir, name, 'style/css.mjs'))
+    )
+    .sort()
+    .map((name) => `element-plus/es/components/${name}/style/css`)
+}
 
 export default defineConfig({
   plugins: [
@@ -32,13 +81,18 @@ export default defineConfig({
   },
   optimizeDeps: {
     holdUntilCrawlEnd: true,
+    // 路由页面为懒加载，默认只扫描 index.html 会在运行时才发现新的
+    // Element Plus 组件依赖，触发二次预构建并强制整页刷新。预先扫描
+    // 全部源码，把依赖一次性收集完整。
+    entries: ['./index.html', './src/**/*.{vue,js,ts}'],
     include: [
       'vue',
       'vue-router',
       'pinia',
       'axios',
       'element-plus',
-      'element-plus/es'
+      'element-plus/es',
+      ...collectElementPlusStyleDeps()
     ]
   },
   build: {

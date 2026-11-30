@@ -22,24 +22,53 @@
           <el-tag type="info">{{ preview.file_type || '文档' }}</el-tag>
         </div>
         <div class="header-actions">
+          <el-tag
+            v-if="selfCheck?.status"
+            class="self-check-tag"
+            :type="selfCheckTagType(selfCheck.status)"
+            effect="light"
+            @click="openSelfCheck"
+          >
+            {{ selfCheckLabel(selfCheck.status) }}
+          </el-tag>
           <el-radio-group v-if="hasBilingual" v-model="previewVariant" size="small" @change="loadPreview">
             <el-radio-button value="monolingual">单语</el-radio-button>
             <el-radio-button value="bilingual">双语</el-radio-button>
           </el-radio-group>
-          <template v-if="hasBilingual && previewVariant === 'bilingual'">
-            <el-button type="primary" plain @click="handleDownload('bilingual')">
+          <el-dropdown
+            trigger="click"
+            :disabled="exportingBilingual"
+            @command="handleDownloadCommand"
+          >
+            <el-button type="primary" :loading="exportingBilingual">
               <el-icon><Download /></el-icon>
-              下载双语
+              下载
+              <el-icon class="el-icon--right"><ArrowDown /></el-icon>
             </el-button>
-            <el-button @click="handleDownload('monolingual')">
-              <el-icon><Download /></el-icon>
-              下载单语
-            </el-button>
-          </template>
-          <el-button v-else type="primary" @click="handleDownload('monolingual')">
-            <el-icon><Download /></el-icon>
-            下载文档
-          </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="translated">
+                  <el-icon><Document /></el-icon>
+                  下载译文
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="source-target"
+                  divided
+                  :disabled="preview.bilingual_available === false"
+                >
+                  <el-icon><Sort /></el-icon>
+                  原文在上，译文在下
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="target-source"
+                  :disabled="preview.bilingual_available === false"
+                >
+                  <el-icon><Sort /></el-icon>
+                  译文在上，原文在下
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </div>
 
@@ -59,6 +88,38 @@
         </div>
       </div>
     </div>
+
+    <el-dialog v-model="selfCheckDialogVisible" title="翻译自检报告" width="72%">
+      <el-skeleton v-if="selfCheckLoading" :rows="6" animated />
+      <template v-else>
+        <div v-if="selfCheckReport" class="self-check-overview">
+          <el-tag :type="selfCheckTagType(selfCheckReport.status)" effect="light">
+            {{ selfCheckLabel(selfCheckReport.status) }}
+          </el-tag>
+          <el-tag v-if="selfCheckReport.auto_fix?.changed" type="success" effect="light">
+            已自动修正 {{ selfCheckReport.auto_fix.changed_pairs || 0 }} 段
+          </el-tag>
+          <span v-if="selfCheckReport.auto_fix?.changed" class="self-check-fix-detail">
+            问题 {{ selfCheckReport.auto_fix.before_issue_count }} → {{ selfCheckReport.auto_fix.after_issue_count }}
+          </span>
+          <span>{{ selfCheckReport.summary || '暂无自检结论' }}</span>
+        </div>
+        <div v-if="(selfCheckReport?.issues || []).length" class="self-check-issue-list">
+          <div v-for="(issue, index) in selfCheckReport.issues" :key="`${issue.kind}-${index}`" class="self-check-issue">
+            <div class="self-check-issue-head">
+              <el-tag :type="severityTagType(issue.severity)" size="small" effect="plain">
+                {{ severityLabel(issue.severity) }}
+              </el-tag>
+              <span class="self-check-issue-location">{{ issue.location || '全局' }}</span>
+              <span class="self-check-issue-message">{{ issue.message }}</span>
+            </div>
+            <div v-if="issue.source_text" class="self-check-issue-text">原文：{{ issue.source_text }}</div>
+            <div v-if="issue.target_text" class="self-check-issue-text">译文：{{ issue.target_text }}</div>
+          </div>
+        </div>
+        <el-empty v-else description="未发现漏译、错译或格式问题" />
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -66,7 +127,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Download, Loading, WarningFilled, Document } from '@element-plus/icons-vue'
+import { ArrowLeft, Download, Loading, WarningFilled, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
 
 const route = useRoute()
@@ -75,8 +136,13 @@ const loading = ref(true)
 const error = ref('')
 const preview = ref({})
 const objectUrl = ref('')
+const exportingBilingual = ref(false)
 const previewVariant = ref('monolingual')
 const hasBilingual = ref(false)
+const selfCheck = ref(null)
+const selfCheckDialogVisible = ref(false)
+const selfCheckLoading = ref(false)
+const selfCheckReport = ref(null)
 
 function goBack() {
   router.push({ name: 'TranslateHistory' })
@@ -105,6 +171,9 @@ async function loadPreview() {
     preview.value = resp.data || {}
     const meta = await translationAPI.getDoc(id)
     hasBilingual.value = Boolean(meta.data?.bilingual_filename)
+    selfCheck.value = meta.data?.self_check_status
+      ? { status: meta.data.self_check_status, summary: meta.data.self_check_summary || '' }
+      : null
     if (preview.value.type === 'image' || preview.value.type === 'pdf') {
       const raw = await translationAPI.previewTranslatedDocRaw(id)
       objectUrl.value = URL.createObjectURL(raw.data)
@@ -113,6 +182,48 @@ async function loadPreview() {
     error.value = e.response?.data?.detail || '加载预览数据失败'
   } finally {
     loading.value = false
+  }
+}
+
+function selfCheckTagType(status) {
+  if (status === 'passed') return 'success'
+  if (status === 'warning') return 'warning'
+  if (status === 'failed') return 'danger'
+  return 'info'
+}
+
+function selfCheckLabel(status) {
+  if (status === 'passed') return '自检通过'
+  if (status === 'warning') return '需复核'
+  if (status === 'failed') return '发现问题'
+  return '未自检'
+}
+
+function severityTagType(severity) {
+  if (severity === 'high') return 'danger'
+  if (severity === 'medium') return 'warning'
+  return 'info'
+}
+
+function severityLabel(severity) {
+  if (severity === 'high') return '高'
+  if (severity === 'medium') return '中'
+  return '低'
+}
+
+async function openSelfCheck() {
+  const id = route.params.id
+  if (!id) return
+  selfCheckDialogVisible.value = true
+  selfCheckLoading.value = true
+  try {
+    const res = await translationAPI.getSelfCheck(id)
+    selfCheckReport.value = res.data
+    selfCheck.value = { status: res.data.status, summary: res.data.summary }
+  } catch (e) {
+    ElMessage.error('加载自检报告失败')
+  } finally {
+    selfCheckLoading.value = false
   }
 }
 
@@ -131,6 +242,33 @@ async function handleDownload(variant = 'monolingual') {
     const message = await getBlobErrorMessage(error, '下载译文失败')
     ElMessage.error(message)
   }
+}
+
+async function handleBilingualDownload(order = 'source') {
+  const id = route.params.id
+  if (!id) return
+  exportingBilingual.value = true
+  try {
+    const sourceName = String(preview.value.filename || preview.value.translated_filename || 'document.docx')
+    const baseName = sourceName.replace(/\.[^.]+$/, '')
+    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(id, `${baseName}_${suffix}${extension}`, order)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingBilingual.value = false
+  }
+}
+
+function handleDownloadCommand(command) {
+  if (command === 'translated') {
+    handleDownload()
+    return
+  }
+  handleBilingualDownload(command === 'target-source' ? 'target' : 'source')
 }
 
 onMounted(() => {
@@ -204,6 +342,68 @@ onBeforeUnmount(() => {
 
 .header-actions {
   margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.self-check-tag {
+  cursor: pointer;
+}
+
+.self-check-overview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: #f9fafb;
+  color: #374151;
+}
+
+.self-check-fix-detail {
+  font-size: 12px;
+  color: #047857;
+}
+
+.self-check-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.self-check-issue {
+  padding: 12px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.self-check-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.self-check-issue-location {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.self-check-issue-message {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.self-check-issue-text {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #6b7280;
+  word-break: break-word;
 }
 
 .preview-body {

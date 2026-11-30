@@ -86,8 +86,8 @@ Git 与自检工作流
 - Context: Agent 在执行审核模块 AI 调用排障时发现；2026-09-22 补充提示词分层与输出截断排查
 - Category: 环境配置
 - Instructions:
-  - 跟踪的 backend/runtime.env 只放 provider / base URL / model 与部署开关，不放 API Key
-  - 密钥由 IT 补到平台环境变量或本机 backend/runtime.env.local；2026-11-10 用户明确：本轮不吊销、不重签，后面 IT 补充
+  - `backend/runtime.env` 与 `backend/runtime.env.local` 均已 gitignore；本机开发把 `DEEPSEEK_API_KEY` 放在 `backend/runtime.env`，不要提交、不要在回复里回显 Key
+  - 翻译模块当前默认用 DeepSeek：`DEFAULT_MODEL_PROVIDER=deepseek`，改完 runtime.env 必须重启后端（uvicorn 无 `--reload`），再用 `GET /api/translation/providers/status` 确认 `available` 含 deepseek
   - 审核模块 LLM provider 优先级: Qwen > Kimi > DeepSeek > ArkClaw > MCAI Proxy > Proxy
   - 排查 AI 审核结果异常时，先确认后端启动日志中的 provider 预热状态和审核日志中的 `AI客户端可用`、`providers=`、规范文件长度
   - 提示词分层：`app/utils/prompt_builder.py` 不在本仓库中，`ai_client` 恒走其 fallback 分支；但中文审核仍会经 fallback 的 `ReviewPromptBuilder.build_audit_system_prompt()` 调用 `review_rules.build_system_prompt()`（含 P3 语义规则），英文则使用内置英文 system prompt。看到 `prompt_builder 模块缺失` 告警不等于 P3 语义提示词未生效
@@ -154,7 +154,8 @@ Word 转 DITA 批量转换基线规则
   - 改写已导入的 IME zip 时，必须同步 `.dita` 文件名/`cms:number`、ditamap、`xref`、`jsonData.json`、`infotree.xml`（含 `out/` 副本）。只改 `.dita` 时 IME 仍显示旧类型
   - 重打包必须从原 zip 拷贝未改条目（文件名、UTF-8 flag、压缩方式、字节原样），只替换改过的文件；整包解压再 zip 会把 `image/` 中文名打成乱码，IME 报「解析xml文件失败！」
   - 把已有节点的 `DTC` 前缀改成 `DTO` 后，IME 更新匹配不到原编号，导入选新增
-  - 全量单测中这类失败属环境性预置、非回归，排查时不要浪费时间：`DocxHeadingDetectionTest`（缺 `.monkeycode-tmp-files/` 下的 `.docx` 样例及标题识别）、`test_polish_match_score`（润色模块数据）、`test_document_ocr_keeps_numbered_paragraphs`（缺 `tesseract`）
+  - 全量单测中这类失败属环境性预置、非回归，排查时不要浪费时间：`DocxHeadingDetectionTest`（缺 `.monkeycode-tmp-files/` 下的 `.docx` 样例及标题识别）、`test_polish_match_score`（润色模块数据）
+  - `test_document_ocr_keeps_numbered_paragraphs` 曾因缺 `tesseract` 失败；已通过 `apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y tesseract-ocr tesseract-ocr-chi-sim` 修复，现该用例可正常通过
   - 改完 `backend/app/api/convert.py` 必须重启后端（uvicorn 无 `--reload`），再用 API 端到端跑 617：`POST /api/auth/login`（表单 `admin/admin123`）取 token → `POST /api/convert/`（multipart：`source_file`、`target_format=dita`、`output_language=zh-CN`、`template_file`）→ 轮询 `GET /api/convert/{id}/progress` 到 `completed` → `GET /api/convert/{id}/download`
   - IDML 端到端要用合并包（`.idml` 与同级 `Links/` 打成一个 zip），因为独立 `.idml` 内不含 `Links/`，直接调 `_idml_to_markdown` 会得到 0 张图
   - 无原生 InDesign `Links/` 时，用 IME 导出包 `image/` 下的 SVG：去掉文件名 `G\d+_` 前缀，按主干（大小写不敏感）对齐 IDML `Link` 的 `.ai`/`.png` 主干，写入合并 zip 的 `Links/{idml主干}.svg`；`.ai` 由转换器按同名 `.svg` 替换
@@ -249,11 +250,11 @@ WorkBuddy 联动评审目录约定
   - 我处理 review 时以该目录中的最新轮次文件为准
 
 回复语言偏好
-- Date: 2026-10-14
-- Context: 用户明确要求用中文答复
+- Date: 2026-10-15
+- Context: 用户明确要求使用中文交流（合并 2026-10-14 的同类要求）
 - Category: 行为指令
 - Instructions:
-  - 与用户的对话、说明和总结统一使用中文
+  - 所有对用户的回复、进度说明与总结统一使用简体中文
   - 代码、命令、路径、报错原文保持原样，不翻译
 
 规则设计约束
@@ -276,10 +277,3 @@ WorkBuddy 联动评审目录约定
   - 阶段 2 评测每个文档至少跑 3 次取均值，召回≥70% 以均值判定
   - diagnose 温度试到 0 后若仍波动，停止换 provider/seed，改走多次取均值
   - DNBelab 句式库用 `backend/eval_docs/DNBelab-D4RS_试剂套装_句子分类汇总.md`（bundled 同名副本）；不要用 `structured_sentence_guide_d4rs_operations.md` 当评测句式库
-回复语言偏好
-- Date: 2026-10-15
-- Context: 用户明确要求使用中文交流
-- Category: 行为指令
-- Instructions:
-  - 所有对用户的回复、进度说明与总结统一使用简体中文
-    - 转换相关回归命令：`cd /workspace/backend && PYTHONPATH=/workspace/backend python3 -m pytest -q tests/test_convert_verify.py tests/test_convert_feedback.py tests/test_convert_dita_generation.py`（当前基线为 275 passed，另有 4 个 DocxHeadingDetectionTest 因缺样例失败）

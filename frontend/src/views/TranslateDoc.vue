@@ -138,6 +138,40 @@
                   <span>AI {{ Number(job.ai_word_count || 0).toLocaleString() }}</span>
                   <span>记忆库 {{ Number(job.memory_word_count || 0).toLocaleString() }}</span>
                 </div>
+                <div class="memory-match-summary">
+                  <span v-if="Number(job.memory_word_count || 0) > 0">记忆库命中 {{ Number(job.memory_word_count || 0).toLocaleString() }} 字</span>
+                  <span v-else>记忆库未命中，全部由 AI 翻译</span>
+                  <el-button
+                    v-if="(job.memory_matches || []).length"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="openMemoryMatches(job)"
+                  >
+                    查看 {{ job.memory_matches.length }} 条匹配详情
+                  </el-button>
+                  <span v-else-if="Number(job.memory_word_count || 0) > 0">均为完全匹配</span>
+                </div>
+                <div class="self-check-bar" :class="`is-${job.self_check?.status || 'none'}`">
+                  <div class="self-check-info">
+                    <el-tag :type="selfCheckTagType(job.self_check?.status)" size="small" effect="light">
+                      {{ selfCheckLabel(job.self_check?.status) }}
+                    </el-tag>
+                    <span class="self-check-summary">{{ job.self_check?.summary || '翻译完成后将自动检查并修正漏译、错译与格式问题' }}</span>
+                  </div>
+                  <div class="self-check-actions">
+                    <el-button link type="primary" size="small" @click="openSelfCheck(job)">查看明细</el-button>
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="selfCheckRunningKey === job.jobKey"
+                      @click="rerunSelfCheck(job)"
+                    >
+                      重新自检
+                    </el-button>
+                  </div>
+                </div>
                 <el-result icon="success" title="翻译完成" :sub-title="`原文件: ${job.original_filename}`">
                   <template #extra>
                     <div class="translated-file-meta">译文: {{ job.translated_filename || job.original_filename }}</div>
@@ -145,20 +179,33 @@
                       <el-icon><FolderOpened /></el-icon>
                       预览
                     </el-button>
-                    <template v-if="isBilingualVariantJob(job)">
-                      <el-button type="primary" plain @click="downloadBilingualFile(job)">
+                    <el-dropdown
+                      trigger="click"
+                      :disabled="exportingJobKey === job.jobKey"
+                      @command="(command) => handleDownloadCommand(job, command)"
+                    >
+                      <el-button type="primary" :loading="exportingJobKey === job.jobKey">
                         <el-icon><Download /></el-icon>
-                        双语
+                        下载
+                        <el-icon class="el-icon--right"><ArrowDown /></el-icon>
                       </el-button>
-                      <el-button type="primary" @click="downloadTranslatedFile(job)">
-                        <el-icon><Download /></el-icon>
-                        单语
-                      </el-button>
-                    </template>
-                    <el-button v-else type="primary" @click="downloadTranslatedFile(job)">
-                      <el-icon><Download /></el-icon>
-                      下载
-                    </el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="translated">
+                            <el-icon><Document /></el-icon>
+                            下载译文
+                          </el-dropdown-item>
+                          <el-dropdown-item command="source-target" divided>
+                            <el-icon><Sort /></el-icon>
+                            原文在上，译文在下
+                          </el-dropdown-item>
+                          <el-dropdown-item command="target-source">
+                            <el-icon><Sort /></el-icon>
+                            译文在上，原文在下
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
                   </template>
                 </el-result>
               </div>
@@ -187,11 +234,70 @@
     <el-skeleton v-if="previewLoading" :rows="8" animated />
     <pre v-else class="preview-content">{{ previewContent || '暂无可预览内容' }}</pre>
   </el-dialog>
+
+  <el-dialog v-model="selfCheckDialogVisible" title="翻译自检报告" width="72%">
+    <el-skeleton v-if="selfCheckLoading" :rows="6" animated />
+    <template v-else>
+      <div v-if="selfCheckReport" class="self-check-overview">
+        <el-tag :type="selfCheckTagType(selfCheckReport.status)" effect="light">
+          {{ selfCheckLabel(selfCheckReport.status) }}
+        </el-tag>
+        <el-tag v-if="selfCheckReport.auto_fix?.changed" type="success" effect="light">
+          已自动修正 {{ selfCheckReport.auto_fix.changed_pairs || 0 }} 段
+        </el-tag>
+        <span v-if="selfCheckReport.auto_fix?.changed" class="self-check-fix-detail">
+          问题 {{ selfCheckReport.auto_fix.before_issue_count }} → {{ selfCheckReport.auto_fix.after_issue_count }}
+        </span>
+        <span>{{ selfCheckReport.summary || '暂无自检结论' }}</span>
+      </div>
+      <div v-if="(selfCheckReport?.issues || []).length" class="self-check-issue-list">
+        <div v-for="(issue, index) in selfCheckReport.issues" :key="`${issue.kind}-${index}`" class="self-check-issue">
+          <div class="self-check-issue-head">
+            <el-tag :type="severityTagType(issue.severity)" size="small" effect="plain">
+              {{ severityLabel(issue.severity) }}
+            </el-tag>
+            <span class="self-check-issue-location">{{ issue.location || '全局' }}</span>
+            <span class="self-check-issue-message">{{ issue.message }}</span>
+          </div>
+          <div v-if="issue.source_text" class="self-check-issue-text">原文：{{ issue.source_text }}</div>
+          <div v-if="issue.target_text" class="self-check-issue-text">译文：{{ issue.target_text }}</div>
+        </div>
+      </div>
+      <el-empty v-else description="未发现漏译、错译或格式问题" />
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="memoryMatchDialogVisible" title="记忆库匹配详情" width="72%">
+    <div v-if="memoryMatchItems.length" class="memory-match-list">
+      <div v-for="(item, index) in memoryMatchItems" :key="`${item.source_text}-${index}`" class="memory-match-card">
+        <div class="memory-match-head">
+          <el-tag type="warning" size="small">匹配率 {{ formatMatchRate(item.match_rate) }}</el-tag>
+          <span class="memory-match-reason">{{ matchReasonLabel(item.reason) }}</span>
+        </div>
+        <div class="memory-match-row">
+          <span class="memory-match-label">当前原文</span>
+          <p class="memory-match-text">{{ item.source_text }}</p>
+        </div>
+        <div class="memory-match-row">
+          <span class="memory-match-label">记忆库原文</span>
+          <p class="memory-match-text">{{ item.candidate_text }}</p>
+        </div>
+        <div v-if="item.translated_text" class="memory-match-row">
+          <span class="memory-match-label">记忆库译文</span>
+          <p class="memory-match-text">{{ item.translated_text }}</p>
+        </div>
+        <p v-if="(item.leftover_fragments || []).length" class="memory-match-hint">
+          残留片段：{{ item.leftover_fragments.join('、') }}
+        </p>
+      </div>
+    </div>
+    <el-empty v-else description="本次翻译未命中记忆库" />
+  </el-dialog>
 </template>
 <script setup>
 import { ref, onMounted, computed, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
-import { UploadFilled, Switch, FolderOpened, Download, Sort, Delete } from '@element-plus/icons-vue'
+import { UploadFilled, Switch, FolderOpened, Download, Document, Sort, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, knowledgeAPI, translationAPI, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_BATCH_EVENT, TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
@@ -230,6 +336,7 @@ const memoryFileIds = ref([])
 const memoryLibraryFiles = ref([])
 const memoryLibraryLoading = ref(false)
 const translationJobs = ref([])
+const exportingJobKey = ref('')
 const pollingTimers = new Map()
 const hasActiveJobs = computed(() => translationJobs.value.some(job => job.status === 'submitting' || job.status === 'processing'))
 const canClearTranslation = computed(() => (
@@ -256,6 +363,12 @@ const previewDialogVisible = ref(false)
 const previewLoading = ref(false)
 const previewContent = ref('')
 const previewJob = ref(null)
+const selfCheckDialogVisible = ref(false)
+const selfCheckLoading = ref(false)
+const selfCheckReport = ref(null)
+const selfCheckRunningKey = ref('')
+const memoryMatchDialogVisible = ref(false)
+const memoryMatchItems = ref([])
 
 onMounted(async () => {
   await Promise.all([loadMemoryBanks(), loadMemoryLibraryFiles(), loadProviders()])
@@ -373,10 +486,6 @@ function clearTranslationSession() {
   ElMessage.success('已清空当前翻译文档')
 }
 
-function isBilingualVariantJob(job) {
-  return Boolean(job?.bilingual_filename || job?.bilingual_download_url)
-}
-
 function handleFileTranslate(options) {
   const job = createJob(options.file.name)
   const batchId = currentBatchId.value || createBatchId()
@@ -427,7 +536,9 @@ function createJob(filename) {
     pollingCount: 0,
     source_word_count: 0,
     ai_word_count: 0,
-    memory_word_count: 0
+    memory_word_count: 0,
+    self_check: null,
+    memory_matches: []
   }
   translationJobs.value = [job, ...translationJobs.value]
   return job
@@ -462,7 +573,11 @@ async function restoreLatestBatchJobs() {
       pollingCount: 0,
       source_word_count: Number(doc.source_word_count || 0),
       ai_word_count: Number(doc.ai_word_count || 0),
-      memory_word_count: Number(doc.memory_word_count || 0)
+      memory_word_count: Number(doc.memory_word_count || 0),
+      memory_matches: parseMemoryMatches(doc.memory_matches),
+      self_check: doc.self_check_status
+        ? { status: doc.self_check_status, summary: doc.self_check_summary || '', issues: null }
+        : null
     }))
 
     for (const job of translationJobs.value) {
@@ -511,7 +626,9 @@ function startPolling(jobKey, docId) {
           error: '',
           source_word_count: Number(statusData.source_word_count || 0),
           ai_word_count: Number(statusData.ai_word_count || 0),
-          memory_word_count: Number(statusData.memory_word_count || 0)
+          memory_word_count: Number(statusData.memory_word_count || 0),
+          memory_matches: Array.isArray(statusData.memory_matches) ? statusData.memory_matches : [],
+          self_check: statusData.self_check || null
         })
         window.dispatchEvent(new CustomEvent(TRANSLATION_STATS_EVENT, { detail: { batchId: currentBatchId.value, docId, status: 'completed' } }))
         ElMessage.success('文档翻译完成')
@@ -606,6 +723,96 @@ function statusLabel(job) {
   return '等待中'
 }
 
+function selfCheckTagType(status) {
+  if (status === 'passed') return 'success'
+  if (status === 'warning') return 'warning'
+  if (status === 'failed') return 'danger'
+  return 'info'
+}
+
+function selfCheckLabel(status) {
+  if (status === 'passed') return '自检通过'
+  if (status === 'warning') return '需复核'
+  if (status === 'failed') return '发现问题'
+  return '未自检'
+}
+
+function severityTagType(severity) {
+  if (severity === 'high') return 'danger'
+  if (severity === 'medium') return 'warning'
+  return 'info'
+}
+
+function severityLabel(severity) {
+  if (severity === 'high') return '高'
+  if (severity === 'medium') return '中'
+  return '低'
+}
+
+function parseMemoryMatches(raw) {
+  if (Array.isArray(raw)) return raw
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch (e) {
+    return []
+  }
+}
+
+function formatMatchRate(rate) {
+  const value = Number(rate)
+  if (!Number.isFinite(value)) return '—'
+  return `${Number.isInteger(value) ? value : value.toFixed(1)}%`
+}
+
+function matchReasonLabel(reason) {
+  const labels = {
+    similarity_ranked: '整句模糊匹配',
+    token_subsequence: '短语嵌入匹配'
+  }
+  return labels[reason] || '记忆库匹配'
+}
+
+function openMemoryMatches(job) {
+  memoryMatchItems.value = Array.isArray(job?.memory_matches) ? job.memory_matches : []
+  memoryMatchDialogVisible.value = true
+}
+
+async function openSelfCheck(job) {
+  if (!job?.doc_id) return
+  selfCheckDialogVisible.value = true
+  selfCheckReport.value = job.self_check || null
+  if (Array.isArray(job.self_check?.issues)) return
+
+  selfCheckLoading.value = true
+  try {
+    const res = await translationAPI.getSelfCheck(job.doc_id)
+    selfCheckReport.value = res.data
+    updateJob(job.jobKey, { self_check: res.data })
+  } catch (e) {
+    ElMessage.error('加载自检报告失败')
+  } finally {
+    selfCheckLoading.value = false
+  }
+}
+
+async function rerunSelfCheck(job) {
+  if (!job?.doc_id) return
+  selfCheckRunningKey.value = job.jobKey
+  try {
+    const res = await translationAPI.runSelfCheck(job.doc_id)
+    selfCheckReport.value = res.data
+    updateJob(job.jobKey, { self_check: res.data })
+    selfCheckDialogVisible.value = true
+    ElMessage.success(res.data.summary || '自检完成')
+  } catch (error) {
+    ElMessage.error(error.response?.data?.detail || '重新自检失败')
+  } finally {
+    selfCheckRunningKey.value = ''
+  }
+}
+
 async function cancelTranslationJob(job) {
   if (!job?.doc_id) return
 
@@ -637,14 +844,30 @@ function downloadTranslatedFile(job) {
     })
 }
 
-function downloadBilingualFile(job) {
+async function downloadBilingualFile(job, order = 'source') {
   if (!job?.doc_id) return
-  const filename = job.bilingual_filename || `${job.translated_filename || job.original_filename}`
-  translationAPI.downloadTranslatedDoc(job.doc_id, filename, 'bilingual')
-    .catch(async (error) => {
-      const message = await getBlobErrorMessage(error, '下载双语文档失败')
-      ElMessage.error(message)
-    })
+  exportingJobKey.value = job.jobKey
+  try {
+    const sourceName = String(job.original_filename || job.translated_filename || 'document.docx')
+    const baseName = sourceName.replace(/\.[^.]+$/, '')
+    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_${suffix}${extension}`, order)
+    ElMessage.success('双语对照文档已开始下载')
+  } catch (error) {
+    const message = await getBlobErrorMessage(error, '导出双语对照失败')
+    ElMessage.error(message)
+  } finally {
+    exportingJobKey.value = ''
+  }
+}
+
+function handleDownloadCommand(job, command) {
+  if (command === 'translated') {
+    downloadTranslatedFile(job)
+    return
+  }
+  downloadBilingualFile(job, command === 'target-source' ? 'target' : 'source')
 }
 
 async function openTranslatedPreview(job) {
@@ -973,6 +1196,168 @@ async function openTranslatedPreview(job) {
   margin-bottom: 12px;
   font-size: 13px;
   color: #4b5563;
+}
+
+.memory-match-summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: -4px 0 12px;
+  font-size: 13px;
+  color: #6b7280;
+}
+
+.memory-match-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.memory-match-card {
+  padding: 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.memory-match-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.memory-match-reason {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.memory-match-row {
+  margin-top: 8px;
+}
+
+.memory-match-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.memory-match-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f9fafb;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #111827;
+  word-break: break-word;
+}
+
+.memory-match-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #b45309;
+}
+
+.self-check-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #f9fafb;
+}
+
+.self-check-bar.is-warning {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.self-check-bar.is-failed {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.self-check-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.self-check-summary {
+  font-size: 13px;
+  color: #4b5563;
+}
+
+.self-check-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.self-check-overview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: #f9fafb;
+  color: #374151;
+}
+
+.self-check-fix-detail {
+  font-size: 12px;
+  color: #047857;
+}
+
+.self-check-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.self-check-issue {
+  padding: 12px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.self-check-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.self-check-issue-location {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.self-check-issue-message {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.self-check-issue-text {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #6b7280;
+  word-break: break-word;
 }
 
 @media (max-width: 1024px) {

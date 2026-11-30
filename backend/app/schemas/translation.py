@@ -42,6 +42,15 @@ class TranslationResponse(BaseModel):
     memory_matches: List[MemoryMatchDetail] = []
 
 
+class BilingualExportRequest(BaseModel):
+    source_text: str
+    translated_text: str
+    source_lang: str = "auto"
+    target_lang: str = "en"
+    filename: str = "text"
+    order: str = "source"
+
+
 class MemoryEntry(BaseModel):
     source_text: str
     translated_text: str
@@ -86,9 +95,39 @@ class TranslationDocOut(BaseModel):
     batch_id: str = ""
     translated_filename: str = ""
     bilingual_filename: str = ""
+    source_word_count: int = 0
+    ai_word_count: int = 0
+    memory_word_count: int = 0
     file_size: int = 0
     duration_ms: int = 0
+    bilingual_available: bool = False
+    memory_matches: str = ""
+    self_check_status: str = ""
+    self_check_summary: str = ""
+    self_check_issues: str = ""
+    self_checked_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class TranslationSelfCheckIssue(BaseModel):
+    kind: str
+    severity: str
+    message: str
+    source_text: str = ""
+    target_text: str = ""
+    location: str = ""
+    pair_index: int = 0
+
+
+class TranslationSelfCheckResult(BaseModel):
+    status: str
+    summary: str
+    checked_at: Optional[datetime] = None
+    issue_count: int = 0
+    severity_counts: dict = {}
+    kind_counts: dict = {}
+    issues: List[TranslationSelfCheckIssue] = []
+    auto_fix: dict = {}

@@ -19,6 +19,13 @@ class TranslationDoc(Base):
     bilingual_filename = Column(String, default="")
     original_preview = Column(Text, default="")
     translated_preview = Column(Text, default="")
+    bilingual_pairs = Column(Text, default="")
+    memory_matches = Column(Text, default="")
+    self_check_status = Column(String, default="")
+    self_check_summary = Column(Text, default="")
+    self_check_issues = Column(Text, default="")
+    self_check_auto_fix = Column(Text, default="")
+    self_checked_at = Column(DateTime, nullable=True)
     source_char_count = Column(Integer, default=0)
     ai_char_count = Column(Integer, default=0)
     memory_char_count = Column(Integer, default=0)
@@ -30,3 +37,9 @@ class TranslationDoc(Base):
     file_size = Column(Integer, default=0)
     duration_ms = Column(Integer, default=0)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    @property
+    def bilingual_available(self) -> bool:
+        if str(self.bilingual_pairs or "").strip():
+            return True
+        return bool(str(self.original_content or "").strip() and str(self.translated_content or "").strip())
