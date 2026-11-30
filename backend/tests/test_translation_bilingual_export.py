@@ -461,6 +461,47 @@ class TranslationBilingualExportTest(unittest.TestCase):
             ["First", "第一段", "Second", "第二段"],
         )
 
+    def test_numbered_heading_keeps_a_single_number_per_pair(self):
+        source_path = Path(tempfile.mkdtemp()) / "numbered.docx"
+
+        from docx.oxml import OxmlElement
+
+        source = Document()
+        for text in ("检验项目", "检验标准"):
+            paragraph = source.add_paragraph(text)
+            pPr = paragraph._p.get_or_add_pPr()
+            numPr = OxmlElement("w:numPr")
+            num_id = OxmlElement("w:numId")
+            num_id.set(f"{WORD_NS}val", "1")
+            numPr.append(num_id)
+            pPr.append(numPr)
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename="",
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [
+            {"source": "检验项目", "target": "Inspection Items"},
+            {"source": "检验标准", "target": "Inspection Standards"},
+        ]
+
+        for order, expected_numbered in (
+            ("source", ["检验项目", "检验标准"]),
+            ("target", ["Inspection Items", "Inspection Standards"]),
+        ):
+            content, _ = translation._build_bilingual_docx_from_source(
+                doc, str(source_path), "", pairs, order=order
+            )
+            exported = Document(BytesIO(content))
+            numbered = [
+                paragraph.text
+                for paragraph in exported.paragraphs
+                if paragraph._p.find(f"{WORD_NS}pPr/{WORD_NS}numPr") is not None
+            ]
+            self.assertEqual(numbered, expected_numbered)
 
 if __name__ == "__main__":
     unittest.main()

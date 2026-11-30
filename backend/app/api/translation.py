@@ -438,6 +438,20 @@ def _remove_docx_tab_stops(paragraph):
             parent.remove(node)
 
 
+def _strip_docx_numbering(paragraph):
+    """Keep list numbering on the original paragraph only.
+
+    A cloned paragraph that keeps ``w:numPr`` consumes the next list number, so a
+    bilingual pair would show two numbers (4, 5) instead of one.
+    """
+    pPr = paragraph.find(f"{_WORD_NS}pPr")
+    if pPr is None:
+        return
+    numPr = pPr.find(f"{_WORD_NS}numPr")
+    if numPr is not None:
+        pPr.remove(numPr)
+
+
 def _build_bilingual_docx_from_source(
     doc: TranslationDoc,
     source_path: str,
@@ -3685,8 +3699,13 @@ def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "sourc
                     parent.remove(el)
         _apply_text_to_docx_element_preserving_format(clone, translated)
         if first_is_source:
+            # Numbering belongs to the original line, so the pair keeps one number.
+            _strip_docx_numbering(clone)
             para.addnext(clone)
         else:
+            # Translation comes first: move the number onto it so it still renders
+            # once and stays aligned with the first line of the pair.
+            _strip_docx_numbering(para)
             para.addprevious(clone)
 
 
