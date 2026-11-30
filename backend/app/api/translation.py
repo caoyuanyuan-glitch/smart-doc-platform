@@ -37,6 +37,7 @@ from app.schemas.translation import (
     MemoryEntryOut,
     MemoryFileEntryRequest,
     TranslationDocOut,
+    TranslationSelfCheckResult,
 )
 from app.crud.document import get_document, get_documents
 from app.crud.review import get_reviews
@@ -53,6 +54,7 @@ from app.utils.file_utils import read_file_safe
 from app.utils.runtime_paths import runtime_memory_seed_dir, repo_seed_dir
 from app.schemas.user import UserOut
 from app.utils.knowledge_usage import MODULE_TRANSLATION, record_knowledge_file_call
+from app.services.translation_self_check import run_self_check
 
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
@@ -280,6 +282,112 @@ def _load_bilingual_pairs(doc: TranslationDoc) -> list[dict]:
     if len(original_parts) == len(translated_parts) and original_parts:
         return [{"source": s, "target": t} for s, t in zip(original_parts, translated_parts)]
     return [{"source": original, "target": translated}]
+
+
+def _translation_source_entries(doc: TranslationDoc) -> list[dict]:
+    """Collect every translatable source paragraph for coverage checks."""
+    path = _translation_source_path(doc)
+    file_type = _translation_doc_file_type(doc)
+    if not path:
+        return []
+    try:
+        if file_type == "docx":
+            from docx import Document
+
+            document = Document(path)
+            entries = []
+            seen = set()
+            for _, _, text in _docx_bilingual_text_entries(document):
+                key = _docx_bilingual_lookup_key(text)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                entries.append({"text": text, "location": "正文/页眉页脚"})
+            for table_index, table in enumerate(document.tables, start=1):
+                for row in table.rows:
+                    for cell in row.cells:
+                        for para in cell.paragraphs:
+                            text = para.text
+                            key = _docx_bilingual_lookup_key(text)
+                            if not key or key in seen:
+                                continue
+                            seen.add(key)
+                            entries.append({"text": text, "location": f"表格 {table_index}"})
+            return entries
+        if file_type in {"xlsx", "xlsm", "xltx", "xltm"}:
+            from openpyxl import load_workbook
+
+            workbook = load_workbook(path, data_only=True, read_only=True)
+            entries = []
+            seen = set()
+            for sheet in workbook.worksheets:
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        value = cell.value
+                        if not isinstance(value, str) or not value.strip():
+                            continue
+                        key = _docx_bilingual_lookup_key(value)
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        entries.append(
+                            {"text": value, "location": f"{sheet.title}!{cell.coordinate}"}
+                        )
+            workbook.close()
+            return entries
+    except Exception as exc:
+        logger.warning("自检收集原文段落失败: %s", exc)
+    return []
+
+
+def _save_self_check_result(doc: TranslationDoc, result) -> None:
+    payload = result.as_dict()
+    doc.self_check_status = payload["status"]
+    doc.self_check_summary = payload["summary"]
+    doc.self_check_issues = json.dumps(payload["issues"], ensure_ascii=False)
+    doc.self_checked_at = datetime.utcnow()
+
+
+def _self_check_payload(doc: TranslationDoc) -> dict:
+    """Normalize the persisted self-check report for API responses."""
+    issues = []
+    raw_issues = str(getattr(doc, "self_check_issues", "") or "").strip()
+    if raw_issues:
+        try:
+            parsed = json.loads(raw_issues)
+        except (TypeError, ValueError):
+            parsed = []
+        if isinstance(parsed, list):
+            issues = [item for item in parsed if isinstance(item, dict)]
+    severity_counts = {"high": 0, "medium": 0, "low": 0}
+    kind_counts: dict[str, int] = {}
+    for issue in issues:
+        severity = str(issue.get("severity") or "low")
+        severity_counts[severity] = severity_counts.get(severity, 0) + 1
+        kind = str(issue.get("kind") or "unknown")
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    return {
+        "status": str(getattr(doc, "self_check_status", "") or ""),
+        "summary": str(getattr(doc, "self_check_summary", "") or ""),
+        "checked_at": getattr(doc, "self_checked_at", None),
+        "issue_count": len(issues),
+        "severity_counts": severity_counts,
+        "kind_counts": kind_counts,
+        "issues": issues,
+    }
+
+
+def _run_translation_self_check(doc: TranslationDoc) -> str:
+    """Run the deterministic self-check and persist the report on the document."""
+    pairs = _load_bilingual_pairs(doc)
+    result = run_self_check(
+        pairs,
+        source_entries=_translation_source_entries(doc),
+        source_lang=str(doc.source_lang or ""),
+        target_lang=str(doc.target_lang or ""),
+    )
+    _save_self_check_result(doc, result)
+    return result.status
 
 
 _LANGUAGE_DISPLAY_NAMES = {
@@ -5433,6 +5541,11 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             doc.memory_word_count = min(total_words, usage_stats["memory_word_count"])
             doc.duration_ms = max(0, int((time.perf_counter() - started_at) * 1000))
             _fill_translation_doc_file_size(doc)
+            try:
+                _run_translation_self_check(doc)
+            except Exception as self_check_exc:
+                # A failed self-check must never discard a finished translation.
+                logger.warning("翻译自检失败: %s", self_check_exc)
             db.commit()
             _clear_translation_stats_cache(doc.batch_id)
 
@@ -5546,6 +5659,15 @@ async def translate_text(
         memory_word_count=usage_stats["memory_word_count"],
         user_id=current_user.id,
     )
+    try:
+        text_check = run_self_check(
+            [{"source": req.content, "target": translated}],
+            source_lang=resolved_source_lang,
+            target_lang=req.target_lang,
+        )
+        _save_self_check_result(doc_record, text_check)
+    except Exception as exc:
+        logger.warning("文本翻译自检失败: %s", exc)
     db.add(doc_record)
     db.commit()
     _clear_translation_stats_cache()
@@ -5721,6 +5843,7 @@ async def get_translate_file_status(
                 f"/api/translation/download/{doc_id}?variant=bilingual"
                 if doc.bilingual_filename else None
             ),
+            self_check=_self_check_payload(doc),
             error=None,
         )
 
@@ -5765,6 +5888,7 @@ async def get_translate_file_status(
                 f"/api/translation/download/{doc_id}?variant=bilingual"
                 if task["status"] == "completed" and task_bilingual else None
             ),
+            self_check=_self_check_payload(doc),
             stage=stage,
             progress=progress,
         )
@@ -6206,6 +6330,36 @@ async def get_translation_doc(
         doc.memory_word_count = word_counts["memory_word_count"]
         db.commit()
     return doc
+
+
+@router.get("/docs/{doc_id}/self-check", response_model=TranslationSelfCheckResult)
+async def get_translation_self_check(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserOut = Depends(get_current_active_user),
+):
+    doc = _require_translation_doc_access(db, doc_id, current_user)
+    return _self_check_payload(doc)
+
+
+@router.post("/docs/{doc_id}/self-check", response_model=TranslationSelfCheckResult)
+async def rerun_translation_self_check(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserOut = Depends(get_current_active_user),
+):
+    doc = _require_translation_doc_access(db, doc_id, current_user)
+    if not _is_completed_translation_filename(str(doc.translated_filename or "")):
+        raise HTTPException(status_code=400, detail="翻译尚未完成，无法自检")
+    if not _load_bilingual_pairs(doc):
+        raise HTTPException(status_code=400, detail="暂无可自检的翻译内容")
+    try:
+        _run_translation_self_check(doc)
+    except Exception as exc:
+        logger.warning("手动触发翻译自检失败: %s", exc)
+        raise HTTPException(status_code=500, detail=f"自检失败: {exc}") from exc
+    db.commit()
+    return _self_check_payload(doc)
 
 
 @router.delete("/docs/{doc_id}")

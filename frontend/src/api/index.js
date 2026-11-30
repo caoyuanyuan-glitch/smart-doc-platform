@@ -522,6 +522,8 @@ export const translationAPI = {
     variant ? { params: { variant } } : {}
   ),
   previewTranslatedDocRaw: (id) => instance.get(`/translation/docs/${id}/raw`, { responseType: 'blob' }),
+  getSelfCheck: (id) => instance.get(`/translation/docs/${id}/self-check`),
+  runSelfCheck: (id) => instance.post(`/translation/docs/${id}/self-check`, {}, { timeout: 120000 }),
   getDoc: (id) => instance.get(`/translation/docs/${id}`),
   deleteDoc: (id) => instance.delete(`/translation/docs/${id}`),
   getStats: (batchId) => instance.get('/translation/stats', {

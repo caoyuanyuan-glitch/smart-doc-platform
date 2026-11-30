@@ -98,7 +98,30 @@ class TranslationDocOut(BaseModel):
     file_size: int = 0
     duration_ms: int = 0
     bilingual_available: bool = False
+    self_check_status: str = ""
+    self_check_summary: str = ""
+    self_check_issues: str = ""
+    self_checked_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class TranslationSelfCheckIssue(BaseModel):
+    kind: str
+    severity: str
+    message: str
+    source_text: str = ""
+    target_text: str = ""
+    location: str = ""
+
+
+class TranslationSelfCheckResult(BaseModel):
+    status: str
+    summary: str
+    checked_at: Optional[datetime] = None
+    issue_count: int = 0
+    severity_counts: dict = {}
+    kind_counts: dict = {}
+    issues: List[TranslationSelfCheckIssue] = []

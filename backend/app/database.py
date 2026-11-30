@@ -172,6 +172,18 @@ def _ensure_legacy_sqlite_columns():
     if translation_doc_columns and 'bilingual_pairs' not in translation_doc_columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN bilingual_pairs TEXT DEFAULT ''"))
+    if translation_doc_columns and 'self_check_status' not in translation_doc_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_check_status VARCHAR DEFAULT ''"))
+    if translation_doc_columns and 'self_check_summary' not in translation_doc_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_check_summary TEXT DEFAULT ''"))
+    if translation_doc_columns and 'self_check_issues' not in translation_doc_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_check_issues TEXT DEFAULT ''"))
+    if translation_doc_columns and 'self_checked_at' not in translation_doc_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_checked_at DATETIME"))
     try:
         convert_task_columns = {col['name'] for col in inspector.get_columns('convert_tasks')}
     except Exception:

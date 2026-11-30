@@ -138,6 +138,26 @@
                   <span>AI {{ Number(job.ai_word_count || 0).toLocaleString() }}</span>
                   <span>记忆库 {{ Number(job.memory_word_count || 0).toLocaleString() }}</span>
                 </div>
+                <div class="self-check-bar" :class="`is-${job.self_check?.status || 'none'}`">
+                  <div class="self-check-info">
+                    <el-tag :type="selfCheckTagType(job.self_check?.status)" size="small" effect="light">
+                      {{ selfCheckLabel(job.self_check?.status) }}
+                    </el-tag>
+                    <span class="self-check-summary">{{ job.self_check?.summary || '翻译完成后将自动检查漏译、错译与格式问题' }}</span>
+                  </div>
+                  <div class="self-check-actions">
+                    <el-button link type="primary" size="small" @click="openSelfCheck(job)">查看明细</el-button>
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="selfCheckRunningKey === job.jobKey"
+                      @click="rerunSelfCheck(job)"
+                    >
+                      重新自检
+                    </el-button>
+                  </div>
+                </div>
                 <el-result icon="success" title="翻译完成" :sub-title="`原文件: ${job.original_filename}`">
                   <template #extra>
                     <div class="translated-file-meta">译文: {{ job.translated_filename || job.original_filename }}</div>
@@ -199,6 +219,32 @@
     </div>
     <el-skeleton v-if="previewLoading" :rows="8" animated />
     <pre v-else class="preview-content">{{ previewContent || '暂无可预览内容' }}</pre>
+  </el-dialog>
+
+  <el-dialog v-model="selfCheckDialogVisible" title="翻译自检报告" width="72%">
+    <el-skeleton v-if="selfCheckLoading" :rows="6" animated />
+    <template v-else>
+      <div v-if="selfCheckReport" class="self-check-overview">
+        <el-tag :type="selfCheckTagType(selfCheckReport.status)" effect="light">
+          {{ selfCheckLabel(selfCheckReport.status) }}
+        </el-tag>
+        <span>{{ selfCheckReport.summary || '暂无自检结论' }}</span>
+      </div>
+      <div v-if="(selfCheckReport?.issues || []).length" class="self-check-issue-list">
+        <div v-for="(issue, index) in selfCheckReport.issues" :key="`${issue.kind}-${index}`" class="self-check-issue">
+          <div class="self-check-issue-head">
+            <el-tag :type="severityTagType(issue.severity)" size="small" effect="plain">
+              {{ severityLabel(issue.severity) }}
+            </el-tag>
+            <span class="self-check-issue-location">{{ issue.location || '全局' }}</span>
+            <span class="self-check-issue-message">{{ issue.message }}</span>
+          </div>
+          <div v-if="issue.source_text" class="self-check-issue-text">原文：{{ issue.source_text }}</div>
+          <div v-if="issue.target_text" class="self-check-issue-text">译文：{{ issue.target_text }}</div>
+        </div>
+      </div>
+      <el-empty v-else description="未发现漏译、错译或格式问题" />
+    </template>
   </el-dialog>
 </template>
 <script setup>
@@ -270,6 +316,10 @@ const previewDialogVisible = ref(false)
 const previewLoading = ref(false)
 const previewContent = ref('')
 const previewJob = ref(null)
+const selfCheckDialogVisible = ref(false)
+const selfCheckLoading = ref(false)
+const selfCheckReport = ref(null)
+const selfCheckRunningKey = ref('')
 
 onMounted(async () => {
   await Promise.all([loadMemoryBanks(), loadMemoryLibraryFiles(), loadProviders()])
@@ -437,7 +487,8 @@ function createJob(filename) {
     pollingCount: 0,
     source_word_count: 0,
     ai_word_count: 0,
-    memory_word_count: 0
+    memory_word_count: 0,
+    self_check: null
   }
   translationJobs.value = [job, ...translationJobs.value]
   return job
@@ -472,7 +523,10 @@ async function restoreLatestBatchJobs() {
       pollingCount: 0,
       source_word_count: Number(doc.source_word_count || 0),
       ai_word_count: Number(doc.ai_word_count || 0),
-      memory_word_count: Number(doc.memory_word_count || 0)
+      memory_word_count: Number(doc.memory_word_count || 0),
+      self_check: doc.self_check_status
+        ? { status: doc.self_check_status, summary: doc.self_check_summary || '', issues: null }
+        : null
     }))
 
     for (const job of translationJobs.value) {
@@ -521,7 +575,8 @@ function startPolling(jobKey, docId) {
           error: '',
           source_word_count: Number(statusData.source_word_count || 0),
           ai_word_count: Number(statusData.ai_word_count || 0),
-          memory_word_count: Number(statusData.memory_word_count || 0)
+          memory_word_count: Number(statusData.memory_word_count || 0),
+          self_check: statusData.self_check || null
         })
         window.dispatchEvent(new CustomEvent(TRANSLATION_STATS_EVENT, { detail: { batchId: currentBatchId.value, docId, status: 'completed' } }))
         ElMessage.success('文档翻译完成')
@@ -614,6 +669,66 @@ function statusLabel(job) {
   if (job.status === 'canceled') return '已停止'
   if (job.status === 'error') return '失败'
   return '等待中'
+}
+
+function selfCheckTagType(status) {
+  if (status === 'passed') return 'success'
+  if (status === 'warning') return 'warning'
+  if (status === 'failed') return 'danger'
+  return 'info'
+}
+
+function selfCheckLabel(status) {
+  if (status === 'passed') return '自检通过'
+  if (status === 'warning') return '需复核'
+  if (status === 'failed') return '发现问题'
+  return '未自检'
+}
+
+function severityTagType(severity) {
+  if (severity === 'high') return 'danger'
+  if (severity === 'medium') return 'warning'
+  return 'info'
+}
+
+function severityLabel(severity) {
+  if (severity === 'high') return '高'
+  if (severity === 'medium') return '中'
+  return '低'
+}
+
+async function openSelfCheck(job) {
+  if (!job?.doc_id) return
+  selfCheckDialogVisible.value = true
+  selfCheckReport.value = job.self_check || null
+  if (Array.isArray(job.self_check?.issues)) return
+
+  selfCheckLoading.value = true
+  try {
+    const res = await translationAPI.getSelfCheck(job.doc_id)
+    selfCheckReport.value = res.data
+    updateJob(job.jobKey, { self_check: res.data })
+  } catch (e) {
+    ElMessage.error('加载自检报告失败')
+  } finally {
+    selfCheckLoading.value = false
+  }
+}
+
+async function rerunSelfCheck(job) {
+  if (!job?.doc_id) return
+  selfCheckRunningKey.value = job.jobKey
+  try {
+    const res = await translationAPI.runSelfCheck(job.doc_id)
+    selfCheckReport.value = res.data
+    updateJob(job.jobKey, { self_check: res.data })
+    selfCheckDialogVisible.value = true
+    ElMessage.success(res.data.summary || '自检完成')
+  } catch (error) {
+    ElMessage.error(error.response?.data?.detail || '重新自检失败')
+  } finally {
+    selfCheckRunningKey.value = ''
+  }
 }
 
 async function cancelTranslationJob(job) {
@@ -999,6 +1114,97 @@ async function openTranslatedPreview(job) {
   margin-bottom: 12px;
   font-size: 13px;
   color: #4b5563;
+}
+
+.self-check-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #f9fafb;
+}
+
+.self-check-bar.is-warning {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.self-check-bar.is-failed {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.self-check-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.self-check-summary {
+  font-size: 13px;
+  color: #4b5563;
+}
+
+.self-check-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.self-check-overview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: #f9fafb;
+  color: #374151;
+}
+
+.self-check-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.self-check-issue {
+  padding: 12px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.self-check-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.self-check-issue-location {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.self-check-issue-message {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.self-check-issue-text {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #6b7280;
+  word-break: break-word;
 }
 
 @media (max-width: 1024px) {
