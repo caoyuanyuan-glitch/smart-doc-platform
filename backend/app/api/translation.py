@@ -54,7 +54,7 @@ from app.utils.file_utils import read_file_safe
 from app.utils.runtime_paths import runtime_memory_seed_dir, repo_seed_dir
 from app.schemas.user import UserOut
 from app.utils.knowledge_usage import MODULE_TRANSLATION, record_knowledge_file_call
-from app.services.translation_self_check import run_self_check
+from app.services.translation_self_check import repair_translations, run_self_check
 
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
@@ -74,6 +74,8 @@ _translation_stats_cache_lock = threading.Lock()
 CANCELED_TRANSLATION_PREFIX = "CANCELED:"
 BILINGUAL_PAIRS_TEXT_LIMIT = 2_000_000
 MAX_STORED_MEMORY_MATCHES = 100
+AUTO_REPAIR_MAX_ROUNDS = 2
+AUTO_REPAIR_MAX_PAIRS = 40
 logger = logging.getLogger(__name__)
 
 
@@ -341,11 +343,21 @@ def _translation_source_entries(doc: TranslationDoc) -> list[dict]:
     return []
 
 
-def _save_self_check_result(doc: TranslationDoc, result) -> None:
+def _save_self_check_result(doc: TranslationDoc, result, auto_fix: dict | None = None) -> None:
     payload = result.as_dict()
+    auto_fix_payload = auto_fix or {}
+    if auto_fix_payload.get("changed"):
+        fixed_count = int(auto_fix_payload.get("changed_pairs") or 0) or (
+            int(auto_fix_payload.get("retranslated_pairs") or 0)
+            + int(auto_fix_payload.get("format_fixed_pairs") or 0)
+            + int(auto_fix_payload.get("added_pairs") or 0)
+        )
+        prefix = f"已自动修正 {fixed_count} 段；"
+        payload["summary"] = f"{prefix}{payload['summary']}"
     doc.self_check_status = payload["status"]
     doc.self_check_summary = payload["summary"]
     doc.self_check_issues = json.dumps(payload["issues"], ensure_ascii=False)
+    doc.self_check_auto_fix = json.dumps(auto_fix_payload, ensure_ascii=False)
     doc.self_checked_at = datetime.utcnow()
 
 
@@ -367,6 +379,15 @@ def _self_check_payload(doc: TranslationDoc) -> dict:
         severity_counts[severity] = severity_counts.get(severity, 0) + 1
         kind = str(issue.get("kind") or "unknown")
         kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    auto_fix = {}
+    raw_auto_fix = str(getattr(doc, "self_check_auto_fix", "") or "").strip()
+    if raw_auto_fix:
+        try:
+            parsed_auto_fix = json.loads(raw_auto_fix)
+        except (TypeError, ValueError):
+            parsed_auto_fix = {}
+        if isinstance(parsed_auto_fix, dict):
+            auto_fix = parsed_auto_fix
     return {
         "status": str(getattr(doc, "self_check_status", "") or ""),
         "summary": str(getattr(doc, "self_check_summary", "") or ""),
@@ -375,20 +396,227 @@ def _self_check_payload(doc: TranslationDoc) -> dict:
         "severity_counts": severity_counts,
         "kind_counts": kind_counts,
         "issues": issues,
+        "auto_fix": auto_fix,
     }
 
 
-def _run_translation_self_check(doc: TranslationDoc) -> str:
-    """Run the deterministic self-check and persist the report on the document."""
+def _run_translation_self_check(doc: TranslationDoc, db: Session | None = None) -> str:
+    """Auto-repair the translation, then persist the final self-check report."""
     pairs = _load_bilingual_pairs(doc)
-    result = run_self_check(
+    source_entries = _translation_source_entries(doc)
+    file_type = _translation_doc_file_type(doc)
+    if file_type not in {"docx", "xlsx", "xlsm", "xltx", "xltm", "txt", "md", "text"}:
+        result = run_self_check(
+            pairs,
+            source_entries=source_entries,
+            source_lang=str(doc.source_lang or ""),
+            target_lang=str(doc.target_lang or ""),
+        )
+        _save_self_check_result(
+            doc,
+            result,
+            {"enabled": False, "reason": "该文件格式暂不支持自动回写译文文件"},
+        )
+        return result.status
+    repair = repair_translations(
         pairs,
-        source_entries=_translation_source_entries(doc),
+        source_entries=source_entries,
         source_lang=str(doc.source_lang or ""),
         target_lang=str(doc.target_lang or ""),
+        retranslate=lambda source, current, messages: _repair_translation_pair(
+            doc, source, current, messages, db
+        ),
+        max_rounds=AUTO_REPAIR_MAX_ROUNDS,
+        max_retranslate=AUTO_REPAIR_MAX_PAIRS,
     )
-    _save_self_check_result(doc, result)
-    return result.status
+    if repair.changed:
+        _apply_repaired_pairs(doc, repair.pairs)
+    _save_self_check_result(doc, repair.result, repair.meta())
+    return repair.result.status
+
+
+def _repair_translation_pair(
+    doc: TranslationDoc,
+    source: str,
+    current: str,
+    messages: list[str],
+    db: Session | None = None,
+) -> str:
+    _check_translation_abort()
+    source_lang = str(doc.source_lang or "")
+    target_lang = str(doc.target_lang or "")
+    engine = str(doc.engine or "ai").strip().lower() or "ai"
+    instructions = (
+        "这是一次译文返修。上一版译文存在以下自检问题："
+        + "；".join(str(message) for message in messages[:6])
+        + "。请重新翻译原文并逐项修正；数字、编号、型号、占位符和列表编号必须与原文一致，"
+        "不得遗漏或新增内容。只输出修正后的译文。"
+    )
+    if current.strip():
+        instructions += f" 上一版译文：{current[:1200]}"
+
+    if engine in {"ai", "hybrid"}:
+        try:
+            repaired = translate_with_ai(
+                source,
+                str(doc.model or ""),
+                source_lang,
+                target_lang,
+                extra_instructions=instructions,
+            )
+            if repaired and repaired.strip() and repaired.strip() != current.strip():
+                _record_translation_usage("ai", source)
+            return repaired
+        except Exception as exc:
+            logger.warning("自检自动返修 AI 调用失败，保留原译文: %s", exc)
+            return current
+
+    repair_db = db or SessionLocal()
+    owns_db = db is None
+    try:
+        return _do_translate(
+            source,
+            engine,
+            str(doc.model or ""),
+            source_lang,
+            target_lang,
+            repair_db,
+        )
+    except Exception as exc:
+        logger.warning("自检自动返修失败，保留原译文: %s", exc)
+        return current
+    finally:
+        if owns_db:
+            repair_db.close()
+
+
+def _translation_lookup_map(pairs: list[dict]) -> tuple[dict, dict]:
+    exact = {}
+    compact = {}
+    for item in pairs or []:
+        source_text = str(item.get("source") or "").strip()
+        target_text = str(item.get("target") or "").strip()
+        if not source_text or not target_text:
+            continue
+        exact.setdefault(source_text, target_text)
+        compact.setdefault(_docx_bilingual_lookup_key(source_text), target_text)
+    return exact, compact
+
+
+def _lookup_pair_translation(text: str, exact: dict, compact: dict) -> str:
+    stripped = str(text or "").strip()
+    return exact.get(stripped) or compact.get(_docx_bilingual_lookup_key(stripped), "")
+
+
+def _build_monolingual_docx_from_source(source_path: str, pairs: list[dict]) -> bytes:
+    from docx import Document
+
+    document = Document(source_path)
+    exact, compact = _translation_lookup_map(pairs)
+    for _, text_nodes, text in _docx_bilingual_text_entries(document):
+        translated = _lookup_pair_translation(text, exact, compact)
+        if translated and translated != text:
+            _apply_text_to_docx_text_nodes(text_nodes, translated)
+    out_buf = io.BytesIO()
+    document.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read()
+
+
+def _refresh_xlsx_output(source_path: str, output_path: str, pairs: list[dict]) -> bytes | None:
+    if not output_path or not os.path.exists(output_path):
+        return None
+    source_wb = _load_xlsx_workbook_compat(source_path)
+    target_wb = _load_xlsx_workbook_compat(output_path)
+    exact, compact = _translation_lookup_map(pairs)
+    for source_ws, target_ws in zip(source_wb.worksheets, target_wb.worksheets):
+        for source_row in source_ws.iter_rows():
+            for source_cell in source_row:
+                value = source_cell.value
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                translated = _lookup_pair_translation(value, exact, compact)
+                if not translated:
+                    continue
+                target_ws.cell(row=source_cell.row, column=source_cell.column).value = translated
+        for header_footer_name in ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"]:
+            source_header_footer = getattr(source_ws, header_footer_name, None)
+            target_header_footer = getattr(target_ws, header_footer_name, None)
+            if not source_header_footer or not target_header_footer:
+                continue
+            for part_name in ["left", "center", "right"]:
+                source_part = getattr(source_header_footer, part_name, None)
+                target_part = getattr(target_header_footer, part_name, None)
+                source_text = str(getattr(source_part, "text", "") or "").strip()
+                if not source_text:
+                    continue
+                translated = _lookup_pair_translation(source_text, exact, compact)
+                if translated:
+                    target_part.text = translated
+    out_buf = io.BytesIO()
+    target_wb.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read()
+
+
+def _write_bytes_atomic(path: str, content: bytes) -> None:
+    temp_path = f"{path}.autofix.tmp"
+    with open(temp_path, "wb") as file_obj:
+        file_obj.write(content)
+    os.replace(temp_path, path)
+
+
+def _rebuild_repaired_outputs(doc: TranslationDoc, pairs: list[dict]) -> None:
+    file_type = _translation_doc_file_type(doc)
+    source_path = _translation_source_path(doc)
+    output_path = _translation_output_path(doc)
+    if not output_path:
+        return
+    if file_type == "docx" and source_path:
+        monolingual = _build_monolingual_docx_from_source(source_path, pairs)
+        bilingual, _ = _build_bilingual_docx_from_source(doc, source_path, "", pairs, "source")
+        bilingual_filename = str(doc.bilingual_filename or "").strip() or _bilingual_output_filename(doc)
+        _write_bytes_atomic(output_path, monolingual)
+        _write_bytes_atomic(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), bilingual)
+        doc.bilingual_filename = bilingual_filename
+        return
+    if file_type in {"xlsx", "xlsm", "xltx", "xltm"} and source_path:
+        monolingual = _refresh_xlsx_output(source_path, output_path, pairs)
+        bilingual = _build_bilingual_xlsx(source_path, _translation_lookup_map(pairs)[0], "source")
+        bilingual_filename = str(doc.bilingual_filename or "").strip() or _bilingual_output_filename(doc)
+        if monolingual:
+            _write_bytes_atomic(output_path, monolingual)
+        _write_bytes_atomic(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), bilingual)
+        doc.bilingual_filename = bilingual_filename
+        return
+    if file_type in {"txt", "md"}:
+        translated_text = "\n\n".join(
+            str(item.get("target") or "") for item in pairs or [] if str(item.get("target") or "").strip()
+        )
+        if translated_text:
+            _write_bytes_atomic(output_path, translated_text.encode("utf-8"))
+
+
+def _apply_repaired_pairs(doc: TranslationDoc, pairs: list[dict]) -> None:
+    doc.bilingual_pairs = _dump_bilingual_pairs(
+        (item.get("source"), item.get("target")) for item in pairs or [] if isinstance(item, dict)
+    )
+    targets = [
+        str(item.get("target") or "").strip()
+        for item in pairs or []
+        if str(item.get("target") or "").strip()
+    ]
+    if targets:
+        translated_content = "\n\n".join(targets)
+        doc.translated_content = translated_content[:8000]
+        doc.translated_preview = (
+            translated_content[:500] + "..." if len(translated_content) > 500 else translated_content
+        )
+    try:
+        _rebuild_repaired_outputs(doc, pairs)
+    except Exception as exc:
+        logger.warning("自检自动修正后重建译文文件失败，保留已修正的段落数据: %s", exc)
+    _fill_translation_doc_file_size(doc)
 
 
 _LANGUAGE_DISPLAY_NAMES = {
@@ -4898,7 +5126,8 @@ def _looks_like_invalid_translation(result: str, original: str, source_lang: str
 
 
 def translate_with_ai(content: str, model: str, source_lang: str, target_lang: str,
-                      glossary=None, batch_separator: str = None) -> str:
+                      glossary=None, batch_separator: str = None,
+                      extra_instructions: str = "") -> str:
     model = _normalize_ai_model(model)
     resolved_model = ai_client.resolve_translation_model(model) or model
     lang_names = {
@@ -4926,6 +5155,10 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
     elif "---DOCSEG---" in content:
         batch_delimiter_rule = "\n6. 原文中若出现分隔符 ---DOCSEG---，必须在译文中原样保留每一个分隔符，不能翻译、删除、改写或增减。\n"
 
+    repair_rules = ""
+    if str(extra_instructions or "").strip():
+        repair_rules = f"\n7. 返修要求：{str(extra_instructions).strip()}\n"
+
     prompt = f"""你是一个专业的技术文档翻译引擎。请将以下{src_name}文本翻译为{tgt_name}。
 
 翻译规则：
@@ -4935,6 +5168,7 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
 4. 只输出翻译后的{tgt_name}结果，不要添加任何解释、注释或原始文本
 {glossary_lines}
 {batch_delimiter_rule}
+{repair_rules}
 
 原文：
 {content[:8000]}"""
@@ -5545,8 +5779,6 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
 
         doc = db.query(TranslationDoc).filter(TranslationDoc.id == doc_id).first()
         if doc:
-            usage_stats = _snapshot_translation_usage_stats()
-            doc.memory_matches = _serialize_memory_matches(_collect_fuzzy_memory_matches())
             doc.translated_filename = output_filename
             doc.bilingual_filename = bilingual_filename
             doc.original_content = original_content[:8000]
@@ -5554,6 +5786,13 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             doc.bilingual_pairs = bilingual_pairs
             doc.original_preview = original_content[:500] + "..." if len(original_content) > 500 else original_content
             doc.translated_preview = translated_content[:500] + "..." if len(translated_content) > 500 else translated_content
+            try:
+                _run_translation_self_check(doc, db)
+            except Exception as self_check_exc:
+                # A failed self-check must never discard a finished translation.
+                logger.warning("翻译自检失败: %s", self_check_exc)
+            usage_stats = _snapshot_translation_usage_stats()
+            doc.memory_matches = _serialize_memory_matches(_collect_fuzzy_memory_matches())
             total_chars = len(original_content)
             total_words = _count_translatable_text_units(original_content)
             doc.source_char_count = total_chars
@@ -5564,13 +5803,9 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             doc.memory_word_count = min(total_words, usage_stats["memory_word_count"])
             doc.duration_ms = max(0, int((time.perf_counter() - started_at) * 1000))
             _fill_translation_doc_file_size(doc)
-            try:
-                _run_translation_self_check(doc)
-            except Exception as self_check_exc:
-                # A failed self-check must never discard a finished translation.
-                logger.warning("翻译自检失败: %s", self_check_exc)
             db.commit()
             _clear_translation_stats_cache(doc.batch_id)
+            bilingual_filename = str(doc.bilingual_filename or bilingual_filename)
 
         with _translate_tasks_lock:
             _translate_tasks[doc_id] = {
@@ -5649,6 +5884,26 @@ async def translate_text(
     source_word_count = _count_translatable_text_units(req.content)
 
     translated = _do_translate(req.content, engine, req.model, resolved_source_lang, req.target_lang, db)
+    doc_record = TranslationDoc(
+        filename=f"text_{datetime.now().strftime('%Y%m%d%H%M%S')}",
+        file_type="text",
+        source_lang=resolved_source_lang,
+        target_lang=req.target_lang,
+        engine=engine,
+        model=req.model,
+        original_content=req.content[:8000],
+        translated_content=translated[:8000],
+        bilingual_pairs=_dump_bilingual_pairs([(req.content, translated)]),
+        user_id=current_user.id,
+    )
+    try:
+        _run_translation_self_check(doc_record, db)
+        repaired_pairs = _load_bilingual_pairs(doc_record)
+        if repaired_pairs:
+            translated = str(repaired_pairs[0].get("target") or translated)
+    except Exception as exc:
+        logger.warning("文本翻译自检失败: %s", exc)
+
     usage_stats = _snapshot_translation_usage_stats()
     from_memory = usage_stats["memory_char_count"] > 0 or bool(getattr(_thread_locals, "memory_used_for_translation", False))
     from_ai = usage_stats["ai_char_count"] > 0
@@ -5665,34 +5920,15 @@ async def translate_text(
         )
 
     memory_matches = _collect_fuzzy_memory_matches() if from_memory else []
-    doc_record = TranslationDoc(
-        filename=f"text_{datetime.now().strftime('%Y%m%d%H%M%S')}",
-        file_type="text",
-        source_lang=resolved_source_lang,
-        target_lang=req.target_lang,
-        engine=engine,
-        model=req.model,
-        original_content=req.content[:8000],
-        translated_content=translated[:8000],
-        bilingual_pairs=_dump_bilingual_pairs([(req.content, translated)]),
-        source_char_count=source_char_count,
-        ai_char_count=usage_stats["ai_char_count"],
-        memory_char_count=usage_stats["memory_char_count"],
-        source_word_count=source_word_count,
-        ai_word_count=usage_stats["ai_word_count"],
-        memory_word_count=usage_stats["memory_word_count"],
-        memory_matches=_serialize_memory_matches(memory_matches),
-        user_id=current_user.id,
-    )
-    try:
-        text_check = run_self_check(
-            [{"source": req.content, "target": translated}],
-            source_lang=resolved_source_lang,
-            target_lang=req.target_lang,
-        )
-        _save_self_check_result(doc_record, text_check)
-    except Exception as exc:
-        logger.warning("文本翻译自检失败: %s", exc)
+    doc_record.translated_content = translated[:8000]
+    doc_record.bilingual_pairs = _dump_bilingual_pairs([(req.content, translated)])
+    doc_record.source_char_count = source_char_count
+    doc_record.ai_char_count = usage_stats["ai_char_count"]
+    doc_record.memory_char_count = usage_stats["memory_char_count"]
+    doc_record.source_word_count = source_word_count
+    doc_record.ai_word_count = usage_stats["ai_word_count"]
+    doc_record.memory_word_count = usage_stats["memory_word_count"]
+    doc_record.memory_matches = _serialize_memory_matches(memory_matches)
     db.add(doc_record)
     db.commit()
     _clear_translation_stats_cache()
@@ -6381,7 +6617,7 @@ async def rerun_translation_self_check(
     if not _load_bilingual_pairs(doc):
         raise HTTPException(status_code=400, detail="暂无可自检的翻译内容")
     try:
-        _run_translation_self_check(doc)
+        _run_translation_self_check(doc, db)
     except Exception as exc:
         logger.warning("手动触发翻译自检失败: %s", exc)
         raise HTTPException(status_code=500, detail=f"自检失败: {exc}") from exc

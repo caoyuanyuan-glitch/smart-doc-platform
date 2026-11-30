@@ -157,7 +157,7 @@
                     <el-tag :type="selfCheckTagType(job.self_check?.status)" size="small" effect="light">
                       {{ selfCheckLabel(job.self_check?.status) }}
                     </el-tag>
-                    <span class="self-check-summary">{{ job.self_check?.summary || '翻译完成后将自动检查漏译、错译与格式问题' }}</span>
+                    <span class="self-check-summary">{{ job.self_check?.summary || '翻译完成后将自动检查并修正漏译、错译与格式问题' }}</span>
                   </div>
                   <div class="self-check-actions">
                     <el-button link type="primary" size="small" @click="openSelfCheck(job)">查看明细</el-button>
@@ -242,6 +242,12 @@
         <el-tag :type="selfCheckTagType(selfCheckReport.status)" effect="light">
           {{ selfCheckLabel(selfCheckReport.status) }}
         </el-tag>
+        <el-tag v-if="selfCheckReport.auto_fix?.changed" type="success" effect="light">
+          已自动修正 {{ selfCheckReport.auto_fix.changed_pairs || 0 }} 段
+        </el-tag>
+        <span v-if="selfCheckReport.auto_fix?.changed" class="self-check-fix-detail">
+          问题 {{ selfCheckReport.auto_fix.before_issue_count }} → {{ selfCheckReport.auto_fix.after_issue_count }}
+        </span>
         <span>{{ selfCheckReport.summary || '暂无自检结论' }}</span>
       </div>
       <div v-if="(selfCheckReport?.issues || []).length" class="self-check-issue-list">
@@ -1308,6 +1314,11 @@ async function openTranslatedPreview(job) {
   border-radius: 10px;
   background: #f9fafb;
   color: #374151;
+}
+
+.self-check-fix-detail {
+  font-size: 12px;
+  color: #047857;
 }
 
 .self-check-issue-list {

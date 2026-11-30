@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Callable
 
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -40,6 +41,7 @@ class SelfCheckIssue:
     source_text: str = ""
     target_text: str = ""
     location: str = ""
+    pair_index: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -49,6 +51,7 @@ class SelfCheckIssue:
             "source_text": self.source_text,
             "target_text": self.target_text,
             "location": self.location,
+            "pair_index": self.pair_index,
         }
 
 
@@ -70,6 +73,38 @@ class SelfCheckResult:
             "severity_counts": self.severity_counts,
             "kind_counts": self.kind_counts,
             "issues": [issue.as_dict() for issue in self.issues],
+        }
+
+
+@dataclass
+class AutoRepairResult:
+    pairs: list[dict]
+    result: SelfCheckResult
+    rounds: int = 0
+    retranslated_pairs: int = 0
+    format_fixed_pairs: int = 0
+    added_pairs: int = 0
+    changed_pairs: int = 0
+    before_issue_count: int = 0
+    before_status: str = ""
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.retranslated_pairs or self.format_fixed_pairs or self.added_pairs)
+
+    def meta(self) -> dict:
+        return {
+            "enabled": True,
+            "changed": self.changed,
+            "rounds": self.rounds,
+            "retranslated_pairs": self.retranslated_pairs,
+            "format_fixed_pairs": self.format_fixed_pairs,
+            "added_pairs": self.added_pairs,
+            "changed_pairs": self.changed_pairs,
+            "before_status": self.before_status,
+            "after_status": self.result.status,
+            "before_issue_count": self.before_issue_count,
+            "after_issue_count": len(self.result.issues),
         }
 
 
@@ -99,6 +134,33 @@ def _clip(text: str, limit: int = 160) -> str:
 
 def _numeric_tokens(text: str) -> set[str]:
     return {token.replace(",", "") for token in NUMBER_RE.findall(str(text or ""))}
+
+
+NUMBER_WORDS = {
+    "0": {"en": ("zero",), "zh": ("零",)},
+    "1": {"en": ("one",), "zh": ("一",)},
+    "2": {"en": ("two", "both"), "zh": ("二", "两")},
+    "3": {"en": ("three",), "zh": ("三",)},
+    "4": {"en": ("four",), "zh": ("四",)},
+    "5": {"en": ("five",), "zh": ("五",)},
+    "6": {"en": ("six",), "zh": ("六",)},
+    "7": {"en": ("seven",), "zh": ("七",)},
+    "8": {"en": ("eight",), "zh": ("八",)},
+    "9": {"en": ("nine",), "zh": ("九",)},
+    "10": {"en": ("ten",), "zh": ("十",)},
+}
+
+
+def _number_word_present(number: str, target_text: str, target_lang: str) -> bool:
+    words = NUMBER_WORDS.get(number)
+    if not words:
+        return False
+    if _target_looks_english(target_lang):
+        return any(
+            re.search(rf"\b{re.escape(word)}\b", target_text, re.IGNORECASE)
+            for word in words["en"]
+        )
+    return any(word in target_text for word in words["zh"])
 
 
 def _code_tokens(text: str) -> set[str]:
@@ -193,6 +255,7 @@ def _check_pair(index: int, source_text: str, target_text: str, source_lang: str
                 source_text=_clip(source_text),
                 target_text=_clip(target_text),
                 location=location,
+                pair_index=index,
             )
         )
 
@@ -232,7 +295,11 @@ def _check_pair(index: int, source_text: str, target_text: str, source_lang: str
     source_numbers = _numeric_tokens(source_text)
     target_numbers = _numeric_tokens(target_text)
     if source_numbers:
-        missing_numbers = sorted(source_numbers - target_numbers)
+        missing_numbers = sorted(
+            number
+            for number in source_numbers - target_numbers
+            if not _number_word_present(number, target_text, target_lang)
+        )
         if missing_numbers:
             add(
                 "possible_mistranslation",
@@ -346,6 +413,7 @@ def run_self_check(
                 source_text=_clip(item.get("source", "")),
                 target_text=_clip(item.get("target", "")),
                 location=f"第 {index} 段",
+                pair_index=index,
             )
         )
 
@@ -363,12 +431,20 @@ def run_self_check(
                 SelfCheckIssue(
                     kind="possible_mistranslation",
                     severity="low",
-                    message=f"有 {len(sources)} 个不同原文使用了同一条译文，疑似批量错配",
-                    source_text=_clip(preview),
-                    target_text=_clip(target),
-                    location="全局",
-                )
+                message=f"有 {len(sources)} 个不同原文使用了同一条译文，疑似批量错配",
+                source_text=_clip(preview),
+                target_text=_clip(target),
+                location="全局",
+                pair_index=next(
+                    (
+                        index
+                        for index, item in enumerate(pairs or [], start=1)
+                        if isinstance(item, dict) and _normalize_key(item.get("target")) == target
+                    ),
+                    0,
+                ),
             )
+        )
 
     if source_entries:
         covered_targets = {
@@ -452,3 +528,220 @@ def _build_summary(status: str, checked_pairs: int, severity_counts: dict, kind_
     if severity_bits:
         parts.append("严重度：" + "，".join(severity_bits))
     return "；".join(parts)
+
+
+CHINESE_TO_ASCII_PUNCTUATION = {
+    "，": ", ",
+    "。": ". ",
+    "；": "; ",
+    "：": ": ",
+    "！": "! ",
+    "？": "? ",
+    "、": ", ",
+    "（": " (",
+    "）": ") ",
+    "【": " [",
+    "】": "] ",
+    "《": ' "',
+    "》": '" ',
+    "“": '"',
+    "”": '"',
+    "‘": "'",
+    "’": "'",
+}
+
+
+def _replace_chinese_punctuation(text: str) -> str:
+    converted = str(text or "")
+    for chinese, ascii_text in CHINESE_TO_ASCII_PUNCTUATION.items():
+        converted = converted.replace(chinese, ascii_text)
+    converted = re.sub(r"[ \t]+", " ", converted).strip()
+    converted = re.sub(r"\s+([,.;:!?])", r"\1", converted)
+    return converted
+
+
+def _balance_brackets(text: str) -> str:
+    balanced = str(text or "")
+    for left, right in BRACKET_PAIRS:
+        difference = balanced.count(left) - balanced.count(right)
+        if difference > 0:
+            balanced = f"{balanced}{right * difference}"
+        elif difference < 0:
+            balanced = f"{left * (-difference)}{balanced}"
+    return balanced
+
+
+def _fix_format_issue(source_text: str, target_text: str, issue: SelfCheckIssue, target_lang: str) -> str:
+    fixed = str(target_text or "")
+    message = issue.message or ""
+    if "中文标点" in message:
+        fixed = _replace_chinese_punctuation(fixed)
+    if "列表编号" in message:
+        source_marker = _leading_marker(source_text)
+        target_marker = _leading_marker(fixed)
+        if source_marker:
+            body = _strip_leading_marker(fixed) if target_marker else fixed
+            fixed = f"{source_marker} {body.lstrip()}"
+    if "括号" in message:
+        fixed = _balance_brackets(fixed)
+    if "冒号" in message:
+        colon = "：" if _target_looks_chinese(target_lang) else ":"
+        stripped = fixed.rstrip()
+        if stripped.endswith(("。", "，", "；", "！", "？", ".", ",", ";", "!", "?")):
+            fixed = stripped[:-1] + colon
+        elif not stripped.endswith(("：", ":")):
+            fixed = stripped + colon
+    return fixed
+
+
+def _issue_pair_indices(pairs: list[dict], issue: SelfCheckIssue) -> set[int]:
+    index = int(issue.pair_index or 0)
+    if index < 1 or index > len(pairs):
+        return set()
+    base = pairs[index - 1]
+    if "同一原文" in (issue.message or ""):
+        key = _normalize_key(base.get("source"))
+        return {
+            pair_index
+            for pair_index, item in enumerate(pairs)
+            if _normalize_key(item.get("source")) == key
+        }
+    if "同一条译文" in (issue.message or ""):
+        key = _normalize_key(base.get("target"))
+        return {
+            pair_index
+            for pair_index, item in enumerate(pairs)
+            if _normalize_key(item.get("target")) == key
+        }
+    return {index - 1}
+
+
+def _pair_issue_score(pair: dict, source_lang: str, target_lang: str) -> int:
+    result = run_self_check([pair], source_lang=source_lang, target_lang=target_lang)
+    weights = {"high": 100, "medium": 10, "low": 1}
+    return sum(weights.get(issue.severity, 0) for issue in result.issues)
+
+
+def repair_translations(
+    pairs: list[dict],
+    source_entries: list[dict] | None = None,
+    source_lang: str = "zh",
+    target_lang: str = "en",
+    retranslate: Callable[[str, str, list[str]], str] | None = None,
+    max_rounds: int = 2,
+    max_retranslate: int = 40,
+) -> AutoRepairResult:
+    """Repair a translation, then run the checker again on the repaired pairs.
+
+    Format-only issues are fixed deterministically. Missing or suspicious
+    translations are sent to ``retranslate(source, current, issue_messages)``;
+    a retranslation is accepted only when the pair's own score does not get
+    worse, so an unavailable or unhelpful AI provider cannot degrade output.
+    """
+    working = [
+        {
+            "source": str(item.get("source") or "").strip(),
+            "target": str(item.get("target") or "").strip(),
+        }
+        for item in pairs or []
+        if isinstance(item, dict)
+    ]
+    covered = {_normalize_key(item["source"]) for item in working if item["source"]}
+    added_indices: list[int] = []
+    for entry in source_entries or []:
+        text = str(entry.get("text") or "").strip()
+        key = _normalize_key(text)
+        if not key or key in covered or _is_trivial(text):
+            continue
+        if retranslate is None:
+            break
+        working.append({"source": text, "target": ""})
+        added_indices.append(len(working) - 1)
+        covered.add(key)
+
+    initial = run_self_check(
+        working,
+        source_entries=source_entries,
+        source_lang=source_lang,
+        target_lang=target_lang,
+    )
+    report = initial
+    attempted: set[int] = set()
+    fixed_indices: set[int] = set()
+    retranslated_indices: set[int] = set()
+    rounds = 0
+
+    for _ in range(max(0, max_rounds)):
+        pending: dict[int, list[str]] = {}
+        changed = False
+
+        for issue in report.issues:
+            for index in _issue_pair_indices(working, issue):
+                if issue.kind == "format_inconsistency":
+                    source_text = working[index]["source"]
+                    current = working[index]["target"]
+                    fixed = _fix_format_issue(source_text, current, issue, target_lang)
+                    if fixed != current:
+                        working[index]["target"] = fixed
+                        fixed_indices.add(index)
+                        changed = True
+                    continue
+                if issue.kind in {"missing_translation", "possible_mistranslation"}:
+                    if index in attempted or len(pending) >= max_retranslate:
+                        continue
+                    pending.setdefault(index, []).append(issue.message)
+
+        for index, messages in pending.items():
+            attempted.add(index)
+            if retranslate is None:
+                continue
+            source_text = working[index]["source"]
+            current = working[index]["target"]
+            if not source_text:
+                continue
+            try:
+                candidate = str(retranslate(source_text, current, messages) or "").strip()
+            except Exception:
+                continue
+            if not candidate or candidate == current:
+                continue
+            old_score = _pair_issue_score(working[index], source_lang, target_lang)
+            new_score = _pair_issue_score(
+                {"source": source_text, "target": candidate},
+                source_lang,
+                target_lang,
+            )
+            duplicate_issue = any("同一原文" in message or "同一条译文" in message for message in messages)
+            if new_score > old_score or (new_score == old_score and not duplicate_issue):
+                continue
+            working[index]["target"] = candidate
+            retranslated_indices.add(index)
+            changed = True
+
+        if not changed:
+            break
+        rounds += 1
+        report = run_self_check(
+            working,
+            source_entries=source_entries,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+        if report.status == "passed":
+            break
+
+    return AutoRepairResult(
+        pairs=[{"source": item["source"], "target": item["target"]} for item in working],
+        result=report,
+        rounds=rounds,
+        retranslated_pairs=len(retranslated_indices),
+        format_fixed_pairs=len(fixed_indices),
+        added_pairs=sum(1 for index in added_indices if working[index]["target"].strip()),
+        changed_pairs=len(
+            fixed_indices
+            | retranslated_indices
+            | {index for index in added_indices if working[index]["target"].strip()}
+        ),
+        before_issue_count=len(initial.issues),
+        before_status=initial.status,
+    )

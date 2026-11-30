@@ -119,6 +119,7 @@ class TranslationSelfCheckIssue(BaseModel):
     source_text: str = ""
     target_text: str = ""
     location: str = ""
+    pair_index: int = 0
 
 
 class TranslationSelfCheckResult(BaseModel):
@@ -129,3 +130,4 @@ class TranslationSelfCheckResult(BaseModel):
     severity_counts: dict = {}
     kind_counts: dict = {}
     issues: List[TranslationSelfCheckIssue] = []
+    auto_fix: dict = {}

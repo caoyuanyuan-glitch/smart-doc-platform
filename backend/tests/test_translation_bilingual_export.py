@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 import tempfile
@@ -7,6 +8,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -138,6 +140,52 @@ class TranslationBilingualExportTest(unittest.TestCase):
             document_xml = archive.read("word/document.xml").decode("utf-8")
         self.assertIn("First paragraph", document_xml)
         self.assertIn("第一段", document_xml)
+
+    def test_apply_repaired_pairs_rebuilds_monolingual_and_bilingual_docx(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            upload_dir = os.path.join(tmp_dir, "uploads")
+            output_dir = os.path.join(tmp_dir, "outputs")
+            os.makedirs(upload_dir)
+            os.makedirs(output_dir)
+            source_path = os.path.join(upload_dir, "manual.docx")
+            source_doc = Document()
+            source_doc.add_paragraph("第一段")
+            source_doc.save(source_path)
+            initial_output = os.path.join(output_dir, "manual_en.docx")
+            Document(source_path).save(initial_output)
+
+            db = self.SessionLocal()
+            try:
+                doc = TranslationDoc(
+                    filename="manual.docx",
+                    file_type="docx",
+                    source_lang="zh",
+                    target_lang="en",
+                    translated_filename="manual_en.docx",
+                    bilingual_filename="manual_双语.docx",
+                    user_id=self.user_id,
+                )
+                db.add(doc)
+                db.commit()
+                db.refresh(doc)
+                with (
+                    patch.object(translation, "UPLOAD_DIR", upload_dir),
+                    patch.object(translation, "TRANSLATION_OUTPUT_DIR", output_dir),
+                ):
+                    translation._apply_repaired_pairs(
+                        doc,
+                        [{"source": "第一段", "target": "Updated paragraph"}],
+                    )
+            finally:
+                db.close()
+
+            monolingual = Document(os.path.join(output_dir, "manual_en.docx"))
+            self.assertEqual(monolingual.paragraphs[0].text, "Updated paragraph")
+            bilingual = Document(os.path.join(output_dir, "manual_双语.docx"))
+            self.assertEqual(
+                [paragraph.text for paragraph in bilingual.paragraphs],
+                ["第一段", "Updated paragraph"],
+            )
 
     def test_export_document_requires_access(self):
         doc_id = self._create_doc(user_id=None)

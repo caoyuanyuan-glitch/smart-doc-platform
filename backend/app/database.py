@@ -184,6 +184,9 @@ def _ensure_legacy_sqlite_columns():
     if translation_doc_columns and 'self_check_issues' not in translation_doc_columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_check_issues TEXT DEFAULT ''"))
+    if translation_doc_columns and 'self_check_auto_fix' not in translation_doc_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_check_auto_fix TEXT DEFAULT ''"))
     if translation_doc_columns and 'self_checked_at' not in translation_doc_columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN self_checked_at DATETIME"))

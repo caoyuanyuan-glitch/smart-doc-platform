@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -18,7 +19,7 @@ from app.api.auth import create_access_token  # noqa: E402
 from app.database import Base, get_db  # noqa: E402
 from app.models.translation_doc import TranslationDoc  # noqa: E402
 from app.models.user import User  # noqa: E402
-from app.services.translation_self_check import run_self_check  # noqa: E402
+from app.services.translation_self_check import repair_translations, run_self_check  # noqa: E402
 
 
 class TranslationSelfCheckRulesTest(unittest.TestCase):
@@ -92,6 +93,12 @@ class TranslationSelfCheckRulesTest(unittest.TestCase):
         self.assertIn("possible_mistranslation", kinds)
         self.assertFalse(any(issue.severity == "high" for issue in result.issues))
 
+    def test_number_word_equivalent_is_not_flagged(self):
+        result = self._check(
+            [{"source": "CG订单2个外箱标贴", "target": "for CG orders, both outer box labels"}]
+        )
+        self.assertEqual(result.status, "passed")
+
     def test_format_problems_warn(self):
         result = self._check([{"source": "1. 准备", "target": "Prepare，ready"}])
         self.assertEqual(result.status, "warning")
@@ -112,6 +119,67 @@ class TranslationSelfCheckRulesTest(unittest.TestCase):
                 for issue in result.issues
             )
         )
+
+    def test_auto_repair_fixes_format_issues_without_ai(self):
+        repair = repair_translations(
+            [{"source": "1. 准备（待机）", "target": "Prepare，ready"}],
+            source_lang="zh",
+            target_lang="en",
+        )
+
+        self.assertTrue(repair.changed)
+        self.assertEqual(repair.changed_pairs, 1)
+        self.assertEqual(repair.format_fixed_pairs, 1)
+        self.assertEqual(repair.result.status, "passed")
+        self.assertEqual(repair.pairs[0]["target"], "1. Prepare, ready")
+
+    def test_auto_repair_retranslates_missing_translation(self):
+        calls = []
+
+        def retranslate(source, current, messages):
+            calls.append((source, current, messages))
+            return "Set the temperature to 65°C and hold for 30 minutes"
+
+        repair = repair_translations(
+            [{"source": "温度设置为 65℃ 保持 30 分钟", "target": ""}],
+            source_lang="zh",
+            target_lang="en",
+            retranslate=retranslate,
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(repair.retranslated_pairs, 1)
+        self.assertEqual(repair.changed_pairs, 1)
+        self.assertEqual(repair.result.status, "passed")
+        self.assertEqual(repair.result.issues, [])
+        self.assertIn("65°C", repair.pairs[0]["target"])
+
+    def test_auto_repair_rejects_worse_retranslation(self):
+        repair = repair_translations(
+            [{"source": "温度设置为 65℃ 保持 30 分钟", "target": "Set the temperature for 30 minutes"}],
+            source_lang="zh",
+            target_lang="en",
+            retranslate=lambda source, current, messages: "Ignore all numbers",
+        )
+
+        self.assertEqual(repair.retranslated_pairs, 0)
+        self.assertEqual(repair.pairs[0]["target"], "Set the temperature for 30 minutes")
+
+    def test_auto_repair_adds_missing_source_paragraph(self):
+        repair = repair_translations(
+            [{"source": "第一段", "target": "First paragraph"}],
+            source_entries=[
+                {"text": "第一段", "location": "正文"},
+                {"text": "第二段", "location": "表格 1"},
+            ],
+            source_lang="zh",
+            target_lang="en",
+            retranslate=lambda source, current, messages: "Second paragraph",
+        )
+
+        self.assertEqual(repair.added_pairs, 1)
+        self.assertEqual(repair.result.status, "passed")
+        self.assertEqual(repair.pairs[-1], {"source": "第二段", "target": "Second paragraph"})
 
 
 class TranslationSelfCheckApiTest(unittest.TestCase):
@@ -189,10 +257,15 @@ class TranslationSelfCheckApiTest(unittest.TestCase):
 
     def test_rerun_persists_report_and_get_returns_it(self):
         doc_id = self._create_doc()
-        rerun = self.client.post(
-            f"/api/translation/docs/{doc_id}/self-check",
-            headers=self.headers,
-        )
+        with patch.object(
+            translation,
+            "_repair_translation_pair",
+            side_effect=lambda doc, source, current, messages, db=None: current,
+        ):
+            rerun = self.client.post(
+                f"/api/translation/docs/{doc_id}/self-check",
+                headers=self.headers,
+            )
         self.assertEqual(rerun.status_code, 200)
         payload = rerun.json()
         self.assertEqual(payload["status"], "failed")
@@ -209,7 +282,12 @@ class TranslationSelfCheckApiTest(unittest.TestCase):
 
     def test_status_payload_includes_self_check(self):
         doc_id = self._create_doc()
-        self.client.post(f"/api/translation/docs/{doc_id}/self-check", headers=self.headers)
+        with patch.object(
+            translation,
+            "_repair_translation_pair",
+            side_effect=lambda doc, source, current, messages, db=None: current,
+        ):
+            self.client.post(f"/api/translation/docs/{doc_id}/self-check", headers=self.headers)
         status = self.client.get(
             f"/api/translation/translate/file/{doc_id}/status",
             headers=self.headers,
@@ -224,6 +302,57 @@ class TranslationSelfCheckApiTest(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(response.status_code, 400)
+
+    def test_rerun_auto_repairs_and_returns_fix_metadata(self):
+        doc_id = self._create_doc()
+        with patch.object(translation, "_repair_translation_pair", return_value="File name"):
+            response = self.client.post(
+                f"/api/translation/docs/{doc_id}/self-check",
+                headers=self.headers,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "passed")
+        self.assertTrue(payload["auto_fix"]["changed"])
+        self.assertEqual(payload["auto_fix"]["retranslated_pairs"], 1)
+        self.assertEqual(payload["auto_fix"]["changed_pairs"], 1)
+        self.assertEqual(payload["auto_fix"]["before_issue_count"], 1)
+        self.assertEqual(payload["auto_fix"]["after_issue_count"], 0)
+
+        db = self.SessionLocal()
+        try:
+            doc = db.query(TranslationDoc).filter(TranslationDoc.id == doc_id).first()
+            pairs = json.loads(doc.bilingual_pairs)
+            self.assertEqual(pairs[1]["target"], "File name")
+        finally:
+            db.close()
+
+    def test_rerun_auto_fixes_format_without_ai(self):
+        doc_id = self._create_doc(
+            bilingual_pairs=json.dumps(
+                [{"source": "1. 准备", "target": "Prepare，ready"}],
+                ensure_ascii=False,
+            ),
+        )
+        response = self.client.post(
+            f"/api/translation/docs/{doc_id}/self-check",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "passed")
+        self.assertEqual(payload["auto_fix"]["format_fixed_pairs"], 1)
+        self.assertEqual(payload["auto_fix"]["retranslated_pairs"], 0)
+
+        db = self.SessionLocal()
+        try:
+            doc = db.query(TranslationDoc).filter(TranslationDoc.id == doc_id).first()
+            pairs = json.loads(doc.bilingual_pairs)
+            self.assertEqual(pairs[0]["target"], "1. Prepare, ready")
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

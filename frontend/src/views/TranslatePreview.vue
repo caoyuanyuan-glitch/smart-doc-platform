@@ -96,6 +96,12 @@
           <el-tag :type="selfCheckTagType(selfCheckReport.status)" effect="light">
             {{ selfCheckLabel(selfCheckReport.status) }}
           </el-tag>
+          <el-tag v-if="selfCheckReport.auto_fix?.changed" type="success" effect="light">
+            已自动修正 {{ selfCheckReport.auto_fix.changed_pairs || 0 }} 段
+          </el-tag>
+          <span v-if="selfCheckReport.auto_fix?.changed" class="self-check-fix-detail">
+            问题 {{ selfCheckReport.auto_fix.before_issue_count }} → {{ selfCheckReport.auto_fix.after_issue_count }}
+          </span>
           <span>{{ selfCheckReport.summary || '暂无自检结论' }}</span>
         </div>
         <div v-if="(selfCheckReport?.issues || []).length" class="self-check-issue-list">
@@ -354,6 +360,11 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: #f9fafb;
   color: #374151;
+}
+
+.self-check-fix-detail {
+  font-size: 12px;
+  color: #047857;
 }
 
 .self-check-issue-list {
