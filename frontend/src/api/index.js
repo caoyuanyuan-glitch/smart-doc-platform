@@ -502,7 +502,8 @@ export const translationAPI = {
     }
   }),
   downloadTranslatedDoc: (id, filename) => downloadBlob(`/translation/download/${id}`, filename),
-  downloadBilingualDoc: (id, filename) => downloadBlob(`/translation/docs/${id}/export/bilingual`, filename),
+  downloadBilingualDoc: (id, filename, order = 'source') =>
+    downloadBlob(`/translation/docs/${id}/export/bilingual`, filename, { params: { order } }),
   downloadBilingualText: (data, filename) => {
     return instance.post('/translation/export/bilingual', data, {
       responseType: 'blob',

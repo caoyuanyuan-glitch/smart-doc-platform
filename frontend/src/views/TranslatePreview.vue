@@ -22,18 +22,40 @@
           <el-tag type="info">{{ preview.file_type || '文档' }}</el-tag>
         </div>
         <div class="header-actions">
-          <el-button type="primary" @click="handleDownload">
-            <el-icon><Download /></el-icon>
-            下载文档
-          </el-button>
-          <el-button
-            :disabled="preview.bilingual_available === false"
-            :loading="exportingBilingual"
-            @click="handleBilingualDownload"
+          <el-dropdown
+            trigger="click"
+            :disabled="exportingBilingual"
+            @command="handleDownloadCommand"
           >
-            <el-icon><Document /></el-icon>
-            导出双语对照
-          </el-button>
+            <el-button type="primary" :loading="exportingBilingual">
+              <el-icon><Download /></el-icon>
+              下载
+              <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="translated">
+                  <el-icon><Document /></el-icon>
+                  下载译文
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="source-target"
+                  divided
+                  :disabled="preview.bilingual_available === false"
+                >
+                  <el-icon><Sort /></el-icon>
+                  原文在上，译文在下
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="target-source"
+                  :disabled="preview.bilingual_available === false"
+                >
+                  <el-icon><Sort /></el-icon>
+                  译文在上，原文在下
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </div>
 
@@ -60,7 +82,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Download, Loading, WarningFilled, Document } from '@element-plus/icons-vue'
+import { ArrowLeft, Download, Loading, WarningFilled, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
 
 const route = useRoute()
@@ -119,13 +141,14 @@ async function handleDownload() {
   }
 }
 
-async function handleBilingualDownload() {
+async function handleBilingualDownload(order = 'source') {
   const id = route.params.id
   if (!id) return
   exportingBilingual.value = true
   try {
     const baseName = String(preview.value.filename || preview.value.translated_filename || 'document').replace(/\.[^.]+$/, '')
-    await translationAPI.downloadBilingualDoc(id, `${baseName}_双语对照.docx`)
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(id, `${baseName}_${suffix}.docx`, order)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')
@@ -133,6 +156,14 @@ async function handleBilingualDownload() {
   } finally {
     exportingBilingual.value = false
   }
+}
+
+function handleDownloadCommand(command) {
+  if (command === 'translated') {
+    handleDownload()
+    return
+  }
+  handleBilingualDownload(command === 'target-source' ? 'target' : 'source')
 }
 
 onMounted(() => {

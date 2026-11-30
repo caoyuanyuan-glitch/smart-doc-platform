@@ -193,14 +193,33 @@
                 <el-icon><CopyDocument /></el-icon>
                 复制译文
               </el-button>
-              <el-button size="small" @click="downloadResult">
-                <el-icon><Download /></el-icon>
-                下载译文
-              </el-button>
-              <el-button size="small" :loading="exportingBilingual" @click="downloadBilingualResult">
-                <el-icon><Document /></el-icon>
-                导出双语对照
-              </el-button>
+              <el-dropdown
+                trigger="click"
+                :disabled="exportingBilingual"
+                @command="handleDownloadCommand"
+              >
+                <el-button size="small" :loading="exportingBilingual">
+                  <el-icon><Download /></el-icon>
+                  下载
+                  <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="translated">
+                      <el-icon><Document /></el-icon>
+                      下载译文
+                    </el-dropdown-item>
+                    <el-dropdown-item command="source-target" divided>
+                      <el-icon><Sort /></el-icon>
+                      原文在上，译文在下
+                    </el-dropdown-item>
+                    <el-dropdown-item command="target-source">
+                      <el-icon><Sort /></el-icon>
+                      译文在上，原文在下
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
             <p class="memory-write-hint">写入记忆库会追加到【知识库管理】>【资源库】>【记忆库】下当前选中的 Excel 文件。</p>
             <p v-if="writableMemoryLibraryFiles.length === 0" class="memory-write-warning">当前路径下还没有可写入的 Excel 记忆库文件。</p>
@@ -215,7 +234,7 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Switch, Document, CopyDocument, Download, EditPen, Check, Close, Plus, Sort, Delete } from '@element-plus/icons-vue'
+import { Switch, Document, CopyDocument, Download, EditPen, Check, Close, Plus, Sort, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { knowledgeAPI, translationAPI, getAPIErrorMessage, getBlobErrorMessage, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
@@ -661,7 +680,7 @@ function downloadResult() {
   }
 }
 
-async function downloadBilingualResult() {
+async function downloadBilingualResult(order = 'source') {
   const originalText = String(result.value?.original || '').trim()
   const translatedText = String(currentTranslatedText.value || '').trim()
   if (!originalText && !translatedText) {
@@ -675,8 +694,9 @@ async function downloadBilingualResult() {
       translated_text: translatedText,
       source_lang: sourceLang.value,
       target_lang: targetLang.value,
-      filename: 'text'
-    }, `translate_${Date.now()}_双语对照.docx`)
+      filename: 'text',
+      order
+    }, `translate_${Date.now()}_${order === 'target' ? '译文-原文' : '原文-译文'}.docx`)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')
@@ -684,6 +704,14 @@ async function downloadBilingualResult() {
   } finally {
     exportingBilingual.value = false
   }
+}
+
+function handleDownloadCommand(command) {
+  if (command === 'translated') {
+    downloadResult()
+    return
+  }
+  downloadBilingualResult(command === 'target-source' ? 'target' : 'source')
 }
 </script>
 

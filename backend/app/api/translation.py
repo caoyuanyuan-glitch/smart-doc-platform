@@ -272,11 +272,28 @@ def _language_display_name(code: str) -> str:
     return _LANGUAGE_DISPLAY_NAMES.get(normalized, normalized.upper() or "原文")
 
 
-def _build_bilingual_docx(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes, str]:
-    """Render a two-column source/target comparison document."""
+def _normalize_bilingual_order(order: str) -> str:
+    """Return ``"source"`` or ``"target"`` for the first line of each pair."""
+    normalized = str(order or "").strip().lower()
+    if normalized in {"target", "target-first", "target_first", "target-source", "target_source"}:
+        return "target"
+    return "source"
+
+
+def _ordered_bilingual_pair(item: dict, order: str) -> tuple[str, str]:
+    source_text = str(item.get("source") or "")
+    target_text = str(item.get("target") or "")
+    if _normalize_bilingual_order(order) == "target":
+        return target_text, source_text
+    return source_text, target_text
+
+
+def _build_bilingual_docx(
+    doc: TranslationDoc, pairs: list[dict], order: str = "source"
+) -> tuple[bytes, str]:
+    """Render each source/target pair as two consecutive lines."""
     from docx import Document
     from docx.enum.section import WD_ORIENT
-    from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
     from docx.shared import Cm, Pt
@@ -301,32 +318,11 @@ def _build_bilingual_docx(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes
     meta.add_run("    翻译方向：").bold = True
     meta.add_run(f"{_language_display_name(doc.source_lang)} → {_language_display_name(doc.target_lang)}")
 
-    table = document.add_table(rows=1, cols=2)
-    table.style = "Table Grid"
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    header_cells = table.rows[0].cells
-    header_cells[0].text = f"原文（{_language_display_name(doc.source_lang)}）"
-    header_cells[1].text = f"译文（{_language_display_name(doc.target_lang)}）"
-    for cell in header_cells:
-        for paragraph in cell.paragraphs:
-            for run in paragraph.runs:
-                run.bold = True
-
     for item in pairs or [{"source": "", "target": ""}]:
-        row_cells = table.add_row().cells
-        row_cells[0].text = item.get("source") or ""
-        row_cells[1].text = item.get("target") or ""
-        for cell in row_cells:
-            for paragraph in cell.paragraphs:
-                for run in paragraph.runs:
-                    run.font.size = Pt(10)
-
-    usable_width = section.page_width - section.left_margin - section.right_margin
-    column_width = int(usable_width / 2)
-    for row in table.rows:
-        for cell in row.cells:
-            cell.width = column_width
+        for line_text in _ordered_bilingual_pair(item, order):
+            paragraph = document.add_paragraph()
+            run = paragraph.add_run(line_text)
+            run.font.size = Pt(10)
 
     out_buf = io.BytesIO()
     document.save(out_buf)
@@ -440,54 +436,6 @@ def _remove_docx_tab_stops(paragraph):
             parent.remove(node)
 
 
-def _replace_cell_block(cell, block_element):
-    """Put a cloned body block inside a table cell."""
-    cell_element = cell._tc
-    for child in list(cell_element):
-        if child.tag == f"{_WORD_NS}p":
-            cell_element.remove(child)
-    cell_element.append(block_element)
-    if cell_element[-1].tag != f"{_WORD_NS}p":
-        # Word requires a paragraph as the final block inside a table cell.
-        cell_element.append(cell_element.makeelement(f"{_WORD_NS}p", {}))
-
-
-_DOCX_TABLE_WIDTH_TAGS = (f"{_WORD_NS}tblW", f"{_WORD_NS}gridCol", f"{_WORD_NS}tcW")
-_DOCX_DRAWING_EXTENT_TAGS = ("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}extent",)
-
-
-def _fit_docx_block_to_width(element, max_width_emu: int, table_scale: float):
-    """Keep original sizes when they fit; shrink only what overflows the column."""
-    for tag in _DOCX_TABLE_WIDTH_TAGS:
-        for node in element.iter(tag):
-            width_type = node.get(f"{_WORD_NS}type")
-            if width_type in {"auto", "pct"}:
-                continue
-            raw = node.get(f"{_WORD_NS}w")
-            if not raw or not raw.isdigit():
-                continue
-            width = int(raw)
-            if width <= max_width_emu:
-                continue
-            node.set(f"{_WORD_NS}w", str(max(1, int(width * table_scale))))
-    for tag in _DOCX_DRAWING_EXTENT_TAGS:
-        for node in element.iter(tag):
-            raw = node.get("cx")
-            if not raw or not raw.isdigit():
-                continue
-            width = int(raw)
-            if width <= max_width_emu:
-                continue
-            scale = max_width_emu / width
-            height = node.get("cy")
-            node.set("cx", str(max(1, int(width * scale))))
-            if height and height.isdigit():
-                node.set("cy", str(max(1, int(int(height) * scale))))
-    for height_node in element.iter(f"{_WORD_NS}trHeight"):
-        if height_node.get(f"{_WORD_NS}hRule") == "exact":
-            height_node.set(f"{_WORD_NS}hRule", "atLeast")
-
-
 def _strip_docx_section_breaks(element):
     """Section breaks must not be cloned into a table cell."""
     for node in list(element.iter(f"{_WORD_NS}sectPr")):
@@ -544,11 +492,14 @@ def _docx_translation_lookup(source_document, translated_document) -> dict:
 
 
 def _build_bilingual_docx_from_source(
-    doc: TranslationDoc, source_path: str, translated_path: str = "", pairs: list[dict] | None = None
+    doc: TranslationDoc,
+    source_path: str,
+    translated_path: str = "",
+    pairs: list[dict] | None = None,
+    order: str = "source",
 ) -> tuple[bytes, str]:
-    """Build the comparison table from the original DOCX so source formatting survives."""
+    """Stack each original block above its translation so the source keeps its formatting."""
     from docx import Document
-    from docx.enum.table import WD_TABLE_ALIGNMENT
 
     source_document = Document(source_path)
     drawing_ids = [
@@ -571,40 +522,18 @@ def _build_bilingual_docx_from_source(
     if not blocks:
         raise ValueError("原始文档没有可导出的内容")
 
+    section_properties = body.find(f"{_WORD_NS}sectPr")
     for child in list(body):
-        if child.tag != f"{_WORD_NS}sectPr":
+        if child is not section_properties and child.tag != f"{_WORD_NS}sectPr":
             body.remove(child)
 
-    table = source_document.add_table(rows=1, cols=2)
-    try:
-        table.style = "Table Grid"
-    except Exception:
-        pass
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-
-    header_cells = table.rows[0].cells
-    header_cells[0].text = f"原文（{_language_display_name(doc.source_lang)}）"
-    header_cells[1].text = f"译文（{_language_display_name(doc.target_lang)}）"
-    for cell in header_cells:
-        for paragraph in cell.paragraphs:
-            for run in paragraph.runs:
-                run.bold = True
-
-    section = source_document.sections[0]
-    usable_width = section.page_width - section.left_margin - section.right_margin
-    column_width = int(usable_width / 2)
-    column_width_emu = int(column_width)
+    first_is_source = _normalize_bilingual_order(order) == "source"
 
     for block in blocks:
-        row = table.add_row()
         source_block = deepcopy(block)
-        _fit_docx_block_to_width(source_block, column_width_emu, 0.5)
         _strip_docx_section_breaks(source_block)
-        _replace_cell_block(row.cells[0], source_block)
 
         translated_block = deepcopy(block)
-        _fit_docx_block_to_width(translated_block, column_width_emu, 0.5)
         _strip_docx_section_breaks(translated_block)
         _strip_docx_bookmarks(translated_block)
         _reassign_docx_drawing_ids(translated_block, drawing_ids)
@@ -613,11 +542,13 @@ def _build_bilingual_docx_from_source(
         ):
             translation = translation_lookup.get(original_paragraph, _docx_element_text(original_paragraph))
             _apply_text_to_docx_element_preserving_format(cloned_paragraph, translation)
-        _replace_cell_block(row.cells[1], translated_block)
 
-    for row in table.rows:
-        for cell in row.cells:
-            cell.width = column_width
+        pair = (source_block, translated_block) if first_is_source else (translated_block, source_block)
+        for element in pair:
+            if section_properties is not None:
+                section_properties.addprevious(element)
+            else:
+                body.append(element)
 
     out_buf = io.BytesIO()
     source_document.save(out_buf)
@@ -625,7 +556,9 @@ def _build_bilingual_docx_from_source(
     return out_buf.read(), _bilingual_output_filename(doc)
 
 
-def _render_bilingual_export(doc: TranslationDoc, pairs: list[dict]) -> tuple[bytes, str]:
+def _render_bilingual_export(
+    doc: TranslationDoc, pairs: list[dict], order: str = "source"
+) -> tuple[bytes, str]:
     """Prefer the original DOCX layout so the source column keeps its formatting."""
     file_type = _translation_doc_file_type(doc)
     if file_type == "docx":
@@ -633,10 +566,12 @@ def _render_bilingual_export(doc: TranslationDoc, pairs: list[dict]) -> tuple[by
         translated_path = _translation_output_path(doc)
         if source_path:
             try:
-                return _build_bilingual_docx_from_source(doc, source_path, translated_path, pairs)
+                return _build_bilingual_docx_from_source(
+                    doc, source_path, translated_path, pairs, order
+                )
             except Exception as exc:
-                logger.warning("双语对照按原格式导出失败，回退为纯文本表格: %s", exc)
-    return _build_bilingual_docx(doc, pairs)
+                logger.warning("双语对照按原格式导出失败，回退为纯文本对照: %s", exc)
+    return _build_bilingual_docx(doc, pairs, order)
 
 
 def _translation_doc_file_type(doc: TranslationDoc) -> str:
@@ -5641,6 +5576,7 @@ async def download_translated_file(
 @router.get("/docs/{doc_id}/export/bilingual")
 async def export_bilingual_document(
     doc_id: int,
+    order: str = "source",
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
@@ -5652,7 +5588,7 @@ async def export_bilingual_document(
     if not pairs:
         raise HTTPException(status_code=404, detail="暂无可导出的双语对照内容")
 
-    content, filename = _render_bilingual_export(doc, pairs)
+    content, filename = _render_bilingual_export(doc, pairs, order)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
     return StreamingResponse(
         io.BytesIO(content),
@@ -5676,13 +5612,27 @@ async def export_bilingual_text(
         source_lang=req.source_lang,
         target_lang=req.target_lang,
     )
-    content, filename = _build_bilingual_docx(doc, [{"source": source_text, "target": translated_text}])
+    pairs = _split_text_pairs(source_text, translated_text)
+    content, filename = _build_bilingual_docx(
+        doc,
+        pairs,
+        req.order,
+    )
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
     return StreamingResponse(
         io.BytesIO(content),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers=headers,
     )
+
+
+def _split_text_pairs(source_text: str, translated_text: str) -> list[dict]:
+    """Split blank-line separated text so each paragraph keeps its own pair."""
+    source_parts = [part.strip() for part in source_text.split("\n\n") if part.strip()]
+    target_parts = [part.strip() for part in translated_text.split("\n\n") if part.strip()]
+    if source_parts and len(source_parts) == len(target_parts):
+        return [{"source": s, "target": t} for s, t in zip(source_parts, target_parts)]
+    return [{"source": source_text, "target": translated_text}]
 
 
 @router.get("/docs/{doc_id}/preview")

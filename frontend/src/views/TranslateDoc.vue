@@ -145,14 +145,33 @@
                       <el-icon><FolderOpened /></el-icon>
                       预览
                     </el-button>
-                    <el-button type="primary" @click="downloadTranslatedFile(job)">
-                      <el-icon><Download /></el-icon>
-                      下载
-                    </el-button>
-                    <el-button :loading="exportingJobKey === job.jobKey" @click="downloadBilingualFile(job)">
-                      <el-icon><Document /></el-icon>
-                      双语对照
-                    </el-button>
+                    <el-dropdown
+                      trigger="click"
+                      :disabled="exportingJobKey === job.jobKey"
+                      @command="(command) => handleDownloadCommand(job, command)"
+                    >
+                      <el-button type="primary" :loading="exportingJobKey === job.jobKey">
+                        <el-icon><Download /></el-icon>
+                        下载
+                        <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                      </el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="translated">
+                            <el-icon><Document /></el-icon>
+                            下载译文
+                          </el-dropdown-item>
+                          <el-dropdown-item command="source-target" divided>
+                            <el-icon><Sort /></el-icon>
+                            原文在上，译文在下
+                          </el-dropdown-item>
+                          <el-dropdown-item command="target-source">
+                            <el-icon><Sort /></el-icon>
+                            译文在上，原文在下
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
                   </template>
                 </el-result>
               </div>
@@ -185,7 +204,7 @@
 <script setup>
 import { ref, onMounted, computed, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
-import { UploadFilled, Switch, FolderOpened, Download, Document, Sort, Delete } from '@element-plus/icons-vue'
+import { UploadFilled, Switch, FolderOpened, Download, Document, Sort, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, knowledgeAPI, translationAPI, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_BATCH_EVENT, TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
@@ -622,12 +641,13 @@ function downloadTranslatedFile(job) {
     })
 }
 
-async function downloadBilingualFile(job) {
+async function downloadBilingualFile(job, order = 'source') {
   if (!job?.doc_id) return
   exportingJobKey.value = job.jobKey
   try {
     const baseName = String(job.original_filename || job.translated_filename || 'document').replace(/\.[^.]+$/, '')
-    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_双语对照.docx`)
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_${suffix}.docx`, order)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')
@@ -635,6 +655,14 @@ async function downloadBilingualFile(job) {
   } finally {
     exportingJobKey.value = ''
   }
+}
+
+function handleDownloadCommand(job, command) {
+  if (command === 'translated') {
+    downloadTranslatedFile(job)
+    return
+  }
+  downloadBilingualFile(job, command === 'target-source' ? 'target' : 'source')
 }
 
 async function openTranslatedPreview(job) {

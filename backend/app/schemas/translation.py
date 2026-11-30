@@ -48,6 +48,7 @@ class BilingualExportRequest(BaseModel):
     source_lang: str = "auto"
     target_lang: str = "en"
     filename: str = "text"
+    order: str = "source"
 
 
 class MemoryEntry(BaseModel):

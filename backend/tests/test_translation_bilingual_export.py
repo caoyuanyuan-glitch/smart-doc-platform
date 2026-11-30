@@ -28,6 +28,29 @@ from app.models.translation_doc import TranslationDoc  # noqa: E402
 from app.models.user import User  # noqa: E402
 
 
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _body_blocks(document):
+    """Return body paragraphs/tables, excluding the trailing section properties."""
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    blocks = []
+    for child in document.element.body:
+        if child.tag == f"{WORD_NS}p":
+            blocks.append(Paragraph(child, document))
+        elif child.tag == f"{WORD_NS}tbl":
+            blocks.append(Table(child, document))
+    return blocks
+
+
+def _block_text(block):
+    if hasattr(block, "rows"):
+        return "".join(cell.text for row in block.rows for cell in row.cells)
+    return "".join(node.text or "" for node in block._p.iter(f"{WORD_NS}t"))
+
+
 class TranslationBilingualExportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -238,28 +261,33 @@ class TranslationBilingualExportTest(unittest.TestCase):
         self.assertTrue(filename.endswith("_双语对照.docx"))
 
         exported = Document(BytesIO(content))
-        export_table = exported.tables[0]
-        self.assertEqual(len(export_table.columns), 2)
+        body_blocks = _body_blocks(exported)
+        self.assertEqual(len(body_blocks), 8)
+        self.assertEqual([_block_text(item) for item in body_blocks], [
+            "1 产品概述",
+            "1 Overview",
+            "加粗标题：普通正文 ABC-123。",
+            "Bold title: body text ABC-123.",
+            "居中段落",
+            "Centered paragraph",
+            "表头甲表头乙",
+            "Header AHeader B",
+        ])
 
-        heading = export_table.rows[1].cells[0].paragraphs[0]
-        self.assertEqual(heading.text, "1 产品概述")
+        heading = body_blocks[0]
         self.assertEqual(heading.style.name, "Heading 1")
-        self.assertEqual(export_table.rows[1].cells[1].paragraphs[0].text, "1 Overview")
 
-        left_paragraph = export_table.rows[2].cells[0].paragraphs[0]
+        left_paragraph = body_blocks[2]
         runs = left_paragraph.runs
         self.assertTrue(runs[0].bold)
         self.assertEqual(runs[0].font.size, Pt(14))
         self.assertEqual(runs[1].font.size, Pt(10))
         self.assertEqual(str(runs[1].font.color.rgb), "336699")
 
-        self.assertEqual(export_table.rows[3].cells[0].paragraphs[0].alignment, WD_ALIGN_PARAGRAPH.CENTER)
-        self.assertEqual(str(export_table.rows[2].cells[1].paragraphs[0].text), "Bold title: body text ABC-123.")
+        self.assertEqual(body_blocks[4].alignment, WD_ALIGN_PARAGRAPH.CENTER)
 
-        nested_left = export_table.rows[4].cells[0].tables[0]
-        nested_right = export_table.rows[4].cells[1].tables[0]
-        self.assertEqual([cell.text for cell in nested_left.rows[0].cells], ["表头甲", "表头乙"])
-        self.assertEqual([cell.text for cell in nested_right.rows[0].cells], ["Header A", "Header B"])
+        self.assertEqual([cell.text for cell in body_blocks[6].rows[0].cells], ["表头甲", "表头乙"])
+        self.assertEqual(body_blocks[7].rows[0].cells[0].text, "Header A")
 
     def test_translated_text_is_not_split_mid_word(self):
         source_path = Path(tempfile.mkdtemp()) / "toc.docx"
@@ -283,9 +311,13 @@ class TranslationBilingualExportTest(unittest.TestCase):
         )
 
         exported = Document(BytesIO(content))
-        right_column = exported.tables[0].rows[1].cells[1].paragraphs[0]
-        self.assertEqual(right_column.text, "1. Inspection Purpose 3")
-        self.assertNotIn("Purpo", [run.text for run in right_column.runs])
+        body_blocks = _body_blocks(exported)
+        self.assertEqual([_block_text(item) for item in body_blocks], [
+            "1. 检验目的3",
+            "1. Inspection Purpose 3",
+        ])
+        translated = body_blocks[1]
+        self.assertNotIn("Purpo", [run.text for run in translated.runs])
 
     def test_translated_column_drops_source_tab_stops(self):
         source_path = Path(tempfile.mkdtemp()) / "tabs.docx"
@@ -309,11 +341,10 @@ class TranslationBilingualExportTest(unittest.TestCase):
         )
 
         exported = Document(BytesIO(content))
-        export_table = exported.tables[0]
-        self.assertIn("\t", export_table.rows[1].cells[0].paragraphs[0].text)
-        right_text = export_table.rows[1].cells[1].paragraphs[0].text
-        self.assertNotIn("\t", right_text)
-        self.assertEqual(right_text, "Inspection purpose 3")
+        body_blocks = _body_blocks(exported)
+        self.assertIn("\t", body_blocks[0].text)
+        self.assertNotIn("\t", body_blocks[1].text)
+        self.assertEqual(body_blocks[1].text, "Inspection purpose 3")
 
     def test_missing_translated_file_keeps_source_formatting(self):
         source_path = Path(tempfile.mkdtemp()) / "source.docx"
@@ -340,12 +371,11 @@ class TranslationBilingualExportTest(unittest.TestCase):
         )
 
         exported = Document(BytesIO(content))
-        export_table = exported.tables[0]
-        heading_cell = export_table.rows[1].cells[0].paragraphs[0]
-        self.assertEqual(heading_cell.text, "产品概述")
-        self.assertEqual(heading_cell.style.name, "Heading 1")
-        self.assertEqual(export_table.rows[1].cells[1].paragraphs[0].text, "Product overview")
-        self.assertEqual(export_table.rows[2].cells[1].paragraphs[0].text, "Body text")
+        body_blocks = _body_blocks(exported)
+        self.assertEqual(_block_text(body_blocks[0]), "产品概述")
+        self.assertEqual(body_blocks[0].style.name, "Heading 1")
+        self.assertEqual(_block_text(body_blocks[1]), "Product overview")
+        self.assertEqual(_block_text(body_blocks[3]), "Body text")
 
     def test_exported_docx_identifiers_are_unique(self):
         source_path = Path(tempfile.mkdtemp()) / "ids.docx"
@@ -381,12 +411,52 @@ class TranslationBilingualExportTest(unittest.TestCase):
         self.assertEqual(len(drawing_ids), len(set(drawing_ids)))
 
         exported = Document(BytesIO(content))
-        texts = [
-            paragraph.text
-            for row in exported.tables[0].rows
-            for paragraph in row.cells[0].paragraphs
-        ]
-        self.assertEqual(texts[:4], ["原文（中文）", "标题", "正文段落 0", "正文段落 1"])
+        texts = [_block_text(block) for block in _body_blocks(exported)]
+        self.assertEqual(texts[:5], ["标题", "EN 标题", "正文段落 0", "EN 正文段落 0", "正文段落 1"])
+
+    def test_bilingual_order_can_put_translation_first(self):
+        source_path = Path(tempfile.mkdtemp()) / "order.docx"
+
+        source = Document()
+        source.add_paragraph("检验目的")
+        source.save(source_path)
+
+        doc = SimpleNamespace(
+            filename=source_path.name,
+            translated_filename="",
+            source_lang="zh",
+            target_lang="en",
+        )
+        pairs = [{"source": "检验目的", "target": "Inspection purpose"}]
+        content, _ = translation._build_bilingual_docx_from_source(
+            doc, str(source_path), "", pairs, order="target"
+        )
+
+        exported = Document(BytesIO(content))
+        self.assertEqual(
+            [_block_text(block) for block in _body_blocks(exported)],
+            ["Inspection purpose", "检验目的"],
+        )
+
+    def test_export_text_order_is_configurable(self):
+        response = self.client.post(
+            "/api/translation/export/bilingual",
+            headers=self._auth_headers(),
+            json={
+                "source_text": "第一段\n\n第二段",
+                "translated_text": "First\n\nSecond",
+                "order": "target",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        exported = Document(BytesIO(response.content))
+        self.assertEqual(
+            [paragraph.text for paragraph in exported.paragraphs if paragraph.text in {
+                "第一段", "第二段", "First", "Second",
+            }],
+            ["First", "第一段", "Second", "第二段"],
+        )
 
 
 if __name__ == "__main__":

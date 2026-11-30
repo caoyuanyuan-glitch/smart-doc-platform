@@ -56,14 +56,33 @@
                 <el-icon><View /></el-icon>
                 预览
               </el-button>
-              <el-button size="small" @click="handleDownload(row)">
-                <el-icon><Download /></el-icon>
-                下载
-              </el-button>
-              <el-button size="small" :disabled="!row.bilingual_available" :loading="exportingId === row.id" @click="handleBilingualDownload(row)">
-                <el-icon><Document /></el-icon>
-                双语对照
-              </el-button>
+              <el-dropdown
+                trigger="click"
+                :disabled="exportingId === row.id"
+                @command="(command) => handleDownloadCommand(row, command)"
+              >
+                <el-button size="small" :loading="exportingId === row.id">
+                  <el-icon><Download /></el-icon>
+                  下载
+                  <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="translated">
+                      <el-icon><Document /></el-icon>
+                      下载译文
+                    </el-dropdown-item>
+                    <el-dropdown-item command="source-target" divided :disabled="!row.bilingual_available">
+                      <el-icon><Sort /></el-icon>
+                      原文在上，译文在下
+                    </el-dropdown-item>
+                    <el-dropdown-item command="target-source" :disabled="!row.bilingual_available">
+                      <el-icon><Sort /></el-icon>
+                      译文在上，原文在下
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
               <el-button size="small" type="danger" @click="handleDelete(row)">
                 <el-icon><Delete /></el-icon>
                 删除
@@ -80,7 +99,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Download, View, Delete, Document } from '@element-plus/icons-vue'
+import { Download, View, Delete, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
 
 const router = useRouter()
@@ -167,11 +186,12 @@ async function handleDownload(doc) {
   }
 }
 
-async function handleBilingualDownload(doc) {
+async function handleBilingualDownload(doc, order = 'source') {
   exportingId.value = doc.id
   try {
     const baseName = String(doc.filename || doc.translated_filename || 'document').replace(/\.[^.]+$/, '')
-    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_双语对照.docx`)
+    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
+    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_${suffix}.docx`, order)
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')
@@ -179,6 +199,14 @@ async function handleBilingualDownload(doc) {
   } finally {
     exportingId.value = null
   }
+}
+
+function handleDownloadCommand(doc, command) {
+  if (command === 'translated') {
+    handleDownload(doc)
+    return
+  }
+  handleBilingualDownload(doc, command === 'target-source' ? 'target' : 'source')
 }
 
 async function handleDelete(doc) {
