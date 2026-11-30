@@ -85,6 +85,7 @@ class TranslationDocOut(BaseModel):
     translated_content: str
     batch_id: str = ""
     translated_filename: str = ""
+    bilingual_filename: str = ""
     file_size: int = 0
     duration_ms: int = 0
     created_at: Optional[datetime] = None
