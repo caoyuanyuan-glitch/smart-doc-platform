@@ -555,6 +555,27 @@ class TranslationBilingualExportTest(unittest.TestCase):
         self.assertEqual(exported["A1"].value, "★图10-1\n★Figure 10-1")
         self.assertTrue(exported["A1"].alignment.wrap_text)
 
+    def test_bilingual_download_rebuilds_from_pairs(self):
+        from unittest.mock import patch
+
+        upload_dir = Path(tempfile.mkdtemp())
+        Document().save(upload_dir / "manual.docx")
+        doc_id = self._create_doc()
+        with patch.object(translation, "UPLOAD_DIR", str(upload_dir)), patch.object(
+            translation,
+            "_render_bilingual_export",
+            return_value=(b"rebuilt-bytes", "manual_双语对照.docx"),
+        ) as render:
+            response = self.client.get(
+                f"/api/translation/download/{doc_id}?variant=bilingual",
+                headers=self._auth_headers(),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"rebuilt-bytes")
+        self.assertIn("manual_", response.headers["content-disposition"])
+        render.assert_called_once()
+
     def test_export_text_order_is_configurable(self):
         response = self.client.post(
             "/api/translation/export/bilingual",
