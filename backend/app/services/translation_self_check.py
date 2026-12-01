@@ -18,6 +18,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable
 
+from app.services.translation_numbering import (
+    enumeration_value,
+    is_chinese_enumeration_marker,
+    localize_chinese_enumeration,
+)
+
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 PAGE_ONLY_RE = re.compile(r"^[0-9IVXLCDMivxlcdm\s\-./]+$")
@@ -25,7 +31,8 @@ NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 CODE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+)+\b|\b[A-Za-z]+\d+[A-Za-z0-9]*\b")
 PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}|%[sd]|<[^<>]{1,30}>|\[\[[^\]]+\]\]")
 LIST_MARKER_RE = re.compile(
-    r"^\s*(?:[（(]?\d{1,3}[)）.、]|[①-⑳]|[A-Za-z][.)）]|[-•●▪◆·])\s*"
+    r"^\s*(?:[（(]?(?:\d{1,3}|[一二三四五六七八九十两]{1,3})[)）.．、：:]|[①-⑳]"
+    r"|[IVXLCDM]{1,7}[.)）]|[A-Za-z][.)）]|[-•●▪◆·])\s*"
 )
 BRACKET_PAIRS = (("（", "）"), ("(", ")"), ("【", "】"), ("[", "]"), ("「", "」"))
 CHINESE_PUNCTUATION = "，。；：！？、（）【】《》“”‘’"
@@ -198,7 +205,25 @@ def _marker_equivalent(source_marker: str, target_marker: str) -> bool:
         return True
     if not target_marker:
         return False
+    source_value = enumeration_value(source_marker)
+    target_value = enumeration_value(target_marker)
+    if source_value and target_value:
+        return source_value == target_value
     return source_marker.rstrip(")）.、") == target_marker.rstrip(")）.、")
+
+
+def _marker_uses_roman(marker: str) -> bool:
+    return bool(re.match(r"^\s*[（(]?[IVXLCDM]{1,7}[)）.、)]", str(marker or "")))
+
+
+def _target_needs_enumeration_localization(source_marker: str, target_marker: str, target_lang: str) -> bool:
+    return bool(
+        source_marker
+        and target_marker
+        and is_chinese_enumeration_marker(source_marker)
+        and not _target_looks_chinese(target_lang)
+        and not _marker_uses_roman(target_marker)
+    )
 
 
 def _bracket_totals(text: str) -> tuple[int, int]:
@@ -330,7 +355,13 @@ def _check_pair(index: int, source_text: str, target_text: str, source_lang: str
 
     source_marker = _leading_marker(source_text)
     target_marker = _leading_marker(target_text)
-    if not _marker_equivalent(source_marker, target_marker):
+    if _target_needs_enumeration_localization(source_marker, target_marker, target_lang):
+        add(
+            "format_inconsistency",
+            "medium",
+            f"列表编号未转换为罗马数字：原文 “{source_marker}” / 译文 “{target_marker}”",
+        )
+    elif not _marker_equivalent(source_marker, target_marker):
         add(
             "format_inconsistency",
             "medium",
@@ -574,15 +605,18 @@ def _balance_brackets(text: str) -> str:
 def _fix_format_issue(source_text: str, target_text: str, issue: SelfCheckIssue, target_lang: str) -> str:
     fixed = str(target_text or "")
     message = issue.message or ""
-    if "中文标点" in message:
-        fixed = _replace_chinese_punctuation(fixed)
     if "列表编号" in message:
         source_marker = _leading_marker(source_text)
-        target_marker = _leading_marker(fixed)
-        if source_marker:
-            body = _strip_leading_marker(fixed) if target_marker else fixed
-            fixed = f"{source_marker} {body.lstrip()}"
-    if "括号" in message:
+        if source_marker and is_chinese_enumeration_marker(source_marker):
+            fixed = localize_chinese_enumeration(source_text, fixed, target_lang)
+        else:
+            target_marker = _leading_marker(fixed)
+            if source_marker:
+                body = _strip_leading_marker(fixed) if target_marker else fixed
+                fixed = f"{source_marker} {body.lstrip()}"
+    if "中文标点" in message:
+        fixed = _replace_chinese_punctuation(fixed)
+    if "括号" in message and "列表编号" not in message:
         fixed = _balance_brackets(fixed)
     if "冒号" in message:
         colon = "：" if _target_looks_chinese(target_lang) else ":"
