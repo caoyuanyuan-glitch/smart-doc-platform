@@ -936,6 +936,27 @@ _CHINESE_NUMBERING_FORMATS = {
     "taiwaneseCountingThousand",
 }
 
+_NUMBERING_PUNCTUATION_MAP = str.maketrans(
+    {
+        "、": ".",
+        "。": ".",
+        "．": ".",
+        "，": ",",
+        "：": ":",
+        "；": ";",
+        "（": "(",
+        "）": ")",
+        "【": "[",
+        "】": "]",
+        "《": '"',
+        "》": '"',
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+    }
+)
+
 
 def _localize_docx_numbering(document, target_lang: str):
     """Convert Word automatic Chinese numbering to uppercase Roman numerals."""
@@ -948,6 +969,14 @@ def _localize_docx_numbering(document, target_lang: str):
             value = number_format.get(f"{_WORD_NS}val")
             if value in _CHINESE_NUMBERING_FORMATS:
                 number_format.set(f"{_WORD_NS}val", "upperRoman")
+        for level_text in element.iter(f"{_WORD_NS}lvlText"):
+            value = level_text.get(f"{_WORD_NS}val")
+            if not value:
+                continue
+            localized = value.translate(_NUMBERING_PUNCTUATION_MAP)
+            localized = re.sub(r"[ \t]+", " ", localized).strip()
+            if localized != value:
+                level_text.set(f"{_WORD_NS}val", localized)
 
 
 def _strip_docx_fields(paragraph):

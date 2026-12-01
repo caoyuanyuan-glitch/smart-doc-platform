@@ -128,6 +128,8 @@ class ChineseEnumerationLocalizationTest(unittest.TestCase):
             self.assertIn('w:numFmt w:val="upperRoman"', numbering_xml)
             self.assertNotIn('w:numFmt w:val="chineseCountingThousand"', numbering_xml)
             self.assertIn('w:numFmt w:val="bullet"', numbering_xml)
+            self.assertIn('w:lvlText w:val="%1."', numbering_xml)
+            self.assertNotIn('w:lvlText w:val="%1、"', numbering_xml)
         finally:
             os.unlink(path)
 
