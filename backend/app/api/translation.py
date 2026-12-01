@@ -55,6 +55,7 @@ from app.utils.runtime_paths import runtime_memory_seed_dir, repo_seed_dir
 from app.schemas.user import UserOut
 from app.utils.knowledge_usage import MODULE_TRANSLATION, record_knowledge_file_call
 from app.services.translation_self_check import repair_translations, run_self_check
+from app.services.translation_numbering import localize_chinese_enumeration
 
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
@@ -2577,6 +2578,10 @@ def _translate_text_items(texts, engine: str, model: str, source_lang: str, targ
         for index in pending_indexes:
             translated_texts[index] = texts[index]
             _record_passthrough_usage(texts[index])
+        for index, source_text in enumerate(texts):
+            translated_texts[index] = localize_chinese_enumeration(
+                source_text, translated_texts[index], target_lang
+            )
         return translated_texts
 
     if pending_indexes:
@@ -2684,6 +2689,13 @@ def _translate_text_items(texts, engine: str, model: str, source_lang: str, targ
                 continue
             for duplicate_index in duplicate_indexes.get(texts[index], [])[1:]:
                 translated_texts[duplicate_index] = translated_text
+
+    for index, source_text in enumerate(texts):
+        translated_text = translated_texts[index]
+        if translated_text is not None:
+            translated_texts[index] = localize_chinese_enumeration(
+                source_text, translated_text, target_lang
+            )
 
     return translated_texts
 
@@ -3555,7 +3567,7 @@ def _apply_memory_glossary(source_text: str, glossary):
     return translated, replaced
 
 
-def _do_translate(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
+def _do_translate_raw(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
     result = None
     if engine == "hybrid":
         hybrid_result, _, _ = _translate_hybrid_with_memory_fill(
@@ -3614,6 +3626,11 @@ def _do_translate(text: str, engine: str, model: str, source_lang: str, target_l
             return text
         raise HTTPException(status_code=500, detail="翻译失败")
     return result
+
+
+def _do_translate(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
+    translated = _do_translate_raw(text, engine, model, source_lang, target_lang, db)
+    return localize_chinese_enumeration(text, translated, target_lang)
 
 
 def _translate_dita_xml(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
@@ -5218,7 +5235,7 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
 
 翻译规则：
 1. 必须严格将原文内容翻译为{tgt_name}，输出必须是纯{tgt_name}文本，不得包含{src_name}
-2. 保持原文的段落结构、编号、列表格式完全不变
+2. 保持原文的段落结构和列表层级；中文序号（如 一、二、三……）必须转换为罗马数字（I、II、III……），不得遗漏、重复或改变编号顺序
 3. 使用专业准确的技术术语
 4. 只输出翻译后的{tgt_name}结果，不要添加任何解释、注释或原始文本
 5. 若目标语言区分大小写，表头、标题、页眉页脚中的项目、图注、表注以及其他形似标题的内容，一律使用 Sentence case：仅首词、专有名词、缩写、型号和商标保留大写，其余单词使用小写，不得使用 Title case（例如英文写 "Product overview"，不要写 "Product Overview"）

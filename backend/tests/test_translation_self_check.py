@@ -36,6 +36,7 @@ class TranslationSelfCheckRulesTest(unittest.TestCase):
             [
                 {"source": "温度设置为 65℃ 保持 30 分钟", "target": "Set the temperature to 65°C for 30 minutes"},
                 {"source": "第2步：执行", "target": "2. Execute"},
+                {"source": "一、目的", "target": "I. Purpose"},
                 {"source": "请勿打开（危险）", "target": "Do not open (danger)"},
                 {"source": "A、B、C、D级面定义见下图", "target": "The definitions of Grade A, B, C, and D surfaces are shown below"},
                 {"source": "a）主机上进口商标贴内容如下图：", "target": "a) The importer label content on the main unit is shown below:"},
@@ -99,6 +100,11 @@ class TranslationSelfCheckRulesTest(unittest.TestCase):
         )
         self.assertEqual(result.status, "passed")
 
+    def test_chinese_numbering_left_in_english_target_warns(self):
+        result = self._check([{"source": "一、目的", "target": "一、Purpose"}])
+        self.assertEqual(result.status, "warning")
+        self.assertTrue(any("列表编号" in issue.message for issue in result.issues))
+
     def test_format_problems_warn(self):
         result = self._check([{"source": "1. 准备", "target": "Prepare，ready"}])
         self.assertEqual(result.status, "warning")
@@ -132,6 +138,17 @@ class TranslationSelfCheckRulesTest(unittest.TestCase):
         self.assertEqual(repair.format_fixed_pairs, 1)
         self.assertEqual(repair.result.status, "passed")
         self.assertEqual(repair.pairs[0]["target"], "1. Prepare, ready")
+
+    def test_auto_repair_converts_chinese_numbering_to_roman(self):
+        repair = repair_translations(
+            [{"source": "一、准备", "target": "一、Prepare"}],
+            source_lang="zh",
+            target_lang="en",
+        )
+
+        self.assertTrue(repair.changed)
+        self.assertEqual(repair.pairs[0]["target"], "I. Prepare")
+        self.assertEqual(repair.result.status, "passed")
 
     def test_auto_repair_retranslates_missing_translation(self):
         calls = []

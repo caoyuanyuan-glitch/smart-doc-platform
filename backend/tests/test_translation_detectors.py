@@ -91,6 +91,15 @@ class TranslationPromptStyleTest(unittest.TestCase):
         self.assertIn("Sentence case", prompt)
         self.assertIn("不得使用 Title case", prompt)
 
+    @patch("app.api.translation.ai_client.call_deepseek", return_value="I. Purpose")
+    def test_chinese_enumeration_uses_roman_numerals(self, call_deepseek):
+        translate_with_ai("一、目的", "deepseek", "zh", "en")
+
+        prompt = call_deepseek.call_args.args[0][0]["content"]
+        self.assertIn("中文序号", prompt)
+        self.assertIn("罗马数字", prompt)
+        self.assertIn("I、II、III", prompt)
+
 
 class InvalidTranslationTest(unittest.TestCase):
     def test_empty_result_invalid(self):
