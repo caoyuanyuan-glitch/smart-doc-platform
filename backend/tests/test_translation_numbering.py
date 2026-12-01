@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
+from docx.oxml.ns import qn
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -95,6 +96,38 @@ class ChineseEnumerationLocalizationTest(unittest.TestCase):
                 document_xml = archive.read("word/document.xml").decode("utf-8")
             self.assertIn("I. Purpose", document_xml)
             self.assertIn("II. Scope", document_xml)
+        finally:
+            os.unlink(path)
+
+    def test_word_automatic_chinese_numbering_becomes_roman(self):
+        def fake_translate(text, *args, **kwargs):
+            return "Purpose" if text == "目的" else text
+
+        fd, path = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        try:
+            document = Document()
+            document.add_paragraph("目的", style="List Number")
+            numbering = document.part.numbering_part.element
+            for level in numbering.iter(qn("w:lvl")):
+                number_format = level.find(qn("w:numFmt"))
+                level_text = level.find(qn("w:lvlText"))
+                if number_format is None:
+                    continue
+                if number_format.get(qn("w:val")) == "decimal":
+                    number_format.set(qn("w:val"), "chineseCountingThousand")
+                    if level_text is not None:
+                        level_text.set(qn("w:val"), "%1、")
+            document.save(path)
+
+            with patch.object(tr, "translate_with_ai", side_effect=fake_translate):
+                content, _, _ = tr._translate_docx(path, "ai", "deepseek", "zh", "en", None)
+
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                numbering_xml = archive.read("word/numbering.xml").decode("utf-8")
+            self.assertIn('w:numFmt w:val="upperRoman"', numbering_xml)
+            self.assertNotIn('w:numFmt w:val="chineseCountingThousand"', numbering_xml)
+            self.assertIn('w:numFmt w:val="bullet"', numbering_xml)
         finally:
             os.unlink(path)
 

@@ -540,7 +540,10 @@ def _build_docx_translation_map(
 
 
 def _build_monolingual_docx_from_source(
-    source_path: str, pairs: list[dict], translated_path: str = ""
+    source_path: str,
+    pairs: list[dict],
+    translated_path: str = "",
+    target_lang: str = "",
 ) -> bytes:
     from docx import Document
 
@@ -556,6 +559,7 @@ def _build_monolingual_docx_from_source(
         )
         if translated and translated != text:
             _apply_text_to_docx_text_nodes(text_nodes, translated)
+    _localize_docx_numbering(document, target_lang)
     out_buf = io.BytesIO()
     document.save(out_buf)
     out_buf.seek(0)
@@ -612,7 +616,9 @@ def _rebuild_repaired_outputs(doc: TranslationDoc, pairs: list[dict]) -> None:
     if not output_path:
         return
     if file_type == "docx" and source_path:
-        monolingual = _build_monolingual_docx_from_source(source_path, pairs, output_path)
+        monolingual = _build_monolingual_docx_from_source(
+            source_path, pairs, output_path, doc.target_lang
+        )
         source_first, _ = _build_bilingual_docx_from_source(
             doc, source_path, "", pairs, "source"
         )
@@ -919,6 +925,31 @@ def _strip_docx_numbering(paragraph):
         pPr.remove(numPr)
 
 
+_CHINESE_NUMBERING_FORMATS = {
+    "chineseCounting",
+    "chineseCountingThousand",
+    "chineseLegalSimplified",
+    "ideographDigital",
+    "ideographTraditional",
+    "japaneseCounting",
+    "taiwaneseCounting",
+    "taiwaneseCountingThousand",
+}
+
+
+def _localize_docx_numbering(document, target_lang: str):
+    """Convert Word automatic Chinese numbering to uppercase Roman numerals."""
+    if str(target_lang or "").lower().startswith("zh"):
+        return
+    for _, element in _docx_parts_matching(
+        document, re.compile(r"/word/numbering\.xml$")
+    ):
+        for number_format in element.iter(f"{_WORD_NS}numFmt"):
+            value = number_format.get(f"{_WORD_NS}val")
+            if value in _CHINESE_NUMBERING_FORMATS:
+                number_format.set(f"{_WORD_NS}val", "upperRoman")
+
+
 def _strip_docx_fields(paragraph):
     """Remove PAGE/NUMPAGES field instructions from a cloned paragraph.
 
@@ -956,6 +987,7 @@ def _build_bilingual_docx_from_source(
     if not translation_map:
         raise ValueError("原始文档没有可导出的内容")
     _insert_bilingual_paragraphs(source_document, translation_map, order)
+    _localize_docx_numbering(source_document, doc.target_lang)
     out_buf = io.BytesIO()
     source_document.save(out_buf)
     out_buf.seek(0)
@@ -4135,6 +4167,7 @@ def _translate_docx(fpath: str, engine: str, model: str, source_lang: str, targe
         all_original.append(text)
         all_translated.append(translated)
 
+    _localize_docx_numbering(doc, target_lang)
     out_buf = io.BytesIO()
     doc.save(out_buf)
     out_buf.seek(0)
@@ -4227,7 +4260,10 @@ def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "sourc
 
 
 def _build_bilingual_docx(
-    source_path: str, translation_map: dict, order: str = "source"
+    source_path: str,
+    translation_map: dict,
+    order: str = "source",
+    target_lang: str = "",
 ) -> bytes:
     """Build a DOCX where each original paragraph is followed by its translation.
 
@@ -4239,6 +4275,7 @@ def _build_bilingual_docx(
 
     doc = Document(source_path)
     _insert_bilingual_paragraphs(doc, translation_map, order)
+    _localize_docx_numbering(doc, target_lang)
     out_buf = io.BytesIO()
     doc.save(out_buf)
     out_buf.seek(0)
@@ -5817,11 +5854,13 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
                 f.write(translated_bytes)
             try:
                 translation_map = dict(zip(orig, trans))
-                bilingual_bytes = _build_bilingual_docx(file_path, translation_map, "source")
+                bilingual_bytes = _build_bilingual_docx(
+                    file_path, translation_map, "source", target_lang
+                )
                 with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
                     f.write(bilingual_bytes)
                 reverse_bilingual_bytes = _build_bilingual_docx(
-                    file_path, translation_map, "target"
+                    file_path, translation_map, "target", target_lang
                 )
                 with open(os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename), "wb") as f:
                     f.write(reverse_bilingual_bytes)
