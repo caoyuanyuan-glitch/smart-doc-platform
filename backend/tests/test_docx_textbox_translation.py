@@ -105,6 +105,61 @@ class DocxTextboxTranslationTest(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_rebuilt_outputs_translate_headers_footers_and_textboxes(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        def build_document(path, body, header, footer, body_box, header_box, footer_box):
+            doc = Document()
+            doc.add_paragraph(body)
+            _add_textbox(doc.add_paragraph(), body_box)
+            doc.sections[0].header.paragraphs[0].text = header
+            _add_textbox(doc.sections[0].header.add_paragraph(), header_box)
+            doc.sections[0].footer.paragraphs[0].text = footer
+            _add_textbox(doc.sections[0].footer.add_paragraph(), footer_box)
+            doc.save(path)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source_path = os.path.join(tmp_dir, "source.docx")
+            translated_path = os.path.join(tmp_dir, "translated.docx")
+            build_document(
+                source_path, "正文", "页眉", "页脚", "正文框", "页眉框", "页脚框"
+            )
+            build_document(
+                translated_path,
+                "Body",
+                "Header",
+                "Footer",
+                "Body box",
+                "Header box",
+                "Footer box",
+            )
+
+            doc = SimpleNamespace(
+                filename="source.docx",
+                translated_filename="translated.docx",
+                source_lang="zh",
+                target_lang="en",
+            )
+            monolingual = tr._build_monolingual_docx_from_source(
+                source_path, [], translated_path
+            )
+            bilingual, filename = tr._build_bilingual_docx_from_source(
+                doc, source_path, translated_path, []
+            )
+
+            self.assertEqual(filename, "translated_原文-译文.docx")
+            for content in (monolingual, bilingual):
+                with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                    xml = "".join(
+                        archive.read(name).decode("utf-8")
+                        for name in archive.namelist()
+                        if name.startswith("word/") and name.endswith(".xml")
+                    )
+                for text in ("Body", "Header", "Footer", "Body box", "Header box", "Footer box"):
+                    self.assertIn(text, xml)
+
 
 if __name__ == "__main__":
     unittest.main()

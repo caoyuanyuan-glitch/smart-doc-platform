@@ -176,12 +176,16 @@ class TranslationBilingualExportTest(unittest.TestCase):
                         doc,
                         [{"source": "第一段", "target": "Updated paragraph"}],
                     )
+                    self.assertEqual(doc.bilingual_filename, "manual_en_原文-译文.docx")
+                    self.assertTrue(
+                        os.path.exists(os.path.join(output_dir, "manual_en_译文-原文.docx"))
+                    )
             finally:
                 db.close()
 
             monolingual = Document(os.path.join(output_dir, "manual_en.docx"))
             self.assertEqual(monolingual.paragraphs[0].text, "Updated paragraph")
-            bilingual = Document(os.path.join(output_dir, "manual_双语.docx"))
+            bilingual = Document(os.path.join(output_dir, "manual_en_原文-译文.docx"))
             self.assertEqual(
                 [paragraph.text for paragraph in bilingual.paragraphs],
                 ["第一段", "Updated paragraph"],
@@ -364,7 +368,7 @@ class TranslationBilingualExportTest(unittest.TestCase):
         content, filename = translation._build_bilingual_docx_from_source(
             doc, str(source_path), str(translated_path)
         )
-        self.assertTrue(filename.endswith("_双语对照.docx"))
+        self.assertEqual(filename, "translated_原文-译文.docx")
 
         exported = Document(BytesIO(content))
         body_blocks = _body_blocks(exported)
