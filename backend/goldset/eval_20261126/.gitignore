@@ -1,0 +1,31 @@
+# 评测凭据（JWT）——严禁入库
+token.txt
+
+# 跑批产物与中间结果（体积大、每次复跑都会变）
+raw_*.json
+eval_all_*.json
+eval_overall*.json
+eval_summary.json
+review_map*.json
+*.log
+upload_new6_map.json
+
+# 历史遗留的重复跑批脚本（同一套逻辑按版本各存一份，仅保留通用版 + 本轮新增）
+run_eval_v*.py
+run_eval_join.py
+run_eval_opt.py
+run_eval_p1.py
+run_eval_p2.py
+run_eval_ai.py
+run_eval_final.py
+run_reviews_v*.py
+run_reviews_join.py
+run_reviews_opt.py
+run_reviews_p1.py
+run_reviews_p2.py
+run_reviews_ai.py
+run_reviews_final.py
+run_reviews_doc10.py
+
+# 保留：eval_all.py / eval_noise.py / run_all.py / run_subset4.py /
+#       upload_new6.py 与 human_*.md 人工基线

@@ -241,16 +241,21 @@ def _reconcile_review_runtime_state(db: Session, review):
         return review
 
     progress = get_progress(review.id)
-    if progress.get('status') == 'running':
-        heartbeat = getattr(review, 'heartbeat_at', None) or getattr(review, 'started_at', None) or review.created_at
-        timeout = max(30, _review_env_int('REVIEW_TASK_HEARTBEAT_TIMEOUT', '900'))
-        if heartbeat and (datetime.utcnow() - heartbeat).total_seconds() > timeout:
-            return _mark_review_as_failed(db, review, '审核任务心跳超时，已回收')
+    status = str(progress.get('status') or '')
+    # 2026-12-02 修正：原实现在 progress.status 既非 running 也非 cancelled 时
+    # 无条件判 failed，导致「AI 审核已完成、正在收尾落库」的窗口期被误杀
+    # （实测 4 次跑批有 2 次 0956 审核被标 failed，残留 issue 污染了评测指标）。
+    # 现在改为：以心跳为准判僵死，已完成/已失败的状态只做同步不误杀。
+    if status in ('completed', 'failed'):
         return review
-    if progress.get('status') == 'cancelled' or _is_review_cancelled(review.id):
+    if status == 'cancelled' or _is_review_cancelled(review.id):
         return _mark_review_as_cancelled(db, review)
 
-    return _mark_review_as_failed(db, review, '审核任务已中断，请重新发起审核')
+    heartbeat = getattr(review, 'heartbeat_at', None) or getattr(review, 'started_at', None) or review.created_at
+    timeout = max(30, _review_env_int('REVIEW_TASK_HEARTBEAT_TIMEOUT', '900'))
+    if heartbeat and (datetime.utcnow() - heartbeat).total_seconds() > timeout:
+        return _mark_review_as_failed(db, review, '审核任务心跳超时，已回收')
+    return review
 
 
 def _get_active_review_for_document(db: Session, document_id: int):
@@ -6557,7 +6562,7 @@ def _build_ai_review_basis(spec_texts, document_language):
     return "\n\n".join(selected)
 
 
-def _build_ai_review_basis_sections(spec_texts, document_language):
+def _build_ai_review_basis_sections(spec_texts, document_language, document_name=""):
     parts = []
     if document_language in ("cn", "both") and spec_texts.get("cn_style"):
         parts.append({
@@ -6622,6 +6627,36 @@ def _build_ai_review_basis_sections(spec_texts, document_language):
         parts.extend(load_pattern_sections())
     except Exception:
         pass
+    # 本地审核工作区依据：.workbuddy/skills + .workbuddy/memory 里的判定规则与免报裁定
+    # （园园 2026-12-02 裁定：审核依据须同时调取平台知识库 + 本地 skill + memory）。
+    # 平台知识库物理文件受 Windows ACL 限制不可读，此处补上人工审核方法论侧的依据。
+    try:
+        from app.review_engine.local_audit_precedents import load_review_precedents
+        precedents = load_review_precedents(
+            document_language=document_language,
+            document_name=document_name,
+        )
+    except Exception as exc:
+        print(f"[审核] 加载本地审核工作区依据失败: {exc}")
+        precedents = {}
+    if precedents.get("firewall"):
+        parts.append({
+            "label": "人工审核裁定与误报防火墙",
+            "text": precedents["firewall"],
+            "priority": 6,
+            "language": "both",
+            "basis_type": "local_precedents",
+            "tags": ["false-positive-guard", "precedent"],
+        })
+    if precedents.get("methodology"):
+        parts.append({
+            "label": "本类文档审核方法要点",
+            "text": precedents["methodology"],
+            "priority": 6,
+            "language": "both",
+            "basis_type": "local_precedents",
+            "tags": ["methodology", "precedent"],
+        })
     # 真实判定实例（原文+人工意见+泛化边界）：园园 2026-12-01 裁定，用真实样例教发散。
     # 2026-12-02 起默认关闭（REVIEW_HUMAN_FEWSHOT=1 才启用）：两轮 4 份验证稳定 −3 条。
     # 这里只放占位 section；实际注入在 _select_relevant_ai_review_basis 里按当前 chunk
@@ -6828,6 +6863,14 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
         f"## {s.get('label')}\n{s.get('text')}" for s in human_pattern_sections
         if str(s.get("text") or "").strip()
     )
+    # 本地审核工作区依据（skill + memory 的判定规则/免报裁定）同属全局审核偏好，
+    # 不受 relevance 阈值与 section budget 限制，始终纳入一次。
+    local_precedent_sections = [s for s in basis_sections if s.get("basis_type") == "local_precedents"]
+    if local_precedent_sections:
+        human_pattern_text += "\n\n" + "\n\n".join(
+            f"## {s.get('label')}\n{s.get('text')}" for s in local_precedent_sections
+            if str(s.get("text") or "").strip()
+        )
     try:
         from app.review_engine.human_review_fewshot import build_fewshot_section
         fewshot_section = build_fewshot_section(content=content)
@@ -6838,7 +6881,7 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
 
     es_sections = _fetch_es_relevant_basis_sections(content, basis_sections, document_language, limit=max_sections + 1)
     # ES 不应重复召回本地构造的抽象模式 / few-shot section
-    es_sections = [s for s in es_sections if s.get("basis_type") not in ("human_pattern", "human_fewshot")]
+    es_sections = [s for s in es_sections if s.get("basis_type") not in ("human_pattern", "human_fewshot", "local_precedents")]
     if es_sections:
         selected = []
         total_length = 0
@@ -6915,7 +6958,7 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
         is_cyy_example = label.startswith("CYY人工审核经验基线-")
         # 抽象模式清单 / 真实判定 few-shot 都是全局审核偏好，已在 human_pattern_text
         # 中无条件拼接（两条返回路径都带），不进 budget 排序、不受 relevance 阈值限制。
-        if section.get("basis_type") in ("human_pattern", "human_fewshot"):
+        if section.get("basis_type") in ("human_pattern", "human_fewshot", "local_precedents"):
             continue
         if is_summary:
             if summary_entry is None or priority > summary_entry[2]:
@@ -14266,7 +14309,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             _begin_stage("ai_deep_review")
             pre_ai_count = len(issues)
             _stage_input_counts["ai_deep_review"] = pre_ai_count
-            ai_review_basis_sections = _build_ai_review_basis_sections(spec_texts, document_language)
+            ai_review_basis_sections = _build_ai_review_basis_sections(
+                spec_texts, document_language, document_name=str(document.filename or "")
+            )
             # 自主进化：注入人工确认启用的学习规则（抽象要点，非原文正则）
             try:
                 from app.review_engine.learned_rules import load_enabled_sections

@@ -209,3 +209,10 @@ backend/tests/fixtures/seed/*
 
 # 根目录运行期上传产物（仅本地预览/联调用）
 /static/
+
+# 临时 git worktree（本地多版本对比用，不得入库）
+/tmp_clean_wt/
+/*_wt/
+
+# 测试运行期在 goldset 目录留下的临时探针文件
+backend/goldset/_tmp_*.md
