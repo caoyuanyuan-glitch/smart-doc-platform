@@ -1,0 +1,37 @@
+{
+  "suite_name": "stp_b1000_accuracy",
+  "documents": [
+    {
+      "name": "stp_b1000_892_cn_ivd",
+      "baseline": "goldset/human_baseline_H02000089200STPB1000分杯处理系统产品说明书中文IVDWHR01.json",
+      "allowed_misses": [],
+      "explicit_false_positives": []
+    },
+    {
+      "name": "stp_b1000_954_cn_ruo",
+      "baseline": "goldset/human_baseline_H02000095400STPB1000RS分杯处理系统产品说明书中文RUOWHR01.json",
+      "allowed_misses": [],
+      "explicit_false_positives": []
+    },
+    {
+      "name": "stp_b1000_956_en_ivdr",
+      "baseline": "goldset/human_baseline_H02000095600STPB1000SampleTransferProcessingSystemUserManualEnglishIVDRWHR01.json",
+      "allowed_misses": [],
+      "explicit_false_positives": []
+    },
+    {
+      "name": "stp_b1000_957_en_ruo",
+      "baseline": "goldset/human_baseline_H02000095700STPB1000RSSampleTransferProcessingSystemUserManualEnglishRUOWHR01.json",
+      "allowed_misses": [],
+      "explicit_false_positives": []
+    }
+  ],
+  "thresholds": {
+    "min_recall": 0.88,
+    "min_precision": 0.88,
+    "max_noop_rate": 0.05,
+    "max_numeric_change_rate": 0.0,
+    "max_protected_change_rate": 0.0,
+    "min_high_value_rate": 0.3
+  }
+}

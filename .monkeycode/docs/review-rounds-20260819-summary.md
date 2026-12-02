@@ -775,3 +775,10 @@
 - `backend/app/review_engine/pipeline.py`：新增符号表 stray fragment、法律免责声明整句改写、`Figures ... illustrations` 语序建议三类 AI 噪声过滤，位置早于 `is_verifiable_ai_text_issue`。
 - gold set：英文 V3 / 中文 V1 / GoSpatial 的 `expected_rule` 对齐到第八至六轮实际命中的平台规则号。
 - 回归用例：冠词规则号、单数建议、精确规则匹配、三类 AI 噪声各 1 例。
+
+## 2026-11-30 第十二轮：拼写检查页 PDF 断词回流与短语/单词重复上报
+
+- 本轮背景：全量后端测试出现两处拼写检查回归。PDF 软换行回流把 `taken` 拼成 `t aken`；`lees than` 同时被短语规则和单词规则各报一次，结果多出一条 `lees`。
+- `backend/app/api/spell_check.py`（`_joins_mid_word`）：`pyspellchecker` 词频词典缺少 `taken`、`written` 这类不规则分词，原逻辑只按词典成员判定导致断词拼不回。新增「单字母小写碎片 + 小写词干」兜底，`t` / `aken` 回流为 `taken`；`a`、`i` 两个合法单字仍不参与拼接。
+- `backend/app/utils/spell_checker.py`（`check_spelling`）：短语规则与单词规则使用不同的去重键，`lees than` 与 `lees` 起点相同却都会进入结果。改为按短语问题的起始位置去重，保留信息更完整的短语结果；`power suppy` 中的 `suppy` 起点不同，仍作为独立拼写问题保留。
+- 回归：`tests/test_spell_check.py` 59 passed；审核相关套件 450 passed；全量后端测试 2030 passed / 11 failed，11 例均为既有环境或固件缺失（docx 样例、`runtime.env`、术语库 xlsx、`tesseract` 等），无新增回归。
