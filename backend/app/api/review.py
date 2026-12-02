@@ -4737,6 +4737,7 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
         return diagnostics
 
     source_path = _get_document_upload_path(document)
+    diagnostics["source_path"] = str(source_path) if source_path else ""
     block_counts_by_page: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     layout_signals_by_page: dict[int, dict] = {}
     if source_path and source_path.exists():
@@ -4786,9 +4787,24 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
 
 def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
     pages = page_metadata.get("pages") or []
+    # L1 几何扫描：纯 fitz，零 API 成本。疑点只作候选页排序信号，
+    # 不直接产出 issue（避免撑大 issue 分母、拉低 precision）。
+    # L2 视觉模型复核有 key 时会复核这些候选页；无 key 时在日志里明确 blocked。
+    geometry_by_page: dict[int, list[str]] = defaultdict(list)
+    source_path = str(page_metadata.get("source_path") or "")
+    if source_path and Path(source_path).exists():
+        try:
+            from app.review_engine.pdf_geometry_audit import run_pdf_geometry_audit
+            language = str(page_metadata.get("language") or "cn")
+            for candidate in run_pdf_geometry_audit(source_path, language=language):
+                page_no = int(candidate.get("page_number") or 0)
+                if page_no:
+                    geometry_by_page[page_no].append(candidate.get("check") or "版式疑点")
+        except Exception as exc:
+            print(f"[审核] 几何扫描失败（不影响主流程）: {exc}")
     candidates = []
     for page in pages:
-        reasons = []
+        reasons = list(geometry_by_page.get(int(page.get("page_number") or 0), []))
         text = " ".join([
             str(page.get("text_preview") or ""),
             " ".join(str(item or "") for item in page.get("footer_preview") or []),
@@ -6413,11 +6429,27 @@ def _compact_basis_text(value, limit=120):
 
 
 def _build_cyy_basis_section_text(category, category_count):
-    return "\n".join([
+    """CYY 类别 section：输出抽象判定要点，不输出具体文档意见原文。
+
+    历史坑（commit 42733b2）：把 comment 原文塞进 prompt 会让模型照搬臆造误报，
+    因此 test_load_cyy_human_review_basis_sections_omits_comment_details 守护"不含原文"。
+    这里改为从 human_review_patterns.CATEGORY_PATTERNS 取该类别的抽象模式描述，
+    既给模型可判定的要点，又不违反"不含具体错误原文"的约束。
+    """
+    pattern_text = ""
+    try:
+        from app.review_engine.human_review_patterns import CATEGORY_PATTERNS, FALLBACK_PATTERN
+        pattern_text = CATEGORY_PATTERNS.get(category, FALLBACK_PATTERN)
+    except Exception:
+        pattern_text = ""
+    lines = [
         f"【CYY人工审核经验基线 - {category}】",
         f"该类人工问题出现 {category_count} 次。",
-        "优先关注该类问题的证据充分性与上下文一致性。",
-    ])
+    ]
+    if pattern_text:
+        lines.append(f"判定要点：{pattern_text}")
+    lines.append("仅在当前原文有明确证据时报告，不得照搬历史样例。")
+    return "\n".join(lines)
 
 
 def _load_cyy_human_review_basis_sections():
@@ -6588,6 +6620,17 @@ def _build_ai_review_basis_sections(spec_texts, document_language):
     try:
         from app.review_engine.human_review_patterns import load_pattern_sections
         parts.extend(load_pattern_sections())
+    except Exception:
+        pass
+    # 真实判定实例（原文+人工意见+泛化边界）：园园 2026-12-01 裁定，用真实样例教发散。
+    # 2026-12-02 起默认关闭（REVIEW_HUMAN_FEWSHOT=1 才启用）：两轮 4 份验证稳定 −3 条。
+    # 这里只放占位 section；实际注入在 _select_relevant_ai_review_basis 里按当前 chunk
+    # 命中类别重建（避免 5 条全量 1174 字符撑大 prompt，实测宽松 recall 下降）。
+    try:
+        from app.review_engine.human_review_fewshot import build_fewshot_section
+        fewshot_section = build_fewshot_section()  # 全量占位，select 阶段按 content 替换
+        if fewshot_section:
+            parts.append(fewshot_section)
     except Exception:
         pass
     return parts
@@ -6778,15 +6821,24 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
 
     # 抽象问题模式清单不含具体文档错误原文，作为全局审核偏好单独提取，
     # 两条返回路径（ES 命中 / 本地兜底）都会纳入。
+    # 真实判定 few-shot 实例：按当前 chunk 命中类别重建（只注入相关样例，预算受
+    # REVIEW_HUMAN_FEWSHOT_BUDGET 控制），避免全量 1174 字符撑大 prompt 稀释注意力。
     human_pattern_sections = [s for s in basis_sections if s.get("basis_type") == "human_pattern"]
     human_pattern_text = "\n\n".join(
         f"## {s.get('label')}\n{s.get('text')}" for s in human_pattern_sections
         if str(s.get("text") or "").strip()
     )
+    try:
+        from app.review_engine.human_review_fewshot import build_fewshot_section
+        fewshot_section = build_fewshot_section(content=content)
+        if fewshot_section and str(fewshot_section.get("text") or "").strip():
+            human_pattern_text += "\n\n" + f"## {fewshot_section['label']}\n{fewshot_section['text']}"
+    except Exception:
+        pass
 
     es_sections = _fetch_es_relevant_basis_sections(content, basis_sections, document_language, limit=max_sections + 1)
-    # ES 不应重复召回本地构造的抽象模式 section
-    es_sections = [s for s in es_sections if s.get("basis_type") != "human_pattern"]
+    # ES 不应重复召回本地构造的抽象模式 / few-shot section
+    es_sections = [s for s in es_sections if s.get("basis_type") not in ("human_pattern", "human_fewshot")]
     if es_sections:
         selected = []
         total_length = 0
@@ -6861,11 +6913,9 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
         is_summary = _is_summary_basis_section(label)
         is_checklist = _is_checklist_basis_section(label)
         is_cyy_example = label.startswith("CYY人工审核经验基线-")
-        # 人工审核意见的抽象模式清单是全局审核偏好（不含具体文档错误原文），
-        # 独立于 CYY 样例 budget，也不受 relevance 阈值限制，始终纳入一次。
-        if section.get("basis_type") == "human_pattern":
-            if human_pattern_entry is None:
-                human_pattern_entry = (section, text)
+        # 抽象模式清单 / 真实判定 few-shot 都是全局审核偏好，已在 human_pattern_text
+        # 中无条件拼接（两条返回路径都带），不进 budget 排序、不受 relevance 阈值限制。
+        if section.get("basis_type") in ("human_pattern", "human_fewshot"):
             continue
         if is_summary:
             if summary_entry is None or priority > summary_entry[2]:
@@ -11341,6 +11391,31 @@ def _run_manual_engineering_audit(content, file_type=None):
             '说明书审核能力补强方案 - 标点后空格',
             'general',
             91,
+        )
+
+    # 数值范围波浪号两侧空格：L~5 μL / 100~200 属范围写法，波浪号两侧应各留一个空格。
+    # 人工批注实例：000956「~ 两侧缺空格」、001397「~ 左侧缺空格」。
+    # 守卫：只匹配「数字或单位字母 + ~ + 数字」，排除版本号/正则/标识符中的 ~。
+    for match in re.finditer(r'(?<=[\dA-Za-z])~(?!~)\s*\d', content):
+        left = content[max(0, match.start() - 12):match.start()]
+        right = content[match.end():match.end() + 12]
+        # 左侧是长英文单词且无数字（如 Type~Name 标识符）→ 跳过
+        if re.search(r'[A-Za-z]{3,}$', left) and not re.search(r'\d', left[-6:]):
+            continue
+        # 波浪号两侧本来就都有空格 → 跳过
+        if match.start() > 0 and content[match.start() - 1].isspace() and re.match(r'\s', right):
+            continue
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-SPACE-007',
+            '空格与排版',
+            content[max(0, match.start() - 1):match.start()] + ' ~ ' + content[match.start() + 1:match.end()],
+            '数值范围的波浪号两侧应各保留一个空格（如 2 μL ~ 5 μL）。',
+            '人工审核批注 - 数值范围波浪号空格',
+            'general',
+            90,
         )
 
     # 缺失/多余空格：微升符号被空格拆开（如 10 μ L -> 10 μL）
