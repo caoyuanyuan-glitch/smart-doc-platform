@@ -129,6 +129,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Download, Loading, WarningFilled, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
+import { bilingualDownloadFilename } from '@/utils/translationFilename'
 
 const route = useRoute()
 const router = useRouter()
@@ -234,7 +235,10 @@ async function handleDownload(variant = 'monolingual') {
     let filename = preview.value.translated_filename || preview.value.filename
     if (variant === 'bilingual') {
       const meta = await translationAPI.getDoc(id)
-      filename = meta.data?.bilingual_filename || filename
+      filename = bilingualDownloadFilename(
+        meta.data?.translated_filename || preview.value.translated_filename || filename,
+        'source'
+      )
     }
     await translationAPI.downloadTranslatedDoc(id, filename, variant)
     ElMessage.success('下载已开始')
@@ -249,11 +253,14 @@ async function handleBilingualDownload(order = 'source') {
   if (!id) return
   exportingBilingual.value = true
   try {
-    const sourceName = String(preview.value.filename || preview.value.translated_filename || 'document.docx')
-    const baseName = sourceName.replace(/\.[^.]+$/, '')
-    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
-    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
-    await translationAPI.downloadBilingualDoc(id, `${baseName}_${suffix}${extension}`, order)
+    const sourceName = String(
+      preview.value.translated_filename || preview.value.filename || 'document.docx'
+    )
+    await translationAPI.downloadBilingualDoc(
+      id,
+      bilingualDownloadFilename(sourceName, order),
+      order
+    )
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')

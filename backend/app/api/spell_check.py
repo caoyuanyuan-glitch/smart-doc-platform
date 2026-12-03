@@ -1580,7 +1580,12 @@ def _joins_mid_word(previous, following):
     left, right = tail.group(1).lower(), head.group(1).lower()
     if _is_complete_english_word(left) and _is_complete_english_word(right):
         return False
-    return f"{left}{right}" in spell_checker_utils.spell
+    joined = f"{left}{right}"
+    if joined in spell_checker_utils.spell:
+        return True
+    # pyspellchecker 的词频词典缺少 taken、written 这类不规则分词，
+    # 单字母小写碎片 + 小写词干的断词仍应拼回，避免 "t aken" 残留。
+    return len(left) == 1 and left.islower() and left not in {"a", "i"} and right.islower()
 
 
 def _heal_spaced_midword_splits(text):

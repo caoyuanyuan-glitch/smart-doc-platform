@@ -301,6 +301,7 @@ import { UploadFilled, Switch, FolderOpened, Download, Document, Sort, Delete, A
 import { getBlobErrorMessage, knowledgeAPI, translationAPI, getKnowledgeLoadErrorMessage } from '@/api'
 import { TRANSLATION_BATCH_EVENT, TRANSLATION_STATS_EVENT } from '@/constants/events'
 import { extractMemoryLibraryFiles } from '@/utils/memoryLibrary'
+import { bilingualDownloadFilename } from '@/utils/translationFilename'
 import {
   buildAvailableTranslationModels,
   FALLBACK_TRANSLATION_MODELS,
@@ -848,11 +849,12 @@ async function downloadBilingualFile(job, order = 'source') {
   if (!job?.doc_id) return
   exportingJobKey.value = job.jobKey
   try {
-    const sourceName = String(job.original_filename || job.translated_filename || 'document.docx')
-    const baseName = sourceName.replace(/\.[^.]+$/, '')
-    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
-    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
-    await translationAPI.downloadBilingualDoc(job.doc_id, `${baseName}_${suffix}${extension}`, order)
+    const sourceName = String(job.translated_filename || job.original_filename || 'document.docx')
+    await translationAPI.downloadBilingualDoc(
+      job.doc_id,
+      bilingualDownloadFilename(sourceName, order),
+      order
+    )
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')

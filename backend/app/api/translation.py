@@ -55,6 +55,7 @@ from app.utils.runtime_paths import runtime_memory_seed_dir, repo_seed_dir
 from app.schemas.user import UserOut
 from app.utils.knowledge_usage import MODULE_TRANSLATION, record_knowledge_file_call
 from app.services.translation_self_check import repair_translations, run_self_check
+from app.services.translation_numbering import localize_chinese_enumeration
 
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
@@ -508,15 +509,57 @@ def _lookup_pair_translation(text: str, exact: dict, compact: dict) -> str:
     return exact.get(stripped) or compact.get(_docx_bilingual_lookup_key(stripped), "")
 
 
-def _build_monolingual_docx_from_source(source_path: str, pairs: list[dict]) -> bytes:
+def _build_docx_translation_map(
+    source_document, pairs: list[dict] | None, translated_path: str = ""
+) -> dict:
+    """Build source-text to translated-text map from pairs and the translated DOCX."""
+    from docx import Document
+
+    translation_map = {}
+    covered_keys = set()
+
+    def add_translation(source_text: str, target_text: str) -> None:
+        source_text = str(source_text or "")
+        target_text = str(target_text or "")
+        if not source_text.strip() or not target_text.strip():
+            return
+        key = _docx_bilingual_lookup_key(source_text)
+        if key in covered_keys:
+            return
+        covered_keys.add(key)
+        translation_map[source_text.strip()] = target_text
+
+    for item in pairs or []:
+        add_translation(item.get("source"), item.get("target"))
+    if translated_path and os.path.exists(translated_path):
+        source_entries = _docx_bilingual_text_entries(source_document)
+        translated_entries = _docx_bilingual_text_entries(Document(translated_path))
+        for (_, _, source_text), (_, _, target_text) in zip(source_entries, translated_entries):
+            add_translation(source_text, target_text)
+    return translation_map
+
+
+def _build_monolingual_docx_from_source(
+    source_path: str,
+    pairs: list[dict],
+    translated_path: str = "",
+    target_lang: str = "",
+) -> bytes:
     from docx import Document
 
     document = Document(source_path)
-    exact, compact = _translation_lookup_map(pairs)
+    translation_map = _build_docx_translation_map(document, pairs, translated_path)
+    compact = {
+        _docx_bilingual_lookup_key(source_text): target_text
+        for source_text, target_text in translation_map.items()
+    }
     for _, text_nodes, text in _docx_bilingual_text_entries(document):
-        translated = _lookup_pair_translation(text, exact, compact)
+        translated = translation_map.get(text.strip()) or compact.get(
+            _docx_bilingual_lookup_key(text), ""
+        )
         if translated and translated != text:
             _apply_text_to_docx_text_nodes(text_nodes, translated)
+    _localize_docx_numbering(document, target_lang)
     out_buf = io.BytesIO()
     document.save(out_buf)
     out_buf.seek(0)
@@ -573,21 +616,42 @@ def _rebuild_repaired_outputs(doc: TranslationDoc, pairs: list[dict]) -> None:
     if not output_path:
         return
     if file_type == "docx" and source_path:
-        monolingual = _build_monolingual_docx_from_source(source_path, pairs)
-        bilingual, _ = _build_bilingual_docx_from_source(doc, source_path, "", pairs, "source")
-        bilingual_filename = str(doc.bilingual_filename or "").strip() or _bilingual_output_filename(doc)
+        monolingual = _build_monolingual_docx_from_source(
+            source_path, pairs, output_path, doc.target_lang
+        )
+        source_first, _ = _build_bilingual_docx_from_source(
+            doc, source_path, "", pairs, "source"
+        )
+        target_first, _ = _build_bilingual_docx_from_source(
+            doc, source_path, "", pairs, "target"
+        )
+        source_filename = _bilingual_output_filename(doc, "source")
+        target_filename = _bilingual_output_filename(doc, "target")
         _write_bytes_atomic(output_path, monolingual)
-        _write_bytes_atomic(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), bilingual)
-        doc.bilingual_filename = bilingual_filename
+        _write_bytes_atomic(
+            os.path.join(TRANSLATION_OUTPUT_DIR, source_filename), source_first
+        )
+        _write_bytes_atomic(
+            os.path.join(TRANSLATION_OUTPUT_DIR, target_filename), target_first
+        )
+        doc.bilingual_filename = source_filename
         return
     if file_type in {"xlsx", "xlsm", "xltx", "xltm"} and source_path:
         monolingual = _refresh_xlsx_output(source_path, output_path, pairs)
-        bilingual = _build_bilingual_xlsx(source_path, _translation_lookup_map(pairs)[0], "source")
-        bilingual_filename = str(doc.bilingual_filename or "").strip() or _bilingual_output_filename(doc)
+        translation_map = _translation_lookup_map(pairs)[0]
+        source_first = _build_bilingual_xlsx(source_path, translation_map, "source")
+        target_first = _build_bilingual_xlsx(source_path, translation_map, "target")
+        source_filename = _bilingual_output_filename(doc, "source")
+        target_filename = _bilingual_output_filename(doc, "target")
         if monolingual:
             _write_bytes_atomic(output_path, monolingual)
-        _write_bytes_atomic(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), bilingual)
-        doc.bilingual_filename = bilingual_filename
+        _write_bytes_atomic(
+            os.path.join(TRANSLATION_OUTPUT_DIR, source_filename), source_first
+        )
+        _write_bytes_atomic(
+            os.path.join(TRANSLATION_OUTPUT_DIR, target_filename), target_first
+        )
+        doc.bilingual_filename = source_filename
         return
     if file_type in {"txt", "md"}:
         translated_text = "\n\n".join(
@@ -693,16 +757,36 @@ def _build_bilingual_text_docx(
     out_buf = io.BytesIO()
     document.save(out_buf)
     out_buf.seek(0)
-    return out_buf.read(), _bilingual_output_filename(doc)
+    return out_buf.read(), _bilingual_output_filename(doc, order)
 
 
-def _bilingual_output_filename(doc: TranslationDoc) -> str:
-    raw_name = os.path.basename(str(doc.filename or doc.translated_filename or "bilingual"))
-    base_name = os.path.splitext(raw_name)[0] or "bilingual"
-    extension = os.path.splitext(str(doc.filename or ""))[1].lower()
-    if extension in {".xlsx", ".xlsm", ".xltx", ".xltm"}:
-        return f"{base_name}_双语对照{extension}"
-    return f"{base_name}_双语对照.docx"
+def _translated_output_stem(doc: TranslationDoc) -> str:
+    for candidate in (doc.translated_filename, doc.filename):
+        raw_name = os.path.basename(str(candidate or "")).strip()
+        if not raw_name or raw_name.startswith(("ERROR:", CANCELED_TRANSLATION_PREFIX)):
+            continue
+        base_name = os.path.splitext(raw_name)[0].strip()
+        changed = True
+        while changed:
+            changed = False
+            for suffix in _TRANSLATED_FILENAME_SUFFIXES:
+                if base_name.endswith(suffix):
+                    base_name = base_name[: -len(suffix)].rstrip()
+                    changed = True
+                    break
+        if base_name:
+            return base_name
+    return "translated"
+
+
+def _bilingual_output_filename(doc: TranslationDoc, order: str = "source") -> str:
+    extension = (
+        os.path.splitext(str(doc.filename or ""))[1]
+        or os.path.splitext(str(doc.translated_filename or ""))[1]
+        or ".docx"
+    ).lower()
+    suffix = "_译文-原文" if _normalize_bilingual_order(order) == "target" else "_原文-译文"
+    return f"{_translated_output_stem(doc)}{suffix}{extension}"
 
 
 def _translation_source_path(doc: TranslationDoc) -> str:
@@ -841,6 +925,60 @@ def _strip_docx_numbering(paragraph):
         pPr.remove(numPr)
 
 
+_CHINESE_NUMBERING_FORMATS = {
+    "chineseCounting",
+    "chineseCountingThousand",
+    "chineseLegalSimplified",
+    "ideographDigital",
+    "ideographTraditional",
+    "japaneseCounting",
+    "taiwaneseCounting",
+    "taiwaneseCountingThousand",
+}
+
+_NUMBERING_PUNCTUATION_MAP = str.maketrans(
+    {
+        "、": ".",
+        "。": ".",
+        "．": ".",
+        "，": ",",
+        "：": ":",
+        "；": ";",
+        "（": "(",
+        "）": ")",
+        "【": "[",
+        "】": "]",
+        "《": '"',
+        "》": '"',
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+    }
+)
+
+
+def _localize_docx_numbering(document, target_lang: str):
+    """Convert Word automatic Chinese numbering to uppercase Roman numerals."""
+    if str(target_lang or "").lower().startswith("zh"):
+        return
+    for _, element in _docx_parts_matching(
+        document, re.compile(r"/word/numbering\.xml$")
+    ):
+        for number_format in element.iter(f"{_WORD_NS}numFmt"):
+            value = number_format.get(f"{_WORD_NS}val")
+            if value in _CHINESE_NUMBERING_FORMATS:
+                number_format.set(f"{_WORD_NS}val", "upperRoman")
+        for level_text in element.iter(f"{_WORD_NS}lvlText"):
+            value = level_text.get(f"{_WORD_NS}val")
+            if not value:
+                continue
+            localized = value.translate(_NUMBERING_PUNCTUATION_MAP)
+            localized = re.sub(r"[ \t]+", " ", localized).strip()
+            if localized != value:
+                level_text.set(f"{_WORD_NS}val", localized)
+
+
 def _strip_docx_fields(paragraph):
     """Remove PAGE/NUMPAGES field instructions from a cloned paragraph.
 
@@ -868,42 +1006,21 @@ def _build_bilingual_docx_from_source(
     from docx import Document
 
     source_document = Document(source_path)
-    translation_map = {}
-    covered_keys = set()
-
-    def add_translation(source_text: str, target_text: str) -> None:
-        source_text = str(source_text or "")
-        target_text = str(target_text or "")
-        if not source_text.strip() or not target_text.strip():
-            return
-        # The source file often keeps leading/trailing spaces that stored pairs
-        # have already trimmed. Normalize the key so a correct pair always wins
-        # over positional fallback data.
-        key = _docx_bilingual_lookup_key(source_text)
-        if key in covered_keys:
-            return
-        covered_keys.add(key)
-        translation_map[source_text.strip()] = target_text
-
     # Stored pairs are keyed by exact source text, so they stay correct even when
     # the translated file gains extra paragraphs (e.g. text boxes). Fill them
     # first and only fall back to positional pairing for anything still missing.
-    for item in pairs or []:
-        add_translation(item.get("source"), item.get("target"))
-    if translated_path and os.path.exists(translated_path):
-        translated_document = Document(translated_path)
-        source_entries = _docx_bilingual_text_entries(source_document)
-        translated_entries = _docx_bilingual_text_entries(translated_document)
-        for (_, _, source_text), (_, _, target_text) in zip(source_entries, translated_entries):
-            add_translation(source_text, target_text)
+    translation_map = _build_docx_translation_map(
+        source_document, pairs, translated_path
+    )
 
     if not translation_map:
         raise ValueError("原始文档没有可导出的内容")
     _insert_bilingual_paragraphs(source_document, translation_map, order)
+    _localize_docx_numbering(source_document, doc.target_lang)
     out_buf = io.BytesIO()
     source_document.save(out_buf)
     out_buf.seek(0)
-    return out_buf.read(), _bilingual_output_filename(doc)
+    return out_buf.read(), _bilingual_output_filename(doc, order)
 
 
 def _render_bilingual_export(
@@ -933,7 +1050,7 @@ def _render_bilingual_export(
                         translation_map.setdefault(source_text.strip(), target_text)
                 if translation_map:
                     content = _build_bilingual_xlsx(source_path, translation_map, order)
-                    return content, _bilingual_output_filename(doc)
+                    return content, _bilingual_output_filename(doc, order)
             except Exception as exc:
                 logger.warning("Excel 双语对照导出失败，回退为纯文本对照: %s", exc)
     return _build_bilingual_text_docx(doc, pairs, order)
@@ -2522,6 +2639,10 @@ def _translate_text_items(texts, engine: str, model: str, source_lang: str, targ
         for index in pending_indexes:
             translated_texts[index] = texts[index]
             _record_passthrough_usage(texts[index])
+        for index, source_text in enumerate(texts):
+            translated_texts[index] = localize_chinese_enumeration(
+                source_text, translated_texts[index], target_lang
+            )
         return translated_texts
 
     if pending_indexes:
@@ -2629,6 +2750,13 @@ def _translate_text_items(texts, engine: str, model: str, source_lang: str, targ
                 continue
             for duplicate_index in duplicate_indexes.get(texts[index], [])[1:]:
                 translated_texts[duplicate_index] = translated_text
+
+    for index, source_text in enumerate(texts):
+        translated_text = translated_texts[index]
+        if translated_text is not None:
+            translated_texts[index] = localize_chinese_enumeration(
+                source_text, translated_text, target_lang
+            )
 
     return translated_texts
 
@@ -3500,7 +3628,7 @@ def _apply_memory_glossary(source_text: str, glossary):
     return translated, replaced
 
 
-def _do_translate(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
+def _do_translate_raw(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
     result = None
     if engine == "hybrid":
         hybrid_result, _, _ = _translate_hybrid_with_memory_fill(
@@ -3559,6 +3687,11 @@ def _do_translate(text: str, engine: str, model: str, source_lang: str, target_l
             return text
         raise HTTPException(status_code=500, detail="翻译失败")
     return result
+
+
+def _do_translate(text: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> str:
+    translated = _do_translate_raw(text, engine, model, source_lang, target_lang, db)
+    return localize_chinese_enumeration(text, translated, target_lang)
 
 
 def _translate_dita_xml(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
@@ -4063,6 +4196,7 @@ def _translate_docx(fpath: str, engine: str, model: str, source_lang: str, targe
         all_original.append(text)
         all_translated.append(translated)
 
+    _localize_docx_numbering(doc, target_lang)
     out_buf = io.BytesIO()
     doc.save(out_buf)
     out_buf.seek(0)
@@ -4155,7 +4289,10 @@ def _insert_bilingual_paragraphs(doc, translation_map: dict, order: str = "sourc
 
 
 def _build_bilingual_docx(
-    source_path: str, translation_map: dict, order: str = "source"
+    source_path: str,
+    translation_map: dict,
+    order: str = "source",
+    target_lang: str = "",
 ) -> bytes:
     """Build a DOCX where each original paragraph is followed by its translation.
 
@@ -4167,6 +4304,7 @@ def _build_bilingual_docx(
 
     doc = Document(source_path)
     _insert_bilingual_paragraphs(doc, translation_map, order)
+    _localize_docx_numbering(doc, target_lang)
     out_buf = io.BytesIO()
     doc.save(out_buf)
     out_buf.seek(0)
@@ -5146,26 +5284,27 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
             if source_text and translated_text:
                 glossary_pairs.append(f"- {source_text} => {translated_text}")
         if glossary_pairs:
-            glossary_lines = "\n5. 必须优先采用以下术语映射，保持术语译法一致\n\n术语映射：\n" + "\n".join(glossary_pairs) + "\n"
+            glossary_lines = "\n6. 必须优先采用以下术语映射，保持术语译法一致\n\n术语映射：\n" + "\n".join(glossary_pairs) + "\n"
 
     batch_delimiter_rule = ""
     separator_token = (batch_separator or "").strip()
     if separator_token:
-        batch_delimiter_rule = f"\n6. 原文中若出现分隔符 {separator_token}，必须在译文中原样保留每一个分隔符，不能翻译、删除、改写或增减。\n"
+        batch_delimiter_rule = f"\n7. 原文中若出现分隔符 {separator_token}，必须在译文中原样保留每一个分隔符，不能翻译、删除、改写或增减。\n"
     elif "---DOCSEG---" in content:
-        batch_delimiter_rule = "\n6. 原文中若出现分隔符 ---DOCSEG---，必须在译文中原样保留每一个分隔符，不能翻译、删除、改写或增减。\n"
+        batch_delimiter_rule = "\n7. 原文中若出现分隔符 ---DOCSEG---，必须在译文中原样保留每一个分隔符，不能翻译、删除、改写或增减。\n"
 
     repair_rules = ""
     if str(extra_instructions or "").strip():
-        repair_rules = f"\n7. 返修要求：{str(extra_instructions).strip()}\n"
+        repair_rules = f"\n8. 返修要求：{str(extra_instructions).strip()}\n"
 
     prompt = f"""你是一个专业的技术文档翻译引擎。请将以下{src_name}文本翻译为{tgt_name}。
 
 翻译规则：
 1. 必须严格将原文内容翻译为{tgt_name}，输出必须是纯{tgt_name}文本，不得包含{src_name}
-2. 保持原文的段落结构、编号、列表格式完全不变
+2. 保持原文的段落结构和列表层级；中文序号（如 一、二、三……）必须转换为罗马数字（I、II、III……），不得遗漏、重复或改变编号顺序
 3. 使用专业准确的技术术语
 4. 只输出翻译后的{tgt_name}结果，不要添加任何解释、注释或原始文本
+5. 若目标语言区分大小写，表头、标题、页眉页脚中的项目、图注、表注以及其他形似标题的内容，一律使用 Sentence case：仅首词、专有名词、缩写、型号和商标保留大写，其余单词使用小写，不得使用 Title case（例如英文写 "Product overview"，不要写 "Product Overview"）
 {glossary_lines}
 {batch_delimiter_rule}
 {repair_rules}
@@ -5460,16 +5599,35 @@ def _translate_with_memory_uncached(content: str, source_lang: str, target_lang:
     return None, False
 
 
-def _sanitize_translated_filename(translated: str, original: str) -> str | None:
+_TRANSLATED_FILENAME_SUFFIXES = ("_单语", "_原文-译文", "_译文-原文", "_双语对照", "_双语")
+
+
+def _sanitize_translated_filename(
+    translated: str, original: str, target_lang: str = ""
+) -> str | None:
     cleaned = str(translated or "").strip().strip('"').strip("'")
     cleaned = cleaned.replace("/", "_").replace("\\", "_").replace(":", "_")
     cleaned = re.sub(r'[<>|"?*]', "_", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\.(?:docx?|xlsx?|pptx?|txt|md)$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip(" ._-")
     if not cleaned or cleaned == original:
         return None
     if "does not contain" in cleaned.lower():
         return None
     if len(cleaned) > max(len(original) * 5, 300):
+        return None
+    if target_lang and not str(target_lang).lower().startswith("zh") and re.search(
+        r"[\u3400-\u9fff]", cleaned
+    ):
+        return None
+    for repeated in re.finditer(r"(.{1,8}?)\1{3,}", cleaned):
+        unit = repeated.group(1)
+        if not unit.isdigit() and (len(unit) > 1 or not unit.isalnum()):
+            return None
+    if target_lang and not str(target_lang).lower().startswith("zh") and not re.search(
+        r"[A-Za-z]{2,}", cleaned
+    ):
         return None
     return cleaned
 
@@ -5493,7 +5651,7 @@ def _translate_filename(filename: str, source_lang: str, target_lang: str, model
             allow_partial=True,
         )
         if hit:
-            sanitized = _sanitize_translated_filename(memory_result, filename)
+            sanitized = _sanitize_translated_filename(memory_result, filename, target_lang)
             if sanitized:
                 _record_qualified_memory_usage(filename)
                 return sanitized
@@ -5511,23 +5669,36 @@ def _translate_filename(filename: str, source_lang: str, target_lang: str, model
     src_name = lang_names.get(source_lang, source_lang)
     tgt_name = lang_names.get(target_lang, target_lang)
 
-    prompt = f'Translate this filename from {src_name} to {tgt_name}. Output ONLY the translated filename, no other text: "{filename}"'
-    messages = [{"role": "user", "content": prompt}]
-    result = None
-    if resolved_model == "qwen":
-        result = ai_client.call_qwen(messages, max_tokens=500, request_label="translation.filename")
-    elif resolved_model == "kimi":
-        result = ai_client.call_kimi(messages, max_tokens=500, request_label="translation.filename")
-    elif resolved_model == "deepseek":
-        result = ai_client.call_deepseek(messages, max_tokens=500, request_label="translation.filename")
-    elif resolved_model == "arkclaw":
-        result = ai_client.call_arkclaw(messages, max_tokens=500, request_label="translation.filename")
+    base_prompt = (
+        f'Translate only the Chinese or non-{tgt_name} parts of this filename stem from '
+        f'{src_name} to {tgt_name}. Output ONLY a concise, natural {tgt_name} filename stem, '
+        "without extension, quotes, labels, explanations, or repeated characters. "
+        "Preserve model numbers, acronyms, units, and product codes exactly as written "
+        '(for example "DNBSEQ-G99", "OQC", "MBL", "PP-000-024"). '
+        f'Filename stem: "{filename}"'
+    )
+    for attempt in range(2):
+        prompt = base_prompt
+        if attempt:
+            prompt += (
+                "\nThe previous answer was invalid. Return a clean filename stem only, "
+                "with no Chinese characters and no repeated fragments."
+            )
+        messages = [{"role": "user", "content": prompt}]
+        result = None
+        if resolved_model == "qwen":
+            result = ai_client.call_qwen(messages, max_tokens=500, request_label="translation.filename")
+        elif resolved_model == "kimi":
+            result = ai_client.call_kimi(messages, max_tokens=500, request_label="translation.filename")
+        elif resolved_model == "deepseek":
+            result = ai_client.call_deepseek(messages, max_tokens=500, request_label="translation.filename")
+        elif resolved_model == "arkclaw":
+            result = ai_client.call_arkclaw(messages, max_tokens=500, request_label="translation.filename")
 
-    if result is None:
-        result = ai_client.chat(messages, max_tokens=500, fallback=True, request_label="translation.filename.fallback", excluded_providers={resolved_model})
+        if result is None:
+            result = ai_client.chat(messages, max_tokens=500, fallback=True, request_label="translation.filename.fallback", excluded_providers={resolved_model})
 
-    if result:
-        sanitized = _sanitize_translated_filename(result, filename)
+        sanitized = _sanitize_translated_filename(result, filename, target_lang) if result else None
         if sanitized:
             return sanitized
 
@@ -5706,13 +5877,22 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             all_translated_parts.extend(trans)
             output_filename = f"{translated_filename}_单语{ext}"
             output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
-            bilingual_filename = f"{translated_filename}_双语{ext}"
+            bilingual_filename = f"{translated_filename}_原文-译文{ext}"
+            reverse_bilingual_filename = f"{translated_filename}_译文-原文{ext}"
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
             try:
-                bilingual_bytes = _build_bilingual_docx(file_path, dict(zip(orig, trans)))
+                translation_map = dict(zip(orig, trans))
+                bilingual_bytes = _build_bilingual_docx(
+                    file_path, translation_map, "source", target_lang
+                )
                 with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
                     f.write(bilingual_bytes)
+                reverse_bilingual_bytes = _build_bilingual_docx(
+                    file_path, translation_map, "target", target_lang
+                )
+                with open(os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename), "wb") as f:
+                    f.write(reverse_bilingual_bytes)
             except Exception as bilingual_exc:
                 # Single-language output is still valid; do not fail the whole job.
                 bilingual_filename = ""
@@ -5723,13 +5903,20 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             all_translated_parts.extend(trans)
             output_filename = f"{translated_filename}_单语{ext}"
             output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
-            bilingual_filename = f"{translated_filename}_双语{ext}"
+            bilingual_filename = f"{translated_filename}_原文-译文{ext}"
+            reverse_bilingual_filename = f"{translated_filename}_译文-原文{ext}"
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
             try:
-                bilingual_bytes = _build_bilingual_xlsx(file_path, dict(zip(orig, trans)))
+                translation_map = dict(zip(orig, trans))
+                bilingual_bytes = _build_bilingual_xlsx(file_path, translation_map, "source")
                 with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
                     f.write(bilingual_bytes)
+                reverse_bilingual_bytes = _build_bilingual_xlsx(
+                    file_path, translation_map, "target"
+                )
+                with open(os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename), "wb") as f:
+                    f.write(reverse_bilingual_bytes)
             except Exception as bilingual_exc:
                 bilingual_filename = ""
                 print(f"[translation] bilingual xlsx build failed: {bilingual_exc}", file=sys.stderr)

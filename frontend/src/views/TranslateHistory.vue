@@ -101,6 +101,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, View, Delete, Document, Sort, ArrowDown } from '@element-plus/icons-vue'
 import { getBlobErrorMessage, translationAPI } from '@/api'
+import { bilingualDownloadFilename } from '@/utils/translationFilename'
 
 const router = useRouter()
 const documents = ref([])
@@ -190,11 +191,12 @@ async function handleDownload(doc) {
 async function handleBilingualDownload(doc, order = 'source') {
   exportingId.value = doc.id
   try {
-    const sourceName = String(doc.filename || doc.translated_filename || 'document.docx')
-    const baseName = sourceName.replace(/\.[^.]+$/, '')
-    const extension = (sourceName.match(/\.[^.]+$/) || ['.docx'])[0]
-    const suffix = order === 'target' ? '译文-原文' : '原文-译文'
-    await translationAPI.downloadBilingualDoc(doc.id, `${baseName}_${suffix}${extension}`, order)
+    const sourceName = String(doc.translated_filename || doc.filename || 'document.docx')
+    await translationAPI.downloadBilingualDoc(
+      doc.id,
+      bilingualDownloadFilename(sourceName, order),
+      order
+    )
     ElMessage.success('双语对照文档已开始下载')
   } catch (error) {
     const message = await getBlobErrorMessage(error, '导出双语对照失败')

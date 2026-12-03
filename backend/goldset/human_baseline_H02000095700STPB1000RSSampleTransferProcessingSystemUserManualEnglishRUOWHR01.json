@@ -1,0 +1,52 @@
+{
+  "annotations": [
+    {
+      "file": "H-020-000957-00 STP-B1000RS Sample Transfer Processing System User Manual_English_RUO_WH R01 Tina.pdf",
+      "page": "19",
+      "annotation_type": "Square",
+      "author": "caoyuanyuan",
+      "comment": "参考IVDR那份的意见，相同问题不再赘述",
+      "selected_text": "personnel",
+      "context": "processing and handling samples and ally used by the personnel who has ic research and should not be used",
+      "category": "",
+      "layer": "",
+      "expected_rule": ""
+    },
+    {
+      "file": "H-020-000957-00 STP-B1000RS Sample Transfer Processing System User Manual_English_RUO_WH R01 Tina.pdf",
+      "page": "20",
+      "annotation_type": "Square",
+      "author": "caoyuanyuan",
+      "comment": "表格线条粗细不一致，通查",
+      "selected_text": "D I e S U A",
+      "context": "t Description Operation platform Includes an operation deck, structur enclosure, and electrical control system. Scanner Scans the 1D and 2D codes on the consu Carrier module Used to place tubes, reservoirs, plates, a ware A software that is dedicated to contr device. Provides graphical human-c interaction platform for user to set ex parameters, run the workflow, view recognition data, manage the experime debug hardware modules, and mai",
+      "category": "",
+      "layer": "",
+      "expected_rule": ""
+    },
+    {
+      "file": "H-020-000957-00 STP-B1000RS Sample Transfer Processing System User Manual_English_RUO_WH R01 Tina.pdf",
+      "page": "29",
+      "annotation_type": "Square",
+      "author": "caoyuanyuan",
+      "comment": "粗细不一致",
+      "selected_text": "Device state",
+      "context": "Click to maximize the displayed interf size. Click to exit the control software. Device state Displays the current device status. Click to turn on or off the air inlet mo Click to turn on or off the air outlet m",
+      "category": "",
+      "layer": "",
+      "expected_rule": ""
+    },
+    {
+      "file": "H-020-000957-00 STP-B1000RS Sample Transfer Processing System User Manual_English_RUO_WH R01 Tina.pdf",
+      "page": "57",
+      "annotation_type": "Square",
+      "author": "caoyuanyuan",
+      "comment": "空隙太大",
+      "selected_text": "19 ℃ t",
+      "context": "Pipetting precision and a c c u r a c y ( u n d e r t h e circumstance of 19 ℃ to 25 ℃ (66 ℉ to 77 ℉)) y 1 μL to 2 μL: CV < 8%, accuracy < y 2 μL to 5 μL: CV < 5%, accuracy < y 5 μL to 50 μL: CV < 2%, accuracy y 50 μL to 200 μL: CV < 1%, accura y 200 μL to 1000 μL: CV < 1%, accu y 1000 μL: CV < 1%, accuracy < ±1 Accompanying items Refer to the packing list",
+      "category": "",
+      "layer": "",
+      "expected_rule": ""
+    }
+  ]
+}

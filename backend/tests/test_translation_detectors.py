@@ -19,6 +19,7 @@ from app.api.translation import (  # noqa: E402
     _append_memory_entry_to_excel,
     _append_memory_match_trace,
     _build_batch_separator,
+    _bilingual_output_filename,
     _build_memory_candidate_bundle,
     _build_memory_seed_file_path,
     _build_diff_spans,
@@ -62,6 +63,7 @@ from app.api.translation import (  # noqa: E402
     _translate_image,
     _sanitize_translated_filename,
     _translate_filename,
+    translate_with_ai,
     _is_completed_translation_filename,
     _build_translation_stats_payload,
     translate_with_memory,
@@ -77,6 +79,26 @@ class HallucinationTest(unittest.TestCase):
     def test_clean_translation_not_detected(self):
         result = "The system loads the configuration on startup."
         self.assertFalse(_looks_like_hallucination(result, "系统启动时加载配置。"))
+
+
+class TranslationPromptStyleTest(unittest.TestCase):
+    @patch("app.api.translation.ai_client.call_deepseek", return_value="Product overview")
+    def test_title_like_content_uses_sentence_case_rule(self, call_deepseek):
+        translate_with_ai("产品概述", "deepseek", "zh", "en")
+
+        prompt = call_deepseek.call_args.args[0][0]["content"]
+        self.assertIn("表头、标题、页眉页脚中的项目、图注、表注", prompt)
+        self.assertIn("Sentence case", prompt)
+        self.assertIn("不得使用 Title case", prompt)
+
+    @patch("app.api.translation.ai_client.call_deepseek", return_value="I. Purpose")
+    def test_chinese_enumeration_uses_roman_numerals(self, call_deepseek):
+        translate_with_ai("一、目的", "deepseek", "zh", "en")
+
+        prompt = call_deepseek.call_args.args[0][0]["content"]
+        self.assertIn("中文序号", prompt)
+        self.assertIn("罗马数字", prompt)
+        self.assertIn("I、II、III", prompt)
 
 
 class InvalidTranslationTest(unittest.TestCase):
@@ -761,6 +783,45 @@ class FilenameTranslationTest(unittest.TestCase):
         translated = "x" * 400
         self.assertIsNone(_sanitize_translated_filename(translated, original))
 
+    def test_sanitize_rejects_untranslated_chinese_and_repeated_fragments(self):
+        original = "DNBSEQ-G99 FQC检验工艺（MBL）(1)"
+        self.assertIsNone(
+            _sanitize_translated_filename(
+                "DNBSEQ-G99 FQC检验工艺（MBL）(1)", original, target_lang="en"
+            )
+        )
+        self.assertIsNone(
+            _sanitize_translated_filename(
+                "4 °C°C°C°C°C9 FQC inspection process",
+                original,
+                target_lang="en",
+            )
+        )
+        self.assertEqual(
+            _sanitize_translated_filename(
+                "PP-000-024-02-07-A02", "文件模板编号", target_lang="en"
+            ),
+            "PP-000-024-02-07-A02",
+        )
+
+    def test_bilingual_filename_uses_translated_stem_and_order_suffix(self):
+        doc = SimpleNamespace(
+            filename="DNBSEQ-G99系列整机OQC检验工艺（MBL）.docx",
+            translated_filename=(
+                "DNBSEQ-G99 Series Complete Machine OQC Inspection Process (MBL)_单语.docx"
+            ),
+        )
+        self.assertEqual(
+            _bilingual_output_filename(doc, "source"),
+            "DNBSEQ-G99 Series Complete Machine OQC Inspection Process (MBL)"
+            "_原文-译文.docx",
+        )
+        self.assertEqual(
+            _bilingual_output_filename(doc, "target"),
+            "DNBSEQ-G99 Series Complete Machine OQC Inspection Process (MBL)"
+            "_译文-原文.docx",
+        )
+
     def test_chinese_title_is_translatable(self):
         self.assertFalse(
             _filename_looks_non_translatable("DNBSEQ-T7基因测序仪系统使用说明书", "zh")
@@ -792,6 +853,28 @@ class FilenameTranslationTest(unittest.TestCase):
                 db=db,
             )
         self.assertEqual(result, "Gene Sequencer Manual")
+
+    def test_filename_translation_retries_invalid_output(self):
+        with patch(
+            "app.api.translation.ai_client.resolve_translation_model",
+            return_value="deepseek",
+        ), patch(
+            "app.api.translation.ai_client.call_deepseek",
+            side_effect=[
+                "4 °C°C°C°C°C9 FQC检验工艺",
+                "DNBSEQ-G99 FQC inspection process (MBL) (1)",
+            ],
+        ) as call_deepseek:
+            result = _translate_filename(
+                "DNBSEQ-G99 FQC检验工艺（MBL）(1)",
+                "zh",
+                "en",
+                model="deepseek",
+                engine="ai",
+            )
+
+        self.assertEqual(result, "DNBSEQ-G99 FQC inspection process (MBL) (1)")
+        self.assertEqual(call_deepseek.call_count, 2)
 
 
 class CompletedTranslationListTest(unittest.TestCase):

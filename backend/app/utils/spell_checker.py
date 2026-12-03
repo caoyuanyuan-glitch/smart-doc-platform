@@ -3755,6 +3755,21 @@ def check_spelling(content, min_word_length=3, file_type=None):
         issues.extend(_find_pdf_fixed_phrase_issues(content, seen_issue_keys))
         issues.extend(_find_pdf_split_word_issues(content, seen_issue_keys))
 
+    phrase_starts = set()
+    for issue in issues:
+        if issue.get("rule") != "SPELL-PHRASE":
+            continue
+        try:
+            start_text, _ = str(issue.get("position") or "").split("-", 1)
+            phrase_starts.add(int(start_text))
+        except (ValueError, TypeError):
+            continue
+
+    def _starts_at_phrase_issue(start):
+        # 同一处缺陷可能同时被短语规则和单词规则命中（lees / lees than）。
+        # 起点相同即视为同一处，保留信息更完整的短语结果。
+        return start in phrase_starts
+
     issues.extend(_find_term_variant_issues(content, seen_issue_keys))
     issues.extend(_find_transposition_spelling_issues(content, seen_issue_keys))
     # 专有名词拼写（SPELL-PROP）：普通词典对品牌/产品名无效，
@@ -3854,6 +3869,8 @@ def check_spelling(content, min_word_length=3, file_type=None):
                 context = _build_spelling_context(content, match.start(), match.end())
                 if _should_skip_spelling_issue(word, context, file_type):
                     continue
+                if _starts_at_phrase_issue(match.start()):
+                    continue
                 dedupe_key = (normalized, 'spell', match.start())
                 if dedupe_key in seen_issue_keys:
                     continue
@@ -3886,6 +3903,8 @@ def check_spelling(content, min_word_length=3, file_type=None):
                     continue
                 context = _build_spelling_context(content, match.start(), match.end())
                 if _should_skip_spelling_issue(word, context, file_type):
+                    continue
+                if _starts_at_phrase_issue(match.start()):
                     continue
                 dedupe_key = (normalized, 'spell', match.start())
                 if dedupe_key in seen_issue_keys:
