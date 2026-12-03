@@ -99,17 +99,29 @@ def test_extract_kb_constraints_max_chars(tmp_path):
     assert "已截断" in out
 
 
-def test_load_review_spec_texts_prefers_db_text(monkeypatch, tmp_path):
-    """知识库原文优先：DB 有文本时不被兜底覆盖；DB 为空时启用兜底。"""
-    from app.api import review as review_mod
+def test_load_review_spec_texts_prefers_kb_over_fallback(monkeypatch, tmp_path):
+    """知识库原文优先：DB 有文本时不被兜底覆盖；DB 为空时启用兜底。
 
-    monkeypatch.setattr(
-        review_mod, "_get_review_spec_files_from_knowledge", lambda db: {
-            "cn_style": {"file_path": str(tmp_path / "db_cn.md")},
-            "common_errors": {"file_path": str(tmp_path / "missing_db.md")},
-        }
-    )
+    2026-12-03 起取数改为 knowledge_basis 统一层（DB → seed → 本地兜底），
+    本测试守护同一条优先级：DB 原文不被兜底覆盖，取不到才用兜底。
+    """
+    from app.api import review as review_mod
+    import app.review_engine.knowledge_basis as kb
+
     (tmp_path / "db_cn.md").write_text("DB中文原文", encoding="utf-8")
+    monkeypatch.setattr(kb, "collect_knowledge_files", lambda db: [
+        {
+            "name": "中文技术文档写作风格指南.md",
+            "role": kb.ROLE_STYLE_GUIDE_CN,
+            "folder_path": "写作规范/写作风格指南",
+            "file_path": str(tmp_path / "db_cn.md"),
+            "language": "cn",
+        },
+    ])
+    # 隔离真实 seed 目录：本测试只守护「DB 原文 > 本地兜底」这一条优先级。
+    empty_seed = tmp_path / "empty_seed"
+    empty_seed.mkdir()
+    monkeypatch.setattr(kb, "_seed_root", lambda: empty_seed)
     import app.review_engine.writing_standards_fallback as wsf
     monkeypatch.setattr(wsf, "load_fallback_spec_texts", lambda: {
         "cn_style": "兜底中文",
@@ -118,6 +130,31 @@ def test_load_review_spec_texts_prefers_db_text(monkeypatch, tmp_path):
     spec_texts = review_mod._load_review_spec_texts(db=None)
     assert spec_texts["cn_style"] == "DB中文原文"  # DB 优先，兜底不覆盖
     assert spec_texts["common_errors"] == "兜底常见错误"  # DB 缺失，兜底生效
+
+
+def test_load_review_spec_texts_prefers_seed_repo_over_fallback(monkeypatch, tmp_path):
+    """seed 仓库副本（知识库内容）优先于本地兜底副本。
+
+    seed 副本随 git 版本化、团队共享，且内容比本地兜底更完整
+    （如技术文档常见错误清单：seed 全量 vs 兜底截断版）。
+    """
+    from app.api import review as review_mod
+    import app.review_engine.knowledge_basis as kb
+
+    seed_root = tmp_path / "seed"
+    seed_file = seed_root / "写作规范" / "常见错误清单" / "技术文档常见错误清单与规范.md"
+    seed_file.parent.mkdir(parents=True)
+    seed_file.write_text("seed 全量清单正文", encoding="utf-8")
+    monkeypatch.setattr(kb, "_seed_root", lambda: seed_root)
+    monkeypatch.setattr(kb, "collect_knowledge_files", lambda db: [])
+
+    import app.review_engine.writing_standards_fallback as wsf
+    monkeypatch.setattr(wsf, "load_fallback_spec_texts", lambda: {
+        "common_errors": "兜底常见错误",
+    })
+    spec_texts = review_mod._load_review_spec_texts(db=None)
+    assert "seed 全量清单正文" in spec_texts["common_errors"]
+    assert "兜底常见错误" not in spec_texts["common_errors"]
 
 
 def test_fallback_source_wired_into_basis_sections(tmp_path):

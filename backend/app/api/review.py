@@ -6400,31 +6400,62 @@ def _read_review_spec_file_text(file_info):
 
 
 def _load_review_spec_texts(db: Session):
+    """加载审核依据文本（知识库统一取数层）。
+
+    取数链（每个角色独立走）：
+      ① 知识库 DB 登记的物理文件（用户上传/平台同步的权威副本）
+      ② 仓库 seed 副本（backend/seed/knowledge，随 git 版本化、团队共享）
+      ③ 本地兜底副本（C:\\MyFileAudit\\审核工作区\\审核依据）
+
+    2026-12-03 起改为目录树语义驱动（见 review_engine/knowledge_basis.py），
+    不再只认 4 个硬编码文件名——「审核依据汇总」「技术文档审核规则库」
+    「句式清单」「拼写检查模块检查项清单」等此前完全不进 prompt 的文件已纳入。
+    """
+    from app.review_engine.knowledge_basis import ROLE_TO_SPEC_KEY, load_review_basis
+
     spec_texts = {}
-    spec_files = _get_review_spec_files_from_knowledge(db)
-    for spec_key, file_info in spec_files.items():
-        try:
-            if isinstance(file_info, list):
-                spec_texts[spec_key] = "\n\n".join(
-                    text for text in (_read_review_spec_file_text(item) for item in file_info) if text
-                )
-            else:
-                spec_texts[spec_key] = _read_review_spec_file_text(file_info)
-        except Exception as exc:
-            print(f"[审核] 读取知识库规范文件失败 {spec_key}: {exc}")
-            spec_texts[spec_key] = ""
-    # 本地兜底：知识库文件夹缺失或物理文件不可读（ACL）时，回退到「审核依据」本地副本。
-    # 知识库原文优先，仅填充空键，不覆盖已读到的知识库文本。
+    basis_diag = {}
+    try:
+        basis = load_review_basis(db, document_language="both")
+    except Exception as exc:
+        print(f"[审核] 审核依据统一取数失败，回退旧路径: {exc}")
+        basis = {}
+
+    for role, entry in (basis or {}).items():
+        spec_key = ROLE_TO_SPEC_KEY.get(role, role)
+        spec_texts[spec_key] = entry.text or ""
+        basis_diag[spec_key] = {
+            "source": entry.source,
+            "origin": entry.origin,
+            "chars": len(entry.text or ""),
+        }
+
+    # 旧键兜底：知识库/seed 都没取到时，用 writing_standards_fallback 填空白键。
     try:
         from app.review_engine.writing_standards_fallback import load_fallback_spec_texts
         fallback_texts = load_fallback_spec_texts()
     except Exception as exc:
         print(f"[审核] 加载本地规范兜底目录失败: {exc}")
         fallback_texts = {}
-    for spec_key, fallback_text in fallback_texts.items():
-        if not spec_texts.get(spec_key) and fallback_text:
-            print(f"[审核] 规范基线 {spec_key} 知识库为空，启用本地兜底副本（{len(fallback_text)} 字符）")
-            spec_texts[spec_key] = fallback_text
+
+    fallback_spec_key_map = {
+        "cn_style": "cn_style",
+        "en_style": "en_style",
+        "common_errors": "common_errors",
+        "human_review_kb": "human_review_kb",
+    }
+    for fb_key, spec_key in fallback_spec_key_map.items():
+        if not spec_texts.get(spec_key) and fallback_texts.get(fb_key):
+            spec_texts[spec_key] = fallback_texts[fb_key]
+            basis_diag.setdefault(spec_key, {})
+            basis_diag[spec_key].update({
+                "source": "local_fallback",
+                "origin": "writing_standards_fallback",
+                "chars": len(fallback_texts[fb_key]),
+            })
+            print(f"[审核] 规范基线 {spec_key} 知识库为空，启用本地兜底副本（{len(fallback_texts[fb_key])} 字符）")
+
+    print(f"[审核] 审核依据取数完成: {json.dumps(basis_diag, ensure_ascii=False)}")
     return spec_texts
 
 
@@ -6601,6 +6632,22 @@ def _build_ai_review_basis_sections(spec_texts, document_language, document_name
             "tags": ["checklist", "release"],
             "is_checklist": True,
         })
+    # 技术文档审核规则库：知识库「技术文档审核规则库」目录的规则条目。
+    # 2026-12-03 起纳入——此前该目录的知识文件完全不进 prompt。
+    if spec_texts.get("rule_library"):
+        parts.append({
+            "label": "技术文档审核规则库",
+            "text": "【技术文档审核规则库】\n" + spec_texts["rule_library"][:1600],
+            "priority": 4,
+            "language": "both",
+            "basis_type": "rule_library",
+            "tags": ["rule-library"],
+        })
+    # 句式清单：**不进 prompt**。
+    # 该目录内容是具体句子的历史范例（"用户反馈修正 - 试剂反复冻融 4 次稳定" 等），
+    # 灌入 prompt 会诱导模型照搬历史样例臆造当前文档问题——
+    # 这正是 human_review_fewshot 实测稳定 −3 条的机制。
+    # 仅在取数层保留可查（knowledge_basis.load_review_basis 可取到），不进 prompt。
     parts.extend(_load_cyy_human_review_basis_sections())
     # 人工审核判定硬约束：来自《2026历史人工审核意见知识库》的免报清单+判定流程+证据要求。
     # 断言型意见必须满足证据要求才能出报告——术语一致性润色建议型误报的对症约束。

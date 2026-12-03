@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float, Text
 from sqlalchemy import UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.database import Base
@@ -33,7 +33,12 @@ class KnowledgeFile(Base):
     created_by = Column(Integer)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    
+
+    # 正文快照：上传/编辑时从文件抽取的纯文本。
+    # runtime 知识目录（~/.smart-doc-platform/knowledge）在部分机器上文件级 ACL 拒绝读取，
+    # 物理文件不可读时审核模块仍能通过本列拿到内容（见 review_engine/knowledge_basis.py）。
+    content = Column(Text, nullable=True)
+
     folder = relationship("Folder", back_populates="files")
 
 

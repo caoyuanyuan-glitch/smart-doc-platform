@@ -149,6 +149,17 @@ def _ensure_legacy_sqlite_columns():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN batch_id VARCHAR DEFAULT ''"))
 
+    # 知识文件正文快照：runtime 知识目录文件级 ACL 可能拒绝读取，
+    # 正文入库后审核模块不依赖物理文件即可取到依据。
+    try:
+        knowledge_file_columns = {col['name'] for col in inspector.get_columns('knowledge_files')}
+    except Exception:
+        knowledge_file_columns = set()
+
+    if knowledge_file_columns and 'content' not in knowledge_file_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE knowledge_files ADD COLUMN content TEXT"))
+
     if translation_doc_columns and 'source_word_count' not in translation_doc_columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN source_word_count INTEGER DEFAULT 0"))
