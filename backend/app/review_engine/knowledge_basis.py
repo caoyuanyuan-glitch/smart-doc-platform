@@ -504,10 +504,10 @@ _ROLE_TEXT_PROCESSORS = {
 }
 
 
-def _process_role_text(role: str, text: str, limit: int) -> str:
+def _process_role_text(role: str, text: str, limit: int, apply_budget: bool = True) -> str:
     processor = _ROLE_TEXT_PROCESSORS.get(role)
     if processor is None:
-        return _truncate_by_structure(text, limit)
+        return _truncate_by_structure(text, limit) if apply_budget else text
     return processor(text, limit)
 
 
@@ -516,6 +516,7 @@ def load_role_basis(
     db_files: list[dict],
     document_language: str = "both",
     limit: int = 0,
+    apply_budget: bool = True,
 ) -> BasisEntry:
     """取一份指定角色的依据文本（DB 正文 → DB 文件 → seed → 本地兜底）。
 
@@ -523,6 +524,9 @@ def load_role_basis(
 
     预算按**文件**分配：角色总预算平分给各文件（单文件再按自己的上限封顶），
     避免第一个文件吃掉全部预算、后面的文件完全进不来。
+
+    apply_budget=False 时返回**未截断的完整原文**——供需要解析全文的场景
+    （如从知识库抽取替换词库/免报清单/判定规则）使用。
     """
     limit = limit or DEFAULT_ROLE_LIMITS.get(role, 2000)
     want_language = "cn" if role == ROLE_STYLE_GUIDE_CN else ("en" if role == ROLE_STYLE_GUIDE_EN else "")
@@ -536,7 +540,11 @@ def load_role_basis(
 
     entry = _resolve_single(candidates, want_language or document_language, role)
     if entry.is_available:
-        entry.text = _apply_role_budget(role, entry, limit)
+        if apply_budget:
+            entry.text = _apply_role_budget(role, entry, limit)
+        else:
+            # 完整原文模式：只做角色化加工（条目化），**不截断**
+            entry.text = _process_role_text(role, entry.text, limit, apply_budget=False)
         entry.limit = limit
         entry.role = role
         return entry
@@ -733,17 +741,22 @@ def load_review_basis(
     document_language: str = "both",
     document_name: str = "",
     roles: Iterable[str] | None = None,
+    apply_budget: bool = True,
 ) -> dict[str, BasisEntry]:
     """加载全部审核依据（按角色）。
 
     返回 {role: BasisEntry}。未命中的角色也会出现在结果里（text 为空），
     便于调用方区分"没有"与"没取到"。
+
+    apply_budget=False → 返回未截断的完整原文（供需要解析全文的场景）。
     """
     wanted = list(roles) if roles else list(DEFAULT_ROLES)
     db_files = collect_knowledge_files(db)
     result: dict[str, BasisEntry] = {}
     for role in wanted:
-        result[role] = load_role_basis(role, db_files, document_language=document_language)
+        result[role] = load_role_basis(
+            role, db_files, document_language=document_language, apply_budget=apply_budget
+        )
     return result
 
 

@@ -3452,6 +3452,36 @@ def _find_pdf_fixed_phrase_issues(content, seen_issue_keys):
     return issues
 
 
+def find_fixed_phrase_spans(content, words=None):
+    """找出固定短语表已覆盖的**错词位置**。
+
+    返回 {错词小写: [(start, end), ...]}。
+
+    用途：知识库错词通道（`knowledge_typo_rules`）需要避开平台已报过的
+    位置，避免同一处缺陷被两条规则各报一次（实测 `waster container`
+    会被 SPELL-PHRASE 检出，知识库层再报一次就是重复上报）。
+
+    `words` 为 None 时返回全部固定短语命中的错词位置；传入具体词列表时
+    只返回这些词的命中位置（省去无用扫描）。
+    """
+    result: dict[str, list[tuple[int, int]]] = {}
+    wanted = {str(w).lower() for w in words} if words else None
+    for pattern, _correct in _PDF_FIXED_PHRASE_MISSPELLINGS:
+        for match in pattern.finditer(content or ''):
+            token = match.group(0)
+            # 取短语里第一个「像单词」的片段作为错词定位（waster container → waster）
+            hit_word = None
+            for piece in re.findall(r"[A-Za-z][A-Za-z\-']+", token):
+                if wanted is None or piece.lower() in wanted:
+                    hit_word = piece
+                    break
+            if not hit_word:
+                continue
+            key = hit_word.lower()
+            result.setdefault(key, []).append((match.start(), match.end()))
+    return result
+
+
 def add_runtime_whitelist_terms(terms):
     added = []
     with _WHITELIST_LOCK:

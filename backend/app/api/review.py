@@ -6649,6 +6649,57 @@ def _build_ai_review_basis_sections(spec_texts, document_language, document_name
     # 这正是 human_review_fewshot 实测稳定 −3 条的机制。
     # 仅在取数层保留可查（knowledge_basis.load_review_basis 可取到），不进 prompt。
     parts.extend(_load_cyy_human_review_basis_sections())
+    # 知识库驱动的人工裁定资产（2026-12-03）：从「审核依据汇总」正文解析而来，
+    # 随知识库内容自动更新。三段分别对应「不得报的」「该怎么判的」「统一写法」。
+    try:
+        from app.review_engine.knowledge_rules import (
+            render_exemption_section,
+            render_rules_section,
+            render_term_pairs_section,
+            render_typo_section,
+        )
+        exemption_text = render_exemption_section()
+        if exemption_text:
+            parts.append({
+                "label": "人工已裁定不需改的情形",
+                "text": exemption_text,
+                "priority": 7,
+                "language": "both",
+                "basis_type": "kb_exemptions",
+                "tags": ["false-positive-guard", "precedent", "knowledge-driven"],
+            })
+        rules_text = render_rules_section()
+        if rules_text:
+            parts.append({
+                "label": "人工审核判定规则清单",
+                "text": rules_text,
+                "priority": 6,
+                "language": "both",
+                "basis_type": "kb_rules",
+                "tags": ["rule-library", "knowledge-driven"],
+            })
+        typo_text = render_typo_section()
+        if typo_text:
+            parts.append({
+                "label": "已溯源错词对照",
+                "text": typo_text,
+                "priority": 5,
+                "language": "both",
+                "basis_type": "kb_typos",
+                "tags": ["typo", "knowledge-driven"],
+            })
+        term_text = render_term_pairs_section()
+        if term_text:
+            parts.append({
+                "label": "术语统一对照",
+                "text": term_text,
+                "priority": 4,
+                "language": "both",
+                "basis_type": "kb_term_pairs",
+                "tags": ["term", "knowledge-driven"],
+            })
+    except Exception as exc:
+        print(f"[审核] 知识库裁定资产注入失败: {exc}")
     # 人工审核判定硬约束：来自《2026历史人工审核意见知识库》的免报清单+判定流程+证据要求。
     # 断言型意见必须满足证据要求才能出报告——术语一致性润色建议型误报的对症约束。
     kb_text = spec_texts.get("human_review_kb") or ""
@@ -13750,7 +13801,7 @@ def dedupe_issues_by_original(issues):
     return list(seen)
 
 
-def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str = ""):
+def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str = "", document_language: str = "cn"):
     issues = []
 
     try:
@@ -13799,6 +13850,19 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
         issues.extend(check_cn_typos(content))
     except Exception as e:
         print(f"[审核] 中文错别字规则执行失败: {e}")
+
+    try:
+        # 知识库替换对照词库（带划词证据）：覆盖平台硬编码词典检不出的
+        # 已溯源错词。判定依赖文档内形态与溯源文档绑定，
+        # 见 knowledge_typo_rules 模块说明。
+        from app.review_engine.knowledge_typo_rules import check_knowledge_typos
+        issues.extend(check_knowledge_typos(
+            content,
+            document_language=document_language,
+            doc_id=str(doc_id or ""),
+        ))
+    except Exception as e:
+        print(f"[审核] 知识库错词规则执行失败: {e}")
 
     try:
         # 传入 doc_id：学到的替换对绑定来源文档，跨文档套用会把一篇的
@@ -14076,6 +14140,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             pdf_page_metadata["content_truncation"] = content_truncation
         pdf_suspicious_pages = _collect_pdf_suspicious_pages(pdf_page_metadata)
         document_language = detect_language(content)
+        # 知识库资产同步（动态更新）：知识库内容变了则重新注入运行时
+        # （免报词入拼写白名单等），内部按指纹判断，内容未变则零开销。
+        try:
+            from app.review_engine.knowledge_sync import sync_knowledge_assets
+            sync_knowledge_assets(db)
+        except Exception as exc:
+            print(f"[审核] 知识库资产同步失败: {exc}")
         from app.review_engine.document_model import build_document_model
         from app.review_engine.pairing import resolve_input_pairing
         from app.review_engine.profile import build_document_profile
@@ -14218,7 +14289,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
 
                     try:
                         supplemental_issues = _run_reference_and_term_consistency_audit(
-                            db, content, doc_id=str(getattr(document, "filename", "") or "")
+                            db, content,
+                            doc_id=str(getattr(document, "filename", "") or ""),
+                            document_language=document_language,
                         )
                         print(f"[审核] 引用/术语规则发现问题: {len(supplemental_issues)}个")
                         rule_issues.extend(supplemental_issues)
@@ -14502,7 +14575,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if engine_mode == "ai" and not snippet_review and document.file_type != 'xlsx':
                 try:
                     ai_supplemental_issues = _run_reference_and_term_consistency_audit(
-                        db, content, doc_id=str(getattr(document, "filename", "") or "")
+                        db, content,
+                        doc_id=str(getattr(document, "filename", "") or ""),
+                        document_language=document_language,
                     )
                     print(f"[审核] AI模式补充确定性审计发现问题: {len(ai_supplemental_issues)}个")
                     for _dbg in ai_supplemental_issues[:10]:
