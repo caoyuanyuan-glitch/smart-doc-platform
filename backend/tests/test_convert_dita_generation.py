@@ -14,6 +14,11 @@ from app.api.convert import (  # noqa: E402
     _content_to_dita_xml,
     _infer_docx_heading_level,
     _extract_template_frontmatter_subset,
+    _parse_special_requirements,
+    _template_reuse_options,
+    _drop_reused_source_sections,
+    _template_topic_title,
+    _keep_reused_template_file,
     _docx_to_markdown,
     _docx_numbered_run_continues,
     _docx_table_to_markdown,
@@ -50,9 +55,17 @@ from app.api.convert import (  # noqa: E402
     _is_cover_topic_xml,
     _patch_template_cover_fields,
     _patch_template_about_product,
+    _english_ime_display_title,
+    _patch_english_topic_titles,
+    _patch_english_map_titles,
+    _apply_english_ime_titles,
     _is_frontmatter_title,
+    _is_appendix_section_title,
+    _english_sentence_style_title,
     _transpose_version_column_table,
     _apply_dita_image_page_widths,
+    _docx_cover_text_blob,
+    _is_page_furniture_line,
     _apply_dita_placed_image_sizes,
     _apply_dita_overflow_image_widths,
     _idml_frame_size_mm,
@@ -68,6 +81,7 @@ from app.api.convert import (  # noqa: E402
     _wrap_noteish_top_level_lists,
     _wrap_operation_precaution_paragraphs,
     _apply_dita_inline_icon_widths,
+    _cap_dita_inline_icon_widths,
     _pair_adjacent_dita_figures,
     _idml_index_marker,
     _build_xref_map,
@@ -645,6 +659,78 @@ class ContentGenerationTest(unittest.TestCase):
         )
         self.assertIn('<fig><title>PCR BC Primer-96 layout</title><image href="image/docx_image_001.png"></image></fig>', xml)
         self.assertNotIn('Figure 7', xml)
+
+    def test_bold_figure_number_placeholder_still_drops_prefix(self):
+        xml = _content_to_dita_xml(
+            "Powering on",
+            "Figure [[B]]3[[/B]] User Login Screen\n![docx_image_023.jpeg](image/docx_image_023.jpeg)",
+            "concept",
+            "DTO041012",
+            "en-US",
+            topic_kind="concept",
+        )
+        self.assertIn('<fig><title>User Login Screen</title><image href="image/docx_image_023.jpeg"></image></fig>', xml)
+        self.assertNotIn("Figure 3", xml)
+        self.assertNotIn("<p>Figure", xml)
+
+    def test_blank_page_and_dropped_running_header_are_omitted(self):
+        xml = _content_to_dita_xml(
+            "Manufacturer information",
+            "- - - This Page Intentionally Left Blank - - -\n\n[[B]]Hazardous Substances Table[[/B]] [[B]]Manual[[/B]]\n\nManufacturer body.",
+            "concept",
+            "CTO041017",
+            "en-US",
+            topic_kind="chapter",
+        )
+        self.assertNotIn("Intentionally Left Blank", xml)
+        self.assertNotIn("Hazardous Substances Table", xml)
+        self.assertIn("Manufacturer body.", xml)
+
+    def test_manufacturer_information_manual_header_is_omitted(self):
+        self.assertTrue(_is_page_furniture_line("Manufacturer Information Manual"))
+        self.assertTrue(_is_page_furniture_line("Manual"))
+        self.assertFalse(_is_page_furniture_line("Product Manual"))
+        self.assertFalse(_is_page_furniture_line("User Manual"))
+        self.assertFalse(_is_page_furniture_line("Hazardous Substances Table"))
+        self.assertTrue(_is_page_furniture_line("Hazardous Substances Table Manual"))
+        xml = _content_to_dita_xml(
+            "Technical specifications",
+            "Manufacturer Information Manual\n\nRated power 550 W.",
+            "concept",
+            "CTO041018",
+            "en-US",
+            topic_kind="chapter",
+        )
+        self.assertNotIn("Manufacturer Information Manual", xml)
+        self.assertIn("Rated power 550 W.", xml)
+
+    def test_hazardous_substances_section_is_dropped_from_docx(self):
+        import tempfile
+        from docx import Document
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "manual.docx")
+            doc = Document()
+            doc.add_paragraph("Manufacturer Information", style="Heading 2")
+            table = doc.add_table(rows=1, cols=2)
+            table.cell(0, 0).text = "Manufacturer"
+            table.cell(0, 1).text = "Shenzhen MGI Biological Electronic Technology Co., Ltd."
+            doc.add_paragraph("Hazardous Substances Table", style="Heading 2")
+            hz = doc.add_table(rows=2, cols=2)
+            hz.cell(0, 0).text = "Part"
+            hz.cell(0, 1).text = "Lead (Pb)"
+            hz.cell(1, 0).text = "Server"
+            hz.cell(1, 1).text = "X"
+            doc.add_paragraph("Index", style="Heading 2")
+            doc.save(path)
+            markdown = _docx_to_markdown(path)
+        self.assertIn("Manufacturer Information", markdown)
+        self.assertIn("Shenzhen MGI Biological Electronic Technology Co., Ltd.", markdown)
+        self.assertNotIn("Hazardous Substances Table", markdown)
+        self.assertNotIn("Lead (Pb)", markdown)
+        sections = _postprocess_section_tree(_parse_md_sections(markdown))
+        titles = [section["title"] for section in sections]
+        self.assertNotIn("Hazardous Substances Table", titles)
 
     def test_figure_caption_written_before_image_binds_to_following_image(self):
         xml = _content_to_dita_xml(
@@ -1459,6 +1545,77 @@ class SectionPostprocessTest(unittest.TestCase):
         self.assertFalse(sections[0].get("is_appendix"))
         self.assertEqual([child["title"] for child in sections[0]["sections"]], ["Notes"])
 
+    def test_operation_stays_sibling_of_product_overview(self):
+        markdown = (
+            "# Product Overview\n\n"
+            "Overview body.\n\n"
+            "### Product Functions\n\n"
+            "Functions.\n\n"
+            "# Operation\n\n"
+            "### Powering On\n\n"
+            "Turn on.\n\n"
+            "## Technical Specifications\n\n"
+            "Specs.\n\n"
+            "## Manufacturer Information\n\n"
+            "MGI.\n\n"
+            "## Hazardous Substances Table\n\n"
+            "Pb.\n\n"
+            "## Index\n\n"
+            "### E\n\n"
+            "Ethernet 12\n"
+        )
+        sections = _postprocess_section_tree(_reshape_docx_sections(_parse_md_sections(markdown)))
+        titles = [sec["title"] for sec in sections]
+        self.assertEqual(
+            titles,
+            [
+                "Product Overview",
+                "Operation",
+                "Technical Specifications",
+                "Manufacturer Information",
+                "Index",
+            ],
+        )
+        self.assertEqual(
+            [child["title"] for child in sections[0]["sections"]],
+            ["Product Functions"],
+        )
+        self.assertEqual(
+            [child["title"] for child in sections[1]["sections"]],
+            ["Powering On"],
+        )
+        self.assertTrue(sections[2].get("is_appendix"))
+        self.assertTrue(sections[3].get("is_appendix"))
+        self.assertEqual(sections[4].get("sections") or [], [])
+
+    def test_english_sentence_style_title_keeps_product_names(self):
+        self.assertEqual(
+            _english_sentence_style_title("Product Overview", "en-US"),
+            "Product overview",
+        )
+        self.assertEqual(
+            _english_sentence_style_title("Technical Specifications", "en-US"),
+            "Technical specifications",
+        )
+        self.assertEqual(
+            _english_sentence_style_title("Scenario 1: BioXpert Standalone", "en-US"),
+            "Scenario 1: BioXpert standalone",
+        )
+        self.assertEqual(
+            _english_sentence_style_title("Model/Agent Overview", "en-US"),
+            "Model/agent overview",
+        )
+        self.assertEqual(
+            _english_sentence_style_title("(Optional) Powering Off", "en-US"),
+            "(Optional) powering off",
+        )
+        self.assertEqual(_english_sentence_style_title("产品概述", "zh-CN"), "产品概述")
+
+    def test_manufacturer_is_appendix_not_frontmatter(self):
+        self.assertTrue(_is_appendix_section_title("Manufacturer Information"))
+        self.assertTrue(_is_appendix_section_title("Technical Specifications"))
+        self.assertFalse(_is_frontmatter_title("Manufacturer Information"))
+
 
 class BookmapTreeTest(unittest.TestCase):
     def test_nested_topics_keep_filenames_and_templates(self):
@@ -1541,14 +1698,15 @@ class BookmapTreeTest(unittest.TestCase):
         output = "\n".join(lines)
 
         self.assertEqual(output.count('navtitle="About the user manual"'), 1)
-        self.assertEqual(output.count('navtitle="Manufacturer information"'), 1)
         self.assertEqual(output.count('navtitle="Revision history"'), 1)
         cover_block = re.search(r'<frontmatter[\s\S]*?</frontmatter>', output)
         self.assertIsNotNone(cover_block)
         frontmatter_xml = cover_block.group(0)
         self.assertIn('navtitle="About the user manual"', frontmatter_xml)
-        self.assertIn('navtitle="Manufacturer information"', frontmatter_xml)
         self.assertIn('navtitle="Revision history"', frontmatter_xml)
+        self.assertNotIn('navtitle="Manufacturer information"', frontmatter_xml)
+        self.assertIn('<appendix navtitle="Manufacturer information"', output)
+        self.assertIn('<chapter navtitle="Product overview"', output)
 
     def test_each_appendix_emits_independent_container_and_chapter_topic(self):
         processed = _postprocess_section_tree([
@@ -1667,6 +1825,64 @@ class TemplateSubsetTest(unittest.TestCase):
         self.assertNotIn("about.dita", rewritten)
         self.assertIn("CTO041001.dita", used_files)
         self.assertTrue(_is_frontmatter_title("关于指南"))
+
+    def test_frontmatter_subset_keeps_version_history_when_requested(self):
+        xml = '''<frontmatter navtitle="Preface">
+  <topicref navtitle="Cover" href="cover.dita"/>
+  <topicref navtitle="About the guide" href="about.dita"/>
+  <topicref navtitle="Revision history" href="revision.dita"/>
+  <booklists><toc/></booklists>
+</frontmatter>'''
+        subset = _extract_template_frontmatter_subset(xml, keep_version_history=True)
+        self.assertIn('href="cover.dita"', subset)
+        self.assertIn('href="about.dita"', subset)
+        self.assertIn('href="revision.dita"', subset)
+        self.assertIn("<booklists><toc/></booklists>", subset)
+
+    def test_parse_special_requirements_reuses_template_frontmatter(self):
+        parsed = _parse_special_requirements("直接复用参考包的扉页")
+        self.assertTrue(parsed["reuse_about"])
+        self.assertTrue(parsed["reuse_revision_history"])
+        self.assertTrue(parsed["reuse_safety"])
+        self.assertEqual(_template_reuse_options(parsed), {"about", "revision", "safety"})
+
+    def test_rewrite_frontmatter_keeps_template_about_when_reused(self):
+        xml = (
+            '<frontmatter>'
+            '<topicref navtitle="Cover" href="cover.dita" keys="OLDCOVER"/>'
+            '<topicref navtitle="About the guide" href="about.dita" keys="OLDABOUT" cms:title="About the guide"/>'
+            '<booklists><toc/></booklists>'
+            '</frontmatter>'
+        )
+        topics = [
+            {"title": "About This Manual", "filename": "CTO041001.dita", "id": "CTO041001", "topic_kind": "chapter", "level": 1},
+            {"title": "Revision History", "filename": "DTO041002.dita", "id": "DTO041002", "topic_kind": "concept", "level": 2},
+        ]
+        rewritten, used_files = _rewrite_template_frontmatter(xml, topics, {"about", "revision"})
+        self.assertIn('href="about.dita"', rewritten)
+        self.assertIn('navtitle="About the instructions for use"', rewritten)
+        self.assertIn('cms:title="About the instructions for use"', rewritten)
+        self.assertNotIn("CTO041001.dita", rewritten)
+        self.assertNotIn("DTO041002.dita", rewritten)
+        self.assertEqual("About the guide", _template_topic_title('<concept cms:title="About the guide"><title>About the guide</title></concept>'))
+
+    def test_drop_reused_source_sections_skips_about_revision_and_safety_tree(self):
+        sections = [
+            {"title": "About This Manual", "level": 2, "content": "source about"},
+            {"title": "Revision History", "level": 2, "content": "source revision"},
+            {"title": "Safety", "level": 1, "content": "source safety"},
+            {"title": "General safety", "level": 2, "content": "child"},
+            {"title": "Introduction", "level": 1, "content": "keep"},
+        ]
+        kept = _drop_reused_source_sections(sections, {"about", "revision", "safety"})
+        self.assertEqual([section["title"] for section in kept], ["Introduction"])
+
+    def test_keep_reused_template_file_skips_cover_and_keeps_about(self):
+        about = '<topic cms:title="About the guide"><title>About the guide</title></topic>'
+        cover = '<concept outputclass="cover" cms:imesofttype="sCoverTopic"><title>Cover</title></concept>'
+        self.assertTrue(_keep_reused_template_file("DTO020647.dita", about, {"about"}))
+        self.assertFalse(_keep_reused_template_file("CTT020646.dita", cover, {"about"}))
+        self.assertTrue(_keep_reused_template_file("DTO020650.dita", "<topic/>", {"safety"}, {"DTO020650.dita"}))
 
 
 class CoverFieldPatchTest(unittest.TestCase):
@@ -1870,6 +2086,176 @@ class CoverFieldPatchTest(unittest.TestCase):
         self.assertIn("©2026青岛华大智造科技有限责任公司 版权所有。", patched)
         self.assertNotIn("©2024-2026", patched)
 
+    def test_extracts_product_manual_cover_fields(self):
+        blob = (
+            "αCube BioXpert\n"
+            "Ver. 1.0\n"
+            "This manual applies to the αCube BioXpert Bioinformatics AI Inference Appliance "
+            "(hereinafter referred to as the device). Manual version 1.0.\n"
+            "No. H-020-001284-00\n"
+            "Product Manual\n"
+            "Shenzhen MGI Biological Electronic Technology Co., Ltd.\n"
+        )
+        fields = _extract_cover_fields(
+            "alphaCube_BioXpert_Product_Manual_EN.docx",
+            blob,
+            "en-US",
+        )
+        self.assertEqual(fields["part_no"], "H-020-001284-00")
+        self.assertEqual(fields["manual_name"], "Product Manual")
+        self.assertEqual(
+            fields["product_name"],
+            "αCube BioXpert Bioinformatics AI Inference Appliance",
+        )
+        self.assertEqual(fields["version"], "1.0")
+        self.assertEqual(fields["product_model"], "αCube BioXpert")
+        self.assertEqual(
+            fields["company"],
+            "Shenzhen MGI Biological Electronic Technology Co., Ltd.",
+        )
+
+    def test_patches_cover_company_outputclass(self):
+        xml = (
+            '<concept cms:imesofttype="sCoverTopic">'
+            '<p outputclass="company">Wuhan MGI Tech Co., Ltd.</p>'
+            "</concept>"
+        )
+        patched = _patch_template_cover_fields(xml, {
+            "company": "Shenzhen MGI Biological Electronic Technology Co., Ltd.",
+        })
+        self.assertIn(
+            '<p outputclass="company">Shenzhen MGI Biological Electronic Technology Co., Ltd.</p>',
+            patched,
+        )
+        self.assertNotIn("Wuhan MGI Tech Co., Ltd.", patched)
+
+    def test_patches_about_guide_title_and_company(self):
+        xml = (
+            '<concept cms:title="关于说明书">'
+            "<title>About the guide</title>"
+            "<p>Wuhan MGI Tech Co., Ltd. wrote this guide.</p>"
+            "</concept>"
+        )
+        patched = _patch_template_about_product(xml, {
+            "company": "Shenzhen MGI Biological Electronic Technology Co., Ltd.",
+        })
+        self.assertIn("<title>About the instructions for use</title>", patched)
+        self.assertIn('cms:title="About the instructions for use"', patched)
+        self.assertIn("Shenzhen MGI Biological Electronic Technology Co., Ltd.", patched)
+        self.assertNotIn("Wuhan MGI Tech Co., Ltd.", patched)
+        self.assertNotIn("About the guide", patched)
+
+    def test_docx_cover_text_blob_reads_textboxes(self):
+        import tempfile
+        from docx import Document
+        from docx.oxml import OxmlElement
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "cover.docx")
+            doc = Document()
+            doc.add_paragraph("Product Manual")
+            txbx = OxmlElement("w:txbxContent")
+            para = OxmlElement("w:p")
+            run = OxmlElement("w:r")
+            text = OxmlElement("w:t")
+            text.text = "No. H-020-001284-00"
+            run.append(text)
+            para.append(run)
+            txbx.append(para)
+            doc.element.body.append(txbx)
+            doc.save(path)
+            blob = _docx_cover_text_blob(path)
+        self.assertIn("Product Manual", blob)
+        self.assertIn("No. H-020-001284-00", blob)
+
+
+class EnglishImeTitleTest(unittest.TestCase):
+    def test_maps_chinese_and_template_titles(self):
+        self.assertEqual(_english_ime_display_title("通用安全"), "General safety")
+        self.assertEqual(_english_ime_display_title("配件安全"), "Components safety")
+        self.assertEqual(_english_ime_display_title("Component safety"), "Components safety")
+        self.assertEqual(_english_ime_display_title("封面_EN-RUO"), "Cover")
+        self.assertEqual(_english_ime_display_title("Cover_EN-RUO"), "Cover")
+        self.assertEqual(_english_ime_display_title("Guide"), "System guide")
+        self.assertEqual(
+            _english_ime_display_title("Conventions used in this manual"),
+            "Conventions used in this guide",
+        )
+        self.assertEqual(
+            _english_ime_display_title("General safety", "通用安全"),
+            "General safety",
+        )
+
+    def test_syncs_topic_cms_title_to_english_visible_title(self):
+        xml = (
+            '<topic cms:title="通用安全">'
+            "<title>General safety</title>"
+            "<body><p>Keep the reused safety body.</p></body>"
+            "</topic>"
+        )
+        patched = _patch_english_topic_titles(xml)
+        self.assertIn("<title>General safety</title>", patched)
+        self.assertIn('cms:title="General safety"', patched)
+        self.assertNotIn("通用安全", patched)
+
+    def test_rewrites_component_and_guide_titles(self):
+        xml = (
+            '<topic cms:title="配件安全">'
+            "<title>Component safety</title>"
+            "</topic>"
+        )
+        patched = _patch_english_topic_titles(xml)
+        self.assertIn("<title>Components safety</title>", patched)
+        self.assertIn('cms:title="Components safety"', patched)
+
+        guide = (
+            '<topic cms:title="说明书">'
+            "<title>Guide</title>"
+            "</topic>"
+        )
+        patched_guide = _patch_english_topic_titles(guide)
+        self.assertIn("<title>System guide</title>", patched_guide)
+        self.assertIn('cms:title="System guide"', patched_guide)
+
+    def test_rewrites_ditamap_nav_and_cms_titles(self):
+        xml = (
+            '<topicref navtitle="Cover_EN-RUO" href="CTT020646.dita" cms:title="封面_EN-RUO"/>'
+            '<topicref navtitle="Component safety" href="DTO020653.dita" cms:title="配件安全"/>'
+            '<topicref navtitle="Guide" href="DTO020658.dita" cms:title="说明书"/>'
+        )
+        patched = _patch_english_map_titles(xml)
+        self.assertIn('navtitle="Cover"', patched)
+        self.assertIn('cms:title="Cover"', patched)
+        self.assertIn('navtitle="Components safety"', patched)
+        self.assertIn('cms:title="Components safety"', patched)
+        self.assertIn('navtitle="System guide"', patched)
+        self.assertIn('cms:title="System guide"', patched)
+        self.assertNotIn("封面", patched)
+        self.assertNotIn("配件安全", patched)
+
+    def test_skips_non_english_language(self):
+        xml = '<topic cms:title="通用安全"><title>General safety</title></topic>'
+        self.assertEqual(_patch_english_topic_titles(xml, "zh-CN"), xml)
+
+    def test_apply_english_ime_titles_updates_files(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            topic_path = Path(tmpdir) / "DTO020650.dita"
+            map_path = Path(tmpdir) / "book.ditamap"
+            topic_path.write_text(
+                '<topic cms:title="通用安全"><title>General safety</title></topic>',
+                encoding="utf-8",
+            )
+            map_path.write_text(
+                '<topicref navtitle="Cover_EN-RUO" cms:title="封面_EN-RUO"/>',
+                encoding="utf-8",
+            )
+            updated = _apply_english_ime_titles(tmpdir, "en-US")
+            self.assertEqual(updated, 2)
+            self.assertIn('cms:title="General safety"', topic_path.read_text(encoding="utf-8"))
+            self.assertIn('navtitle="Cover"', map_path.read_text(encoding="utf-8"))
+
 
 class DocxTableMarkdownTest(unittest.TestCase):
     def test_repeated_merged_cell_values_are_collapsed(self):
@@ -2041,6 +2427,113 @@ class DocxTableMarkdownTest(unittest.TestCase):
         )
         self.assertNotIn("<thead>", xml)
         self.assertIn("Manufacturer", xml)
+
+    def _set_cell_fill(self, cell, fill):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        tc_pr = cell._tc.get_or_add_tcPr()
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:fill"), fill)
+        tc_pr.append(shd)
+
+    def test_header_column_same_fill_as_header_row_emits_rowheader(self):
+        table = self._real_table(
+            2,
+            3,
+            {
+                (0, 0): "",
+                (0, 1): "Atlas 32G Standard",
+                (0, 2): "Atlas 64G High-End",
+                (1, 0): "Hardware Configuration",
+                (1, 1): "CPU x 4",
+                (1, 2): "CPU x 4",
+            },
+        )
+        self._set_cell_fill(table.cell(0, 1), "A7A9AC")
+        self._set_cell_fill(table.cell(0, 2), "A7A9AC")
+        self._set_cell_fill(table.cell(1, 0), "A7A9AC")
+        self._set_cell_fill(table.cell(1, 1), "EBEBEC")
+        self._set_cell_fill(table.cell(1, 2), "EBEBEC")
+        lines = _docx_table_to_markdown(table)
+        self.assertIn("[[ROWHEADER:firstcol]]", lines)
+        xml = _content_to_dita_xml(
+            "Configuration requirements",
+            "\n".join(lines),
+            "concept",
+            "DTO041006",
+            "en-US",
+            topic_kind="concept",
+        )
+        self.assertIn('rowheader="firstcol"', xml)
+
+    def test_rowheader_first_column_keeps_header_row_fill(self):
+        table = self._real_table(
+            2,
+            3,
+            {
+                (0, 0): "",
+                (0, 1): "Atlas 32G Standard",
+                (0, 2): "Atlas 64G High-End",
+                (1, 0): "Hardware Configuration",
+                (1, 1): "CPU x 4",
+                (1, 2): "CPU x 4",
+            },
+        )
+        self._set_cell_fill(table.cell(0, 1), "A7A9AC")
+        self._set_cell_fill(table.cell(0, 2), "A7A9AC")
+        self._set_cell_fill(table.cell(1, 0), "A7A9AC")
+        lines = _docx_table_to_markdown(table)
+        xml = _content_to_dita_xml(
+            "Configuration requirements",
+            "\n".join(lines),
+            "concept",
+            "DTO041006",
+            "en-US",
+            topic_kind="concept",
+        )
+        self.assertIn('rowheader="firstcol"', xml)
+        self.assertIn('vf:bgcolor="#A7A9AC"><p>Hardware Configuration</p>', xml)
+        self.assertIn('vf:bgcolor="#A7A9AC"><p>Atlas 32G Standard</p>', xml)
+        self.assertNotIn('vf:bgcolor="#C0C0C0"', xml)
+
+    def test_data_colored_first_column_does_not_emit_rowheader(self):
+        table = self._real_table(
+            2,
+            2,
+            {
+                (0, 0): "Item",
+                (0, 1): "Description",
+                (1, 0): "Rated Power",
+                (1, 1): "5.2 kW",
+            },
+        )
+        self._set_cell_fill(table.cell(0, 0), "A7A9AC")
+        self._set_cell_fill(table.cell(0, 1), "A7A9AC")
+        self._set_cell_fill(table.cell(1, 0), "EBEBEC")
+        self._set_cell_fill(table.cell(1, 1), "EBEBEC")
+        lines = _docx_table_to_markdown(table)
+        self.assertNotIn("[[ROWHEADER:firstcol]]", lines)
+
+    def test_light_grey_body_fill_is_not_emitted(self):
+        table = self._real_table(
+            2,
+            2,
+            {
+                (0, 0): "Item",
+                (0, 1): "Description",
+                (1, 0): "Rated Power",
+                (1, 1): "5.2 kW",
+            },
+        )
+        self._set_cell_fill(table.cell(0, 0), "A7A9AC")
+        self._set_cell_fill(table.cell(0, 1), "A7A9AC")
+        self._set_cell_fill(table.cell(1, 0), "EBEBEC")
+        self._set_cell_fill(table.cell(1, 1), "EBEBEC")
+        lines = _docx_table_to_markdown(table)
+        self.assertNotIn("[[BG:#EBEBEC]]", "\n".join(lines))
+        self.assertIn("[[BG:#A7A9AC]]", "\n".join(lines))
 
     def test_stub_column_with_header_labels_becomes_thead(self):
         table = self._real_table(
@@ -4925,6 +5418,18 @@ class IdmlConversionTest(unittest.TestCase):
         )
         self.assertIn("Tap<uicontrol>Login</uicontrol>to continue.", xml)
 
+    def test_english_word_uicontrol_keeps_adjacent_spaces(self):
+        xml = _content_to_dita_xml(
+            "Run",
+            "Tap [[UI]]Login[[/UI]] to continue.",
+            "task",
+            "DTO041406",
+            "en-US",
+            topic_kind="task",
+            source_format="docx",
+        )
+        self.assertIn("Tap <uicontrol>Login</uicontrol> to continue.", xml)
+
     def test_idml_introductory_sentence_gets_keep_outputclass(self):
         import tempfile
 
@@ -5996,6 +6501,28 @@ class ImeFeedbackFixesTest(unittest.TestCase):
             self.assertIn('width="12mm"', text)
             self.assertNotIn('width="6mm"', text)
 
+    def test_small_inline_icon_is_capped_to_6mm(self):
+        import tempfile
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            image_dir = Path(tmpdir) / "image"
+            image_dir.mkdir()
+            Image.new("RGB", (45, 26), "white").save(image_dir / "image_025.png")
+            Image.new("RGB", (1261, 660), "white").save(image_dir / "image_026.png")
+            topic = Path(tmpdir) / "DTO041013.dita"
+            topic.write_text(
+                '<topic><p>Click the control <image href="image/image_025.png"></image> '
+                'below the chat input box.</p>'
+                '<fig><image href="image/image_026.png"></image></fig></topic>',
+                encoding="utf-8",
+            )
+            updated = _cap_dita_inline_icon_widths(tmpdir)
+            self.assertEqual(updated, 1)
+            text = topic.read_text(encoding="utf-8")
+            self.assertIn('<image href="image/image_025.png" width="6mm" height="3.5mm"></image>', text)
+            self.assertIn('<image href="image/image_026.png"></image>', text)
+
     def test_adjacent_screenshot_figs_pair_into_headerless_table(self):
         xml = (
             "<topic><body>\n"
@@ -6340,6 +6867,25 @@ class ImeFeedbackFixesTest(unittest.TestCase):
         self.assertIn("</booklists>", output)
         self.assertNotIn('navtitle="索引"', output)
         self.assertNotIn("CTO041189.dita", output)
+
+    def test_manufacturer_and_specs_emit_appendix_not_frontmatter(self):
+        lines = []
+        topic_roots = [
+            {"topic": {"title": "Product overview", "filename": "CTO041001.dita", "id": "CTO041001", "topic_kind": "chapter"}, "children": []},
+            {"topic": {"title": "Operation", "filename": "CTO041011.dita", "id": "CTO041011", "topic_kind": "chapter"}, "children": []},
+            {"topic": {"title": "Technical specifications", "filename": "CTO041016.dita", "id": "CTO041016", "topic_kind": "chapter", "is_appendix": True}, "children": []},
+            {"topic": {"title": "Manufacturer information", "filename": "DTO041017.dita", "id": "DTO041017", "topic_kind": "chapter", "is_appendix": True}, "children": []},
+            {"topic": {"title": "Index", "filename": "", "id": "", "topic_kind": "chapter", "is_index_list": True}, "children": []},
+        ]
+        _append_bookmap_topics(lines, topic_roots, "20261202_120000", "en-US")
+        output = "\n".join(lines)
+        self.assertIn('<chapter navtitle="Product overview"', output)
+        self.assertIn('<chapter navtitle="Operation"', output)
+        self.assertIn('<appendix navtitle="Technical specifications"', output)
+        self.assertIn('<appendix navtitle="Manufacturer information"', output)
+        self.assertIn("<backmatter ", output)
+        self.assertIn("<indexlist ", output)
+        self.assertNotIn('navtitle="Manufacturer information" xml:lang="en-US" id="PN', output.split("<appendix")[0] if "<appendix" in output else output)
 
     def test_system_guide_detection_and_image_width_policy(self):
         self.assertTrue(_is_system_guide_source(
@@ -6987,6 +7533,87 @@ class ImeFeedbackFixesTest(unittest.TestCase):
             self.assertIn("<image href=", xml)
             self.assertIn("Oligo文库片段分布图", xml)
             self.assertIn("<fig>", xml)
+
+    def test_disabled_numbering_joins_previous_list_item(self):
+        import tempfile
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        def _set_num(paragraph, num_id):
+            p_pr = paragraph._p.get_or_add_pPr()
+            num_pr = OxmlElement("w:numPr")
+            ilvl = OxmlElement("w:ilvl")
+            ilvl.set(qn("w:val"), "0")
+            num_id_el = OxmlElement("w:numId")
+            num_id_el.set(qn("w:val"), str(num_id))
+            num_pr.append(ilvl)
+            num_pr.append(num_id_el)
+            p_pr.append(num_pr)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "continue.docx")
+            doc = Document()
+            first = doc.add_paragraph("Connect the power cable", style="List Paragraph")
+            _set_num(first, 1)
+            cont = doc.add_paragraph("to the socket.", style="List Paragraph")
+            _set_num(cont, 0)
+            doc.save(path)
+            markdown = _docx_to_markdown(path)
+        self.assertIn("- Connect the power cable to the socket.", markdown)
+        self.assertNotIn("\nto the socket.", markdown)
+
+    def test_unlabeled_note_icons_prefix_note_and_drop_images(self):
+        import tempfile
+        from docx import Document
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            icon_a = str(Path(tmpdir) / "note_a.png")
+            icon_b = str(Path(tmpdir) / "note_b.png")
+            Image.new("RGB", (52, 25), "yellow").save(icon_a)
+            Image.new("RGB", (49, 43), "orange").save(icon_b)
+            path = str(Path(tmpdir) / "notes.docx")
+            doc = Document()
+            para = doc.add_paragraph()
+            para.add_run().add_picture(icon_a)
+            para.add_run("The default IP address of this device is 192.168.1.1.")
+            para.add_run().add_picture(icon_b)
+            warn = doc.add_paragraph()
+            warn.add_run().add_picture(icon_a)
+            warn.add_run("Do not stack devices.")
+            warn.add_run().add_picture(icon_b)
+            doc.save(path)
+            markdown = _docx_to_markdown(path)
+        self.assertIn("Note: The default IP address of this device is 192.168.1.1.", markdown)
+        self.assertIn("Warning: Do not stack devices.", markdown)
+        self.assertNotIn("![", markdown)
+        xml = _content_to_dita_xml(
+            "Network",
+            "\n".join(line for line in markdown.splitlines() if not line.startswith("#")),
+            "concept",
+            "DTO041050",
+            "en-US",
+            topic_kind="concept",
+        )
+        self.assertIn('<note type="tip">', xml)
+        self.assertIn('<note type="warning">', xml)
+        self.assertIn("default IP address", xml)
+        self.assertNotIn("<image", xml)
+
+    def test_research_use_only_note_becomes_warning(self):
+        xml = _content_to_dita_xml(
+            "Product functions",
+            "Note: This device is for research use only and not for clinical diagnosis.",
+            "concept",
+            "DTO041002",
+            "en-US",
+            topic_kind="concept",
+            source_format="docx",
+        )
+        self.assertIn('<note type="warning">', xml)
+        self.assertIn("research use only", xml)
+        self.assertNotIn('<note type="tip">', xml)
 
 
 if __name__ == "__main__":

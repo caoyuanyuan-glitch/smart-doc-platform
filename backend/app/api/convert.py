@@ -114,10 +114,45 @@ REUSE_TEMPLATE_COVER_TOPIC = True
 # is dropped to avoid duplicating it.
 FRONTMATTER_CHILD_TITLES = {
     "about the user manual",
-    "manufacturer information",
     "关于说明书",
-    "制造商信息",
     "关于指南",
+}
+APPENDIX_SECTION_KEYS = {
+    "technical specifications",
+    "technical specification",
+    "manufacturer information",
+    "技术规格",
+    "技术参数",
+    "制造商信息",
+}
+DROP_SECTION_KEYS = {
+    "hazardous substances table",
+}
+CHAPTER_PROMOTE_KEYS = {
+    "operation",
+    "操作",
+}
+DOCX_OVERVIEW_PARENT_KEYS = {
+    "product overview",
+    "产品概述",
+    "introduction",
+    "简介",
+    "safety",
+    "安全",
+    "cover",
+}
+TEMPLATE_REUSE_ABOUT_TITLES = {
+    "about the user manual",
+    "about the instructions for use",
+    "about this manual",
+    "about this guide",
+    "about the guide",
+    "关于说明书",
+    "关于指南",
+}
+TEMPLATE_REUSE_SAFETY_TITLES = {
+    "safety",
+    "安全",
 }
 VERSION_HISTORY_TITLES = {
     "revision history",
@@ -126,11 +161,35 @@ VERSION_HISTORY_TITLES = {
     "版本记录",
     "修订历史",
 }
+EN_IME_TITLE_MAP = {
+    "通用安全": "General safety",
+    "电气安全": "Electrical safety",
+    "机械安全": "Mechanical safety",
+    "配件安全": "Components safety",
+    "生物安全": "Biological safety",
+    "外箱": "Packaging",
+    "仪器": "Device",
+    "标签": "Label",
+    "说明书": "System guide",
+    "版本记录": "Revision history",
+    "封面 en ruo": "Cover",
+    "cover en ruo": "Cover",
+    "component safety": "Components safety",
+    "guide": "System guide",
+    "conventions used in this manual": "Conventions used in this guide",
+}
 DOCX_SPECIAL_HEADING_LEVELS = {
     "revision history": 2,
     "version history": 2,
     "版本历史": 2,
     "版本记录": 2,
+    "about this manual": 2,
+    "about the user manual": 2,
+    "about the instructions for use": 2,
+    "about this guide": 2,
+    "about the guide": 2,
+    "关于说明书": 2,
+    "关于指南": 2,
 }
 DOCX_TOC_TITLES = {"目录", "目 录", "⽬录", "Contents"}
 NOTE_LABEL_PATTERN = re.compile(
@@ -431,6 +490,81 @@ def _clean_title(title):
     t = re.sub(r'\s+', ' ', t).strip()
     t = t.rstrip(':：').strip()
     return t
+
+
+_SENTENCE_STYLE_KEEP = {
+    "ZARC", "FASTQ", "FASTQs", "GZIP", "CLI", "CPU", "GPUs", "GPU",
+    "AI", "API", "USB", "DNA", "RNA", "PCR", "RUO", "IVD", "IVDR",
+    "QC", "DNB", "PE", "SE", "FCL", "IME", "SSD", "HDD", "OS",
+    "RAM", "IP", "HTTP", "HTTPS", "SSH", "XML", "JSON", "CSV",
+}
+
+
+def _is_protected_title_token(token):
+    bare = re.sub(r'^[^A-Za-z0-9α-ωΑ-Ω]+|[^A-Za-z0-9α-ωΑ-Ω]+$', '', token or "")
+    if not bare:
+        return False
+    if bare in _SENTENCE_STYLE_KEEP or bare.upper() in _SENTENCE_STYLE_KEEP:
+        return True
+    if re.search(r'\d', bare):
+        return True
+    if re.search(r'[αβγμΩ℃]', bare):
+        return True
+    if re.search(r'[a-z][A-Z]|[A-Z]{2,}[a-z]', bare):
+        return True
+    if re.fullmatch(r'[A-Z]{2,}', bare):
+        return True
+    return False
+
+
+def _english_sentence_style_title(title, dita_lang=""):
+    """English headings use sentence style: first word capital, rest lower.
+
+    Product names, acronyms, and mixed-case tokens stay unchanged. Cover
+    titles and non-English text are left as-is.
+    """
+    if not str(dita_lang or "").lower().startswith("en"):
+        return title
+    if not title or re.search(r'[\u4e00-\u9fff]', title):
+        return title
+    if _normalize_section_key(title) == "cover":
+        return title
+
+    parts = re.split(r'(\s+)', title)
+    first_word_done = False
+    out = []
+    for part in parts:
+        if not part or part.isspace():
+            out.append(part)
+            continue
+        segs = re.split(r'([/])', part)
+        new_segs = []
+        for seg in segs:
+            if seg in {"/", ""}:
+                new_segs.append(seg)
+                continue
+            leading = re.match(r'^[^A-Za-z0-9α-ωΑ-Ω]+', seg)
+            trailing = re.search(r'[^A-Za-z0-9α-ωΑ-Ω]+$', seg)
+            core = seg
+            prefix = leading.group(0) if leading else ""
+            suffix = trailing.group(0) if trailing else ""
+            if prefix:
+                core = core[len(prefix):]
+            if suffix and core.endswith(suffix):
+                core = core[:-len(suffix)]
+            if not core:
+                new_segs.append(seg)
+                continue
+            if _is_protected_title_token(core):
+                styled = core
+            elif not first_word_done:
+                styled = core[:1].upper() + core[1:].lower()
+            else:
+                styled = core.lower()
+            first_word_done = True
+            new_segs.append(prefix + styled + suffix)
+        out.append("".join(new_segs))
+    return "".join(out)
 
 
 HEADING_NUMBER_RE = re.compile(r'^(\d+(?:\.\d+)*)(?:[.\s]|、)+')
@@ -931,13 +1065,19 @@ def _should_merge_docx_wrapped_lines(current_line, next_line):
     next_text = next_line.strip()
     current_content = _strip_docx_list_marker(current_text)
 
-    if not current_content or not next_text or len(next_text) > 18:
+    if not current_content or not next_text:
         return False
     if re.search(r'[。！？.!?；;：:]$', current_content):
         return False
     if re.match(r'^(注意|提示|警告|小心|请勿|切勿)[:：]?', next_text):
         return False
     if re.match(r'^(也可|可根据|根据|产物|室温|孵育|随后|然后|再|接着)', next_text):
+        return False
+    if re.match(r'^(Figure|Table|图|表)\s*\d+', next_text, re.I):
+        return False
+    if re.match(r'^[a-z]', next_text) and not re.match(r'^(?:[-*+]|\d+[.)])', next_text):
+        return True
+    if len(next_text) > 18:
         return False
 
     unfinished_patterns = [
@@ -1173,6 +1313,31 @@ def _merge_adjacent_docx_markdown_tables(lines, table_lines):
     if _docx_md_table_col_count(prev) != _docx_md_table_col_count(new_rows[0]):
         return False
     start = 1 if _docx_md_row_looks_like_header(new_rows[0]) else 0
+    if start == 0:
+        prev_rows = []
+        cursor = idx
+        while cursor >= 0:
+            cell = (lines[cursor] or "").strip()
+            if cell.startswith("|") and not re.match(r"^\|\s*:?---", cell):
+                prev_rows.append(cell)
+                cursor -= 1
+                continue
+            if cell.startswith("[[") or not cell:
+                cursor -= 1
+                continue
+            break
+        prev_rows.reverse()
+        if prev_rows:
+            prev_header = [
+                _strip_span_markers(part).strip()
+                for part in prev_rows[0].strip("|").split("|")
+            ]
+            new_header = [
+                _strip_span_markers(part).strip()
+                for part in new_rows[0].strip("|").split("|")
+            ]
+            if prev_header == new_header:
+                start = 1
     extra = new_rows[start:]
     if not extra:
         return True
@@ -1181,10 +1346,88 @@ def _merge_adjacent_docx_markdown_tables(lines, table_lines):
     return True
 
 
-def _docx_table_to_markdown(table, heading="", caption_map=None):
-    """Render a Word table, preserving merges and the real header-row count."""
+def _docx_tc_fill_hex(tc):
+    """Return a Word cell fill as #RRGGBB, or None for white/auto."""
     from docx.oxml.ns import qn
+
+    tcPr = tc.find(qn("w:tcPr")) if tc is not None else None
+    if tcPr is None:
+        return None
+    shd = tcPr.find(qn("w:shd"))
+    if shd is None:
+        return None
+    fill = (shd.get(qn("w:fill")) or "").strip().lstrip("#")
+    # #EBEBEC is the light-grey zebra fill on body cells. IME renders white
+    # text on any cell that carries vf:bgcolor, so keeping it would turn the
+    # whole table body white. Only header / first-column fills stay shaded.
+    if not fill or fill.lower() in {"auto", "ffffff", "ebebec"}:
+        return None
+    if re.fullmatch(r"[0-9A-Fa-f]{6}", fill):
+        return f"#{fill.upper()}"
+    return None
+
+
+def _docx_paragraph_inline_markdown(paragraph, media_dir, image_index):
+    """Keep cell text and in-cell images in run order."""
+    parts = []
+    idx = image_index
+    for kind, value in _docx_paragraph_segments(paragraph):
+        if kind == "text":
+            parts.append(value)
+            continue
+        if not media_dir:
+            continue
+        file_path, idx = _materialize_docx_image(paragraph, value, media_dir, idx)
+        if file_path and not _is_junk_docx_image(file_path):
+            parts.append(_md_image_markup(file_path))
+    return _normalize_docx_text("".join(parts)), idx
+
+
+def _docx_cell_markdown_text(tc, table, caption_map=None, media_dir=None, image_index=None):
+    """Encode a Word cell, including lists, icons, and fill color."""
     from docx.table import _Cell
+
+    cell = _Cell(tc, table)
+    items = []
+    idx = image_index[0] if image_index else 1
+    for paragraph in cell.paragraphs:
+        if media_dir:
+            raw, idx = _docx_paragraph_inline_markdown(paragraph, media_dir, idx)
+        else:
+            raw = _extract_docx_paragraph_text(paragraph)
+        text = _markup_docx_cross_refs(_normalize_docx_text(raw), caption_map)
+        if not text:
+            continue
+        fmt, _ilvl = _get_docx_numbering_format(paragraph)
+        kind = None
+        if fmt in {"bullet", "none"}:
+            kind = "ul"
+        elif fmt:
+            kind = "ol"
+        elif _docx_style_looks_like_list(paragraph) and not _docx_numbering_disabled(paragraph):
+            kind = "ul"
+        elif _docx_numbering_id(paragraph) is not None:
+            kind = "ol"
+        elif items and (
+            _docx_numbering_disabled(paragraph) or _docx_style_looks_like_list(paragraph)
+        ):
+            prev_text, prev_kind = items[-1]
+            joiner = "" if prev_text.endswith("-") or text.startswith((" ", ".", ",", ";")) else " "
+            items[-1] = (prev_text.rstrip() + joiner + text.lstrip(), prev_kind)
+            continue
+        items.append((text, kind))
+    if image_index is not None:
+        image_index[0] = idx
+    encoded = _idml_cell_markdown(items) if items else ""
+    bg = _docx_tc_fill_hex(tc)
+    if bg:
+        encoded = f"[[BG:{bg}]]{encoded}"
+    return encoded
+
+
+def _docx_table_to_markdown(table, heading="", caption_map=None, media_dir=None, image_index=None):
+    """Render a Word table, preserving merges, cell lists/icons, and fill."""
+    from docx.oxml.ns import qn
 
     if getattr(table, "_tbl", None) is None:
         return _docx_table_to_markdown_legacy(table)
@@ -1227,9 +1470,12 @@ def _docx_table_to_markdown(table, heading="", caption_map=None):
         cells = []
         for tc in tr.findall(qn("w:tc")):
             span = grid_span(tc)
-            cell_text = _markup_docx_cross_refs(
-                _normalize_docx_text(_Cell(tc, table).text),
-                caption_map,
+            cell_text = _docx_cell_markdown_text(
+                tc,
+                table,
+                caption_map=caption_map,
+                media_dir=media_dir,
+                image_index=image_index,
             )
             cells.append((col, span, vmerge(tc), cell_text))
             col += span
@@ -1314,6 +1560,38 @@ def _docx_table_to_markdown(table, heading="", caption_map=None):
         first_span = re.search(r'\[\[SPAN:\d+,(\d+)\]\]', first_cell or "")
         if first_span and int(first_span.group(1)) > 1:
             md_lines.append("[[ROWHEADER:firstcol]]")
+    if "[[ROWHEADER:firstcol]]" not in md_lines and grid and max_col > 1:
+        stub_fills = []
+        header_fills = []
+        other_fills = []
+        for row_index, row in enumerate(grid):
+            for col_index, cell in enumerate(row or []):
+                bg = re.search(r"\[\[BG:(#[0-9A-Fa-f]{6})\]\]", cell or "")
+                if not bg:
+                    continue
+                fill = bg.group(1).upper()
+                if header_rows == 0:
+                    if col_index == 0:
+                        stub_fills.append(fill)
+                    else:
+                        other_fills.append(fill)
+                    continue
+                if row_index < header_rows:
+                    header_fills.append(fill)
+                elif col_index == 0:
+                    stub_fills.append(fill)
+        if header_rows == 0:
+            stub_fill = stub_fills[0] if stub_fills else None
+            if (
+                stub_fill
+                and all(fill == stub_fill for fill in stub_fills)
+                and stub_fill not in other_fills
+            ):
+                md_lines.append("[[ROWHEADER:firstcol]]")
+        else:
+            header_fill = header_fills[0] if header_fills else None
+            if header_fill and stub_fills and all(fill == header_fill for fill in stub_fills):
+                md_lines.append("[[ROWHEADER:firstcol]]")
     colwidths = _docx_table_relative_colwidths(table, max_col)
     if colwidths:
         md_lines.append("[[COLW:" + ",".join(colwidths) + "]]")
@@ -1669,6 +1947,50 @@ def _apply_dita_inline_icon_widths(output_base, size_mm=6.0):
     return updated
 
 
+def _cap_dita_inline_icon_widths(output_base, size_mm=6.0):
+    """Cap small inline (non-figure) images at 6 mm so icons stay in line."""
+    if not output_base or not os.path.isdir(output_base):
+        return 0
+    image_dir = os.path.join(output_base, "image")
+    max_px = 120
+    updated = 0
+    for fname in os.listdir(output_base):
+        if not fname.endswith(".dita"):
+            continue
+        path = os.path.join(output_base, fname)
+        text = open(path, encoding="utf-8").read()
+        if _is_graphical_symbol_topic(text):
+            continue
+
+        def _cap(match):
+            tag = match.group(0)
+            name = _dita_image_basename(tag)
+            size = _docx_image_size(os.path.join(image_dir, name))
+            if not size:
+                return tag
+            width_px, height_px = size
+            if width_px > max_px or height_px > max_px:
+                return tag
+            if width_px * 25.4 / 96.0 <= size_mm:
+                return tag
+            return _rewrite_image_mm(tag, size_mm, size_mm * height_px / width_px)
+
+        # Icons sit directly in <p>; figures keep their own size.
+        parts = re.split(r"(<fig\b.*?</fig>)", text, flags=re.S)
+        for index, part in enumerate(parts):
+            if part.startswith("<fig"):
+                continue
+            new_part = re.sub(r"<image\b[^>]*>", _cap, part)
+            if new_part != part:
+                parts[index] = new_part
+        new_text = "".join(parts)
+        if new_text != text:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(new_text)
+            updated += 1
+    return updated
+
+
 def _is_graphical_symbol_topic(xml_text):
     """Symbol-legend topics keep IDML icon sizes instead of the 6 mm inline force."""
     text = xml_text or ""
@@ -1821,9 +2143,32 @@ def _apply_dita_overflow_image_widths(output_base, max_width_mm=143.0, min_width
 
 def _is_about_manual_topic(xml_text):
     titles = re.findall(r'cms:title="([^"]+)"', xml_text or "")
-    if any(title.strip() == "关于说明书" for title in titles):
+    visible = re.search(r"<title\b[^>]*>\s*([^<]+?)\s*</title>", xml_text or "")
+    candidates = [title.strip() for title in titles if title.strip()]
+    if visible and visible.group(1).strip():
+        candidates.append(visible.group(1).strip())
+    return any(_is_about_manual_title(title) for title in candidates)
+
+
+def _template_topic_title(xml_text):
+    match = re.search(r'cms:title="([^"]+)"', xml_text or "")
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    match = re.search(r"<title\b[^>]*>\s*([^<]+?)\s*</title>", xml_text or "")
+    return match.group(1).strip() if match else ""
+
+
+def _keep_reused_template_file(fname, xml_text, reuse_options, safety_refs=None):
+    if _is_cover_topic_xml(xml_text):
+        return False
+    title = _template_topic_title(xml_text)
+    if "about" in reuse_options and _is_about_manual_title(title):
         return True
-    return bool(re.search(r"<title[^>]*>\s*关于说明书\s*</title>", xml_text or ""))
+    if "revision" in reuse_options and _normalize_section_key(title) in VERSION_HISTORY_TITLES:
+        return True
+    if "safety" in reuse_options and fname in set(safety_refs or ()):
+        return True
+    return False
 
 
 def _rewrite_about_manual_copyright_year(xml_text, year=None):
@@ -2523,12 +2868,15 @@ def _empty_dita_xref_inners(xml_text):
     )
 
 
-def _postprocess_dita_topics(output_base):
+def _postprocess_dita_topics(output_base, skip_files=None):
     if not output_base or not os.path.isdir(output_base):
         return 0
     updated = 0
+    skip_files = {os.path.basename(name) for name in (skip_files or ())}
     for fname in os.listdir(output_base):
         if not fname.endswith(".dita"):
+            continue
+        if fname in skip_files:
             continue
         path = os.path.join(output_base, fname)
         text = open(path, encoding="utf-8").read()
@@ -2662,6 +3010,8 @@ def _get_docx_numbering_format(paragraph):
 
 def _docx_list_marker(paragraph):
     num_fmt, ilvl = _get_docx_numbering_format(paragraph)
+    if _docx_numbering_disabled(paragraph):
+        return None
     if not num_fmt:
         if _docx_style_looks_like_list(paragraph):
             return "- "
@@ -2810,7 +3160,9 @@ def _is_usage_rules_section_title(title):
 def _is_appendix_section_title(title):
     compact = _docx_compact_heading_text(title)
     lowered = compact.lower()
-    return compact.startswith("附录") or lowered.startswith("appendix")
+    if compact.startswith("附录") or lowered.startswith("appendix"):
+        return True
+    return _normalize_section_key(title) in APPENDIX_SECTION_KEYS
 
 
 def _looks_like_docx_heading_text(text):
@@ -2877,6 +3229,17 @@ def _docx_numbering_id(paragraph):
         return None
     # numId 0 disables numbering for the paragraph.
     return num_id or None
+
+
+def _docx_numbering_disabled(paragraph):
+    """True when Word sets numId=0, which turns off numbering for that paragraph."""
+    try:
+        ppr = paragraph._p.pPr
+        if ppr is None or ppr.numPr is None or ppr.numPr.numId is None:
+            return False
+        return int(ppr.numPr.numId.val) == 0
+    except Exception:
+        return False
 
 
 def _docx_numbered_run_continues(paragraph, prev_block, next_block):
@@ -3106,6 +3469,71 @@ def _nest_docx_label_bullet_lists(lines):
     return result
 
 
+def _docx_textbox_plain_texts(doc):
+    """Collect unique text-box paragraphs that python-docx skips in body order."""
+    from docx.oxml.ns import qn
+
+    root = getattr(getattr(doc, "element", None), "body", None)
+    if root is None:
+        return []
+    seen = set()
+    texts = []
+    for tx in root.iter(qn("w:txbxContent")):
+        for para in tx.iter(qn("w:p")):
+            compact = _normalize_docx_text(
+                "".join((node.text or "") for node in para.iter(qn("w:t")))
+            )
+            if not compact or compact in seen:
+                continue
+            seen.add(compact)
+            texts.append(compact)
+    return texts
+
+
+def _docx_cover_text_blob(file_path):
+    """Cover-page text from Word text boxes and the first body paragraphs."""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    if not str(file_path).lower().endswith((".docx", ".wps")):
+        return ""
+    try:
+        from docx import Document as DocxDocument
+        doc = DocxDocument(file_path)
+    except Exception:
+        return ""
+    parts = list(_docx_textbox_plain_texts(doc))
+    for paragraph in doc.paragraphs[:50]:
+        text = _normalize_docx_text(paragraph.text)
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def _append_docx_list_continuation(lines, text, paragraph):
+    """Join a numId=0 List Paragraph onto the previous list item."""
+    if not text:
+        return False
+    if not (
+        _docx_numbering_disabled(paragraph)
+        or (
+            _docx_style_looks_like_list(paragraph)
+            and _docx_numbering_id(paragraph) is None
+        )
+    ):
+        return False
+    idx = len(lines) - 1
+    while idx >= 0 and not (lines[idx] or "").strip():
+        idx -= 1
+    if idx < 0:
+        return False
+    prev = lines[idx]
+    if not re.match(r"^(?:\s*(?:[-*+]|\d+[.)])\s+)", prev):
+        return False
+    joiner = "" if prev.endswith("-") or text.startswith((".", ",", ";")) else " "
+    lines[idx] = prev.rstrip() + joiner + text.strip()
+    return True
+
+
 def _docx_to_markdown(file_path):
     from docx import Document as DocxDocument
     from docx.table import Table
@@ -3121,6 +3549,7 @@ def _docx_to_markdown(file_path):
     cover_started = False
     in_toc_block = False
     current_heading = ""
+    skip_dropped_section = False
     caption_map = _collect_docx_caption_map(doc)
     def ensure_cover_heading():
         nonlocal cover_started
@@ -3161,6 +3590,17 @@ def _docx_to_markdown(file_path):
             # paragraph) are decoration and stay out of the output.
             is_caption_text = _is_caption_like_docx_text(text)
             is_note_text = _is_note_like_docx_text(text)
+            small_image_count = sum(
+                1 for kind, value in ordered_segments
+                if kind == "image" and _is_small_docx_image(value)
+            )
+            listish = bool(_docx_list_marker(block)) or _docx_style_looks_like_list(block)
+            drop_note_icons = is_note_text or small_image_count >= 2 or (
+                small_image_count >= 1
+                and bool(text)
+                and not is_caption_text
+                and not listish
+            )
             inline_parts = []
             block_images = []
             for kind, value in ordered_segments:
@@ -3181,7 +3621,7 @@ def _docx_to_markdown(file_path):
                 ):
                     continue
                 if is_small_image:
-                    if is_note_text:
+                    if drop_note_icons:
                         continue
                     if not text:
                         _append_orphan_icon_to_previous(lines, value)
@@ -3190,7 +3630,7 @@ def _docx_to_markdown(file_path):
                         inline_parts.append(_md_image_markup(value))
                         continue
                 elif is_unknown_size:
-                    if is_note_text:
+                    if drop_note_icons:
                         continue
                     if text and not is_caption_text:
                         inline_parts.append(_md_image_markup(value))
@@ -3200,6 +3640,11 @@ def _docx_to_markdown(file_path):
                 block_images.append(value)
             inline_text = _normalize_docx_text(''.join(inline_parts))
             inline_text = _markup_docx_cross_refs(inline_text, caption_map)
+            if drop_note_icons and inline_text and not _is_note_like_docx_text(inline_text):
+                if re.search(r'(?i)\bdo not\b', inline_text):
+                    inline_text = f"Warning: {inline_text}"
+                else:
+                    inline_text = f"Note: {inline_text}"
             style_name = block.style.name if block.style else ""
             heading_level = _infer_docx_heading_level(block, text, next_block, style_name)
 
@@ -3226,6 +3671,12 @@ def _docx_to_markdown(file_path):
                 heading_level = 0
 
             if text and heading_level:
+                if _is_dropped_section_title(text):
+                    skip_dropped_section = True
+                    continue
+                if _is_page_furniture_line(text):
+                    continue
+                skip_dropped_section = False
                 current_heading = text
                 lines.append(f"{'#' * max(1, heading_level)} {text}")
                 # A heading paragraph can still anchor a figure image; keep it
@@ -3235,7 +3686,10 @@ def _docx_to_markdown(file_path):
                     lines.append(_md_image_markup(image_path))
                 lines.append("")
             else:
-                if in_toc_block:
+                if skip_dropped_section or in_toc_block:
+                    continue
+                if inline_text and _is_dropped_section_title(inline_text):
+                    skip_dropped_section = True
                     continue
                 if inline_text:
                     ensure_cover_heading()
@@ -3250,6 +3704,8 @@ def _docx_to_markdown(file_path):
                         lines.append(f"1. {step_body}")
                     elif list_marker:
                         lines.append(f"{list_marker}{inline_text}")
+                    elif _append_docx_list_continuation(lines, inline_text, block):
+                        pass
                     else:
                         lines.append(inline_text)
                 for image_path in block_images:
@@ -3263,10 +3719,18 @@ def _docx_to_markdown(file_path):
                 continue
             if in_toc_block:
                 continue
+            if skip_dropped_section:
+                continue
             ensure_cover_heading()
+            image_index_holder = [image_index]
             table_lines = _docx_table_to_markdown(
-                block, heading=current_heading, caption_map=caption_map
+                block,
+                heading=current_heading,
+                caption_map=caption_map,
+                media_dir=media_dir,
+                image_index=image_index_holder,
             )
+            image_index = image_index_holder[0]
             if table_lines:
                 if _merge_adjacent_docx_markdown_tables(lines, table_lines):
                     if lines and lines[-1] != "":
@@ -3355,11 +3819,11 @@ def _is_frontmatter_title(title):
         "about the user manual",
         "about the instructions for use",
         "about the sequencing set",
+        "about this manual",
         "about this guide",
         "about the guide",
         "revision history",
         "version history",
-        "manufacturer information",
     }:
         return True
     return bool(re.search(r'关于说明书|关于指南|版本记录|版本历史|试剂盒基本信息|试剂套装基本信息', _clean_title(title or "")))
@@ -3376,6 +3840,7 @@ def _is_about_manual_title(title):
     if key in {
         "about the user manual",
         "about the instructions for use",
+        "about this manual",
         "about this guide",
         "about the guide",
     }:
@@ -3447,6 +3912,8 @@ def _docx_child_belongs(parent_title, child_title, is_absorbing):
         return False
 
     if child_key in {"preparation", "operation", "procedure"}:
+        if parent_key in DOCX_OVERVIEW_PARENT_KEYS:
+            return False
         return True
     if child_key == parent_key:
         return True
@@ -3515,13 +3982,74 @@ def _is_empty_appendix_wrapper(section):
     return bool(section.get("sections"))
 
 
-def _postprocess_section_tree(sections):
+def _is_dropped_section_title(title):
+    key = _normalize_section_key(title)
+    if key in DROP_SECTION_KEYS:
+        return True
+    return key.startswith("hazardous substances table")
+
+
+def _is_page_furniture_line(text):
+    """Drop Word running headers and blank-page placeholders from body text."""
+    visible = _clean_navtitle(_strip_md_bold(text or "")).strip(" -")
+    if not visible:
+        return False
+    if re.search(r'(?i)this page intentionally left blank', visible):
+        return True
+    if re.search(r'(?i)^manual$', visible):
+        return True
+    heading = re.sub(r'(?i)\s+manual$', '', visible).strip()
+    if heading and heading != visible and not re.search(r'(?i)^(product|user)\s+manual$', visible):
+        return True
+    return False
+
+
+def _promote_docx_special_sections(sections):
+    """Lift Operation to chapter, named appendices to root, and Index to backmatter."""
+    promoted_chapters = []
+    promoted_appendices = []
+    promoted_index = []
+
+    def _walk(nodes, is_root, parent_key=""):
+        kept = []
+        for node in nodes:
+            children = _walk(node.get("sections") or [], False, _normalize_section_key(node.get("title", "")))
+            node = dict(node)
+            node["sections"] = children
+            title = node.get("title", "")
+            key = _normalize_section_key(title)
+            named_appendix = key in APPENDIX_SECTION_KEYS
+            if _is_dropped_section_title(title):
+                continue
+            if _is_index_title(title):
+                node["sections"] = []
+                promoted_index.append(node)
+                continue
+            if named_appendix:
+                node["is_appendix"] = True
+                promoted_appendices.append(node)
+                continue
+            if not is_root and node.get("is_appendix"):
+                node["is_appendix"] = True
+                promoted_appendices.append(node)
+                continue
+            if not is_root and key in CHAPTER_PROMOTE_KEYS and parent_key in DOCX_OVERVIEW_PARENT_KEYS:
+                promoted_chapters.append(node)
+                continue
+            kept.append(node)
+        return kept
+
+    kept_roots = _walk(sections, True, "")
+    return kept_roots + promoted_chapters + promoted_appendices + promoted_index
+
+
+def _postprocess_section_tree(sections, _promote=True):
     processed = []
     for sec in sections:
         current = {
             "title": sec.get("title", ""),
             "content": sec.get("content", ""),
-            "sections": _postprocess_section_tree(sec.get("sections", [])),
+            "sections": _postprocess_section_tree(sec.get("sections", []), _promote=False),
             "is_appendix": bool(sec.get("is_appendix")),
         }
 
@@ -3609,6 +4137,8 @@ def _postprocess_section_tree(sections):
 
         processed.append(current)
 
+    if _promote:
+        return _promote_docx_special_sections(processed)
     return processed
 
 
@@ -6862,10 +7392,12 @@ def _parse_template_zip(template_path):
     return tree
 
 
-def _extract_template_parts(template_path):
+def _extract_template_parts(template_path, reuse_options=None):
     """Extract reusable frontmatter XML subset and referenced files from template ZIP."""
+    reuse_options = set(reuse_options or ())
     result = {
         "frontmatter_xml": "",
+        "safety_xml": "",
         "files": {},        # filename -> content (bytes)
         "image_files": {},  # image/filename -> content (bytes)
         "language": None,
@@ -6889,10 +7421,23 @@ def _extract_template_parts(template_path):
             # Extract frontmatter section and keep only cover + booklists/toc.
             fm_match = re.search(r'<frontmatter[^>]*>.*?</frontmatter>', ditamap_content, re.DOTALL)
             if fm_match:
-                result["frontmatter_xml"] = _extract_template_frontmatter_subset(fm_match.group(0))
+                result["frontmatter_xml"] = _extract_template_frontmatter_subset(
+                    fm_match.group(0),
+                    keep_version_history=("revision" in reuse_options),
+                )
 
-            # Collect all referenced dita files
-            all_xml = result["frontmatter_xml"]
+            safety_match = re.search(
+                r'<chapter\b[^>]*navtitle="(?:Safety|安全)"[^>]*>.*?</chapter>',
+                ditamap_content,
+                re.DOTALL | re.I,
+            )
+            if safety_match:
+                result["safety_xml"] = safety_match.group(0)
+
+            # Collect all referenced dita files from reused template fragments.
+            all_xml = result["frontmatter_xml"] or ""
+            if "safety" in reuse_options:
+                all_xml += result.get("safety_xml") or ""
             refs = re.findall(r'href="([^"]+\.dita)"', all_xml)
 
             # Copy dita files from template ZIP
@@ -6921,6 +7466,92 @@ def _is_cover_topic_xml(xml):
     )
 
 
+def _english_ime_display_title(*titles):
+    for title in titles:
+        text = (title or "").strip()
+        if not text:
+            continue
+        mapped = EN_IME_TITLE_MAP.get(_normalize_section_key(text))
+        if mapped:
+            return mapped
+        if not re.search(r"[\u4e00-\u9fff]", text):
+            return text
+    for title in titles:
+        text = (title or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _patch_english_topic_titles(xml, dita_lang="en-US"):
+    """IME TOC reads cms:title; reused English topics often still carry Chinese cms:title."""
+    if not xml or not str(dita_lang or "").lower().startswith("en"):
+        return xml
+    title_match = re.search(r"<title\b[^>]*>\s*([^<]+?)\s*</title>", xml)
+    visible = title_match.group(1).strip() if title_match else ""
+    cms_match = re.search(r'cms:title="([^"]*)"', xml)
+    cms_title = (cms_match.group(1) if cms_match else "").strip()
+    display = _english_ime_display_title(visible, cms_title)
+    if not display:
+        return xml
+    if title_match:
+        xml = re.sub(
+            r"(<title\b[^>]*>)\s*[^<]+?\s*(</title>)",
+            rf"\1{_escape_xml_attr(display)}\2",
+            xml,
+            count=1,
+        )
+    if cms_match:
+        xml = re.sub(
+            r'(\s)cms:title="[^"]*"',
+            rf'\1cms:title="{_escape_xml_attr(display)}"',
+            xml,
+            count=1,
+        )
+    return xml
+
+
+def _patch_english_map_titles(xml, dita_lang="en-US"):
+    if not xml or not str(dita_lang or "").lower().startswith("en"):
+        return xml
+
+    def _rewrite(match):
+        value = match.group(2)
+        if not value.strip():
+            return match.group(0)
+        display = _english_ime_display_title(value)
+        return f'{match.group(1)}="{_escape_xml_attr(display)}"'
+
+    xml = re.sub(r'(navtitle)="([^"]*)"', _rewrite, xml)
+    xml = re.sub(r'(cms:title)="([^"]*)"', _rewrite, xml)
+    return xml
+
+
+def _apply_english_ime_titles(output_base, dita_lang="en-US"):
+    if not str(dita_lang or "").lower().startswith("en"):
+        return 0
+    if not output_base or not os.path.isdir(output_base):
+        return 0
+    updated = 0
+    for fname in os.listdir(output_base):
+        if not fname.endswith((".dita", ".ditamap")):
+            continue
+        path = os.path.join(output_base, fname)
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            continue
+        if fname.endswith(".ditamap"):
+            new_text = _patch_english_map_titles(text, dita_lang)
+        else:
+            new_text = _patch_english_topic_titles(text, dita_lang)
+        if new_text != text:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(new_text)
+            updated += 1
+    return updated
+
+
 def _product_name_from_filename(file_path):
     stem = os.path.splitext(os.path.basename(file_path or ""))[0]
     stem = COVER_PART_NO_RE.sub(" ", stem)
@@ -6941,6 +7572,8 @@ def _cover_manual_name(blob, dita_lang="en-US"):
         return "系统操作指南" if lang_zh else "System Guide"
     if re.search(r"(?i)user\s+manual|用户手册", text):
         return "用户手册" if lang_zh else "User Manual"
+    if re.search(r"(?i)product\s+manual|产品手册", text):
+        return "产品手册" if lang_zh else "Product Manual"
     return "使用说明书" if lang_zh else "Instructions for Use"
 
 
@@ -6966,10 +7599,16 @@ def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
             source_content or "",
         )
         if not product_match:
+            product_match = re.search(
+                r'(?i)this\s+manual\s+applies\s+to\s+(?:the\s+)?([^.]+)',
+                source_content or "",
+            )
+        if not product_match:
             product_match = re.search(r'(?i)applicable to\s+([^.]+)', source_content or "")
 
     if product_match:
         product = re.sub(r'\s+', " ", product_match.group(1)).strip(" .")
+        product = re.sub(r'\s*\([^)]*hereinafter[^)]*\)', "", product, flags=re.I).strip(" .")
         product = re.sub(r'\s+set$', " Set", product, flags=re.I)
         fields["product_name"] = product
     else:
@@ -6985,7 +7624,7 @@ def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
                 fields["product_name"] = fallback
 
     version_match = re.search(
-        r'(?i)(?:manual version|version of the (?:instructions for use|user manual|guide))\s*(?:is|:)\s*(v?\d+(?:\.\d+)*)',
+        r'(?i)(?:manual version|version of the (?:instructions for use|user manual|guide))\s*(?:is|:)?\s*(v?\d+(?:\.\d+)*)',
         source_content or "",
     )
     if not version_match:
@@ -6994,6 +7633,8 @@ def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
             source_content or "",
             re.I,
         )
+    if not version_match:
+        version_match = re.search(r'(?i)\bver(?:sion)?\.?\s*(v?\d+(?:\.\d+)*)', source_content or "")
     if version_match:
         fields["version"] = version_match.group(1)
     hist = re.search(
@@ -7007,6 +7648,16 @@ def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
     model_match = re.search(r'(?i)DNBSEQ-([A-Za-z0-9+]+)', blob)
     if model_match:
         fields["product_model"] = model_match.group(1)
+    else:
+        model_match = re.search(r'(αCube\s+BioXpert|\balphaCube\s+BioXpert\b)', blob)
+        if model_match:
+            fields["product_model"] = model_match.group(1)
+    company_match = re.search(
+        r'((?:Shenzhen|Wuhan|Qingdao)[^\n]{0,90}?Co\.,?\s*Ltd\.)',
+        blob,
+    )
+    if company_match:
+        fields["company"] = re.sub(r'\s+', " ", company_match.group(1)).strip()
     return fields
 
 
@@ -7058,6 +7709,16 @@ def _patch_template_cover_fields(cover_xml, fields):
             )
         else:
             xml = _replace_cover_value_after_label(xml, r'版本', version)
+    company = fields.get("company")
+    if company:
+        escaped = _escape_xml_attr(company)
+        xml = re.sub(
+            r'(<p\b[^>]*outputclass="company"[^>]*>)(.*?)(</p>)',
+            rf'\1{escaped}\3',
+            xml,
+            count=1,
+            flags=re.S,
+        )
     return xml
 
 
@@ -7081,12 +7742,24 @@ def _patch_template_about_product(xml, fields):
     """Rewrite the reused 关于说明书 product sentence to the source product."""
     if not xml:
         return xml
-    xml = _sync_topic_cms_title_with_visible_title(xml)
+    xml = re.sub(
+        r'(<title\b[^>]*>)\s*About the guide\s*(</title>)',
+        r'\1About the instructions for use\2',
+        xml,
+        count=1,
+        flags=re.I,
+    )
+    company = ((fields or {}).get("company") or "").strip()
+    if company:
+        escaped = _escape_xml_attr(company)
+        xml = re.sub(r'Wuhan MGI Tech Co\., Ltd\.', escaped, xml)
+        xml = re.sub(r'Qingdao MGI Tech Co\., Ltd\.', escaped, xml)
     if not fields:
-        return xml
+        return _rewrite_about_manual_copyright_year(xml)
     product = (fields.get("product_name") or "").strip()
     if not product:
-        return _rewrite_about_manual_copyright_year(xml)
+        xml = _rewrite_about_manual_copyright_year(xml)
+        return _sync_topic_cms_title_with_visible_title(xml)
     version = (fields.get("version") or "").strip()
     product_xml = (
         product.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -7104,10 +7777,11 @@ def _patch_template_about_product(xml, fields):
         xml,
         count=1,
     )
-    return _rewrite_about_manual_copyright_year(xml)
+    xml = _rewrite_about_manual_copyright_year(xml)
+    return _sync_topic_cms_title_with_visible_title(xml)
 
 
-def _extract_template_frontmatter_subset(frontmatter_xml):
+def _extract_template_frontmatter_subset(frontmatter_xml, keep_version_history=False):
     if not frontmatter_xml:
         return ""
 
@@ -7127,7 +7801,7 @@ def _extract_template_frontmatter_subset(frontmatter_xml):
     for topicref in topicrefs:
         navtitle_match = re.search(r'navtitle="([^"]*)"', topicref)
         navtitle = (navtitle_match.group(1) if navtitle_match else "").strip().lower()
-        if navtitle in VERSION_HISTORY_TITLES:
+        if navtitle in VERSION_HISTORY_TITLES and not keep_version_history:
             # The source document provides its own version history topic.
             continue
         parts.append(topicref)
@@ -7214,7 +7888,15 @@ def _rewrite_xml_language_attrs(xml_text, dita_lang):
 
 
 def _parse_special_requirements(requirements_text):
-    parsed = {"reuse_topics": [], "type_overrides": {}, "auto_split": False, "other": []}
+    parsed = {
+        "reuse_topics": [],
+        "type_overrides": {},
+        "auto_split": False,
+        "other": [],
+        "reuse_about": False,
+        "reuse_revision_history": False,
+        "reuse_safety": False,
+    }
     if not requirements_text:
         return parsed
 
@@ -7231,7 +7913,68 @@ def _parse_special_requirements(requirements_text):
     if "拆分" in requirements_text or "每个" in requirements_text:
         parsed["auto_split"] = True
 
+    lowered = requirements_text.lower()
+    reuse_frontmatter = bool(
+        re.search(r"直接复用参考包的扉页|reuse template frontmatter|reuse.{0,40}front.?matter", lowered)
+    )
+    if reuse_frontmatter or re.search(
+        r"(?:reuse|沿用|复用).{0,80}(about the user manual|about this (?:manual|guide)|about the guide|关于说明书|关于指南)",
+        lowered,
+    ):
+        parsed["reuse_about"] = True
+    if reuse_frontmatter or re.search(
+        r"(?:reuse|沿用|复用).{0,80}(revision history|version history|版本记录|版本历史)",
+        lowered,
+    ):
+        parsed["reuse_revision_history"] = True
+    if reuse_frontmatter or re.search(r"(?:reuse|沿用|复用).{0,80}(safety|安全章节|安全)", lowered):
+        parsed["reuse_safety"] = True
+
     return parsed
+
+
+def _template_reuse_options(special):
+    options = set()
+    if special.get("reuse_about"):
+        options.add("about")
+    if special.get("reuse_revision_history"):
+        options.add("revision")
+    if special.get("reuse_safety"):
+        options.add("safety")
+    return options
+
+
+def _is_template_reused_source_title(title, reuse_options):
+    key = _normalize_section_key(title)
+    if "about" in reuse_options and (
+        key in TEMPLATE_REUSE_ABOUT_TITLES or _is_about_manual_title(title)
+    ):
+        return True
+    if "revision" in reuse_options and key in VERSION_HISTORY_TITLES:
+        return True
+    if "safety" in reuse_options and key in TEMPLATE_REUSE_SAFETY_TITLES:
+        return True
+    return False
+
+
+def _drop_reused_source_sections(all_sections, reuse_options):
+    if not reuse_options:
+        return all_sections
+    kept = []
+    skip_until_level = None
+    for section in all_sections:
+        level = max(1, int(section.get("level", 1) or 1))
+        title = section.get("title") or ""
+        if skip_until_level is not None:
+            if level > skip_until_level:
+                continue
+            skip_until_level = None
+        if _is_template_reused_source_title(title, reuse_options):
+            if "safety" in reuse_options and _normalize_section_key(title) in TEMPLATE_REUSE_SAFETY_TITLES:
+                skip_until_level = level
+            continue
+        kept.append(section)
+    return kept
 
 
 def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, dita_lang, level=2, topic_kind="concept", source_format="docx", xref_map=None, is_system_guide=False):
@@ -7401,11 +8144,12 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
             restored = restored.replace('</xref>第', '</xref> 第')
         # IME draws 【】 around uicontrol, so source spaces around the run
         # become a double gap. Drop the adjacent spaces.
-        restored = re.sub(
-            r'[ \t]*((?:<uicontrol>.*?</uicontrol>)+)[ \t]*',
-            r'\1',
-            restored,
-        )
+        if is_idml or not is_english:
+            restored = re.sub(
+                r'[ \t]*((?:<uicontrol>.*?</uicontrol>)+)[ \t]*',
+                r'\1',
+                restored,
+            )
         restored = _unwrap_italic_punct_after_xref(restored)
         return restored
 
@@ -7681,11 +8425,14 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
     def _clean_output_text(text):
         return _strip_page_reference(_strip_md_bold(_unescape_md(text or '')))
 
+    def _plain_caption_text(text):
+        return _clean_navtitle(_strip_md_bold(_unescape_md(text or ''))).strip()
+
     def _is_figure_caption(text):
         stripped = (text or '').strip()
         if stripped.startswith(IDML_FIGCAP_MARKER):
             return True
-        return bool(FIGURE_CAPTION_PREFIX_RE.match(_strip_md_bold(_unescape_md(stripped))))
+        return bool(FIGURE_CAPTION_PREFIX_RE.match(_plain_caption_text(stripped)))
 
     def _looks_like_unnumbered_figure_caption(text, href=""):
         compact = _clean_output_text(text or "")
@@ -7715,7 +8462,7 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
 
     def _strip_figure_number(text):
         # IME applies its own figure numbering, so only the title body is kept.
-        return FIGURE_CAPTION_PREFIX_RE.sub('', text or '').lstrip(":：.．、- ").strip()
+        return FIGURE_CAPTION_PREFIX_RE.sub('', _plain_caption_text(text or '')).lstrip(":：.．、- ").strip()
 
     def _is_note_like_text(text):
         stripped_text = _strip_md_bold(_unescape_md(_strip_list_prefix((text or '').strip())))
@@ -7779,7 +8526,21 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
         normalized = _strip_md_bold(_unescape_md(_strip_list_prefix((text or '').strip()))).lower()
         if re.match(r'^(停止点|stop\s*point|stoppoint)\b', normalized):
             return "stoppoint"
-        if any(keyword in normalized for keyword in ["warning", "caution", "danger", "请勿", "切勿", "警告", "小心", "do not"]):
+        if any(
+            keyword in normalized
+            for keyword in [
+                "warning",
+                "caution",
+                "danger",
+                "请勿",
+                "切勿",
+                "警告",
+                "小心",
+                "do not",
+                "research use only",
+                "not for clinical diagnosis",
+            ]
+        ):
             return "warning"
         if normalized.startswith("注意"):
             return "caution"
@@ -7911,7 +8672,7 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
         pending_figure_caption = None
         if hrefs:
             return _figure_xml(title, hrefs)
-        if FIGURE_CAPTION_PREFIX_RE.match(_strip_md_bold(_unescape_md(title or ""))):
+        if _is_figure_caption(title or ""):
             return _figure_xml(title, [])
         return f"        <p>{_restore_inline_run_markup(title)}</p>"
 
@@ -8286,11 +9047,11 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
         else:
             table_xml = [f'        <table{table_attr}>']
 
-        rowheader = ""
         hay = f"{section_title or ''} {title_text or ''}".lower()
         if "test results of genetic sequencer" in hay:
-            rowheader = ' rowheader="firstcol"'
-        table_xml.append(f'          <tgroup cols="{cols}"{rowheader}>')
+            rowheader = rowheader or "firstcol"
+        tgroup_rowheader = f' rowheader="{rowheader}"' if rowheader else ""
+        table_xml.append(f'          <tgroup cols="{cols}"{tgroup_rowheader}>')
         # IME needs one <colspec> per column to render and resize column
         # widths; a <tgroup> without them yields a table with fixed columns.
         colwidths = pending_table_colwidths
@@ -8401,6 +9162,10 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 note_type = "caution"
             else:
                 note_type = "tip"
+                # A plain "Note:" label still carries warning semantics when the
+                # body is the research-use-only disclaimer, so promote it.
+                if re.search(r'research use only|not for clinical diagnosis', detail, re.IGNORECASE):
+                    note_type = "warning"
             if (
                 detail
                 and not re.match(r'^\s*[-*+]\s+', next_nonempty)
@@ -8459,6 +9224,12 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
             codeblock_lines = []
             indent_match = re.match(r'^[ \t]*', line)
             codeblock_indent = indent_match.group(0) if indent_match else ""
+            continue
+        if _is_page_furniture_line(stripped):
+            if in_table:
+                table_xml = _flush_pending_table()
+                if table_xml:
+                    _append_block(table_xml)
             continue
         if line_level is None and re.match(r'^[ \t]+(?:[-*+]\s+|\d+[.)]\s+)', line):
             leading = len(re.match(r'^[ \t]*', line).group(0).replace('\t', '    '))
@@ -8720,7 +9491,7 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 # Caption written before its image; bind once the image arrives.
                 pending_figure_caption = figure_title
             else:
-                if FIGURE_CAPTION_PREFIX_RE.match(_strip_md_bold(_unescape_md(stripped))):
+                if _is_figure_caption(stripped):
                     _append_block(_figure_xml(figure_title, []))
                 else:
                     _append_block(f"        <p>{_restore_inline_run_markup(figure_title)}</p>")
@@ -9201,12 +9972,13 @@ def _build_active_rules(source_format, target_format, source_content, template_p
     return rules
 
 
-def _rewrite_template_frontmatter(frontmatter_xml, topics_output):
+def _rewrite_template_frontmatter(frontmatter_xml, topics_output, reuse_options=None):
     if not frontmatter_xml:
         return frontmatter_xml, set()
 
     rewritten = frontmatter_xml
     used_files = set()
+    reuse_options = set(reuse_options or ())
     title_to_topic = {
         _clean_navtitle(topic["title"]).strip().lower(): topic
         for topic in topics_output
@@ -9236,7 +10008,7 @@ def _rewrite_template_frontmatter(frontmatter_xml, topics_output):
         ),
         None,
     )
-    if source_about:
+    if source_about and "about" not in reuse_options:
         about_nav = _escape_xml_attr(_clean_navtitle(source_about["title"]))
         if f'navtitle="{about_nav}"' not in rewritten:
             def _retarget_about(match):
@@ -9265,6 +10037,31 @@ def _rewrite_template_frontmatter(frontmatter_xml, topics_output):
             if replaced:
                 used_files.add(source_about["filename"])
 
+    rewritten = re.sub(
+        r'(navtitle=")About this guide(")',
+        r'\1About the instructions for use\2',
+        rewritten,
+        flags=re.I,
+    )
+    rewritten = re.sub(
+        r'(navtitle=")About the guide(")',
+        r'\1About the instructions for use\2',
+        rewritten,
+        flags=re.I,
+    )
+    rewritten = re.sub(
+        r'(cms:title=")About this guide(")',
+        r'\1About the instructions for use\2',
+        rewritten,
+        flags=re.I,
+    )
+    rewritten = re.sub(
+        r'(cms:title=")About the guide(")',
+        r'\1About the instructions for use\2',
+        rewritten,
+        flags=re.I,
+    )
+
     if REUSE_TEMPLATE_COVER_TOPIC and '<topicref' in rewritten:
         cover_href_match = re.search(r'<topicref\b[^>]*href="([^"]+\.dita)"', rewritten)
         if cover_href_match:
@@ -9280,6 +10077,8 @@ def _rewrite_template_frontmatter(frontmatter_xml, topics_output):
             continue
         title = topic.get("title", "")
         if not _is_frontmatter_title(title):
+            continue
+        if _is_template_reused_source_title(title, reuse_options):
             continue
         escaped_title = _escape_xml_attr(_clean_navtitle(title))
         if f'navtitle="{escaped_title}"' in rewritten:
@@ -9504,7 +10303,7 @@ def _append_root_container_xml(lines, node, chapter_seq, node_id_seq, indent, le
     navtitle = _escape_xml_attr(topic["title"])
     container_tag = (
         "appendix"
-        if (topic.get("is_appendix") or topic["title"].strip().lower() == "appendix")
+        if (topic.get("is_appendix") or _is_appendix_section_title(topic.get("title", "")))
         else "chapter"
     )
     chapter_id = f"PG{timestamp}_{next(chapter_seq):03d}"
@@ -9633,7 +10432,7 @@ def _append_bookmap_topics(lines, topic_roots, timestamp, dita_lang):
             cover_node = root
         elif _is_index_title(topic.get("title", "")) or topic.get("is_index_list"):
             has_index = True
-        elif topic.get("is_appendix"):
+        elif topic.get("is_appendix") or _is_appendix_section_title(topic.get("title", "")):
             chapter_roots.append(root)
         elif _is_frontmatter_title(topic.get("title", "")):
             frontmatter_nodes.append(root)
@@ -9716,6 +10515,11 @@ def _flatten_sections(sections, parent_h1="", level=1):
         if isinstance(title, str) and IDML_APPENDIX_MARKER in title:
             is_appendix = True
             title = title.replace(IDML_APPENDIX_MARKER, "").strip()
+        if _is_appendix_section_title(title):
+            is_appendix = True
+        if _is_dropped_section_title(title):
+            continue
+        skip_children = _is_index_title(title)
 
         if title or content or not children:
             result.append({
@@ -9723,13 +10527,13 @@ def _flatten_sections(sections, parent_h1="", level=1):
                 "level": level,
                 "title": title,
                 "content": content,
-                "has_children": bool(children),
-                "child_titles": [child.get("title", "") for child in children],
+                "has_children": bool(children) and not skip_children,
+                "child_titles": [] if skip_children else [child.get("title", "") for child in children],
                 "dita_type": _section_dita_type(title, content),
                 "is_appendix": is_appendix,
             })
 
-        if children:
+        if children and not skip_children:
             new_parent = title or parent_h1
             result.extend(_flatten_sections(children, new_parent, level + 1))
 
@@ -9828,15 +10632,15 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
 
         _set_progress(20, "解析")
 
+        special = _parse_special_requirements(requirements_text)
+        reuse_options = _template_reuse_options(special)
         template_parts = None
         if template_path and os.path.exists(template_path):
-            template_parts = _extract_template_parts(template_path)
+            template_parts = _extract_template_parts(template_path, reuse_options)
 
         dita_lang = _detect_dita_language(source_content, template_parts, requirements_text, output_language)
 
         _set_progress(30, "结构映射")
-
-        special = _parse_special_requirements(requirements_text)
 
         conversion_detail = []
         topics_output = []
@@ -9903,6 +10707,8 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
                 if not all_sections:
                     all_sections = _flatten_sections(sections)
 
+            all_sections = _drop_reused_source_sections(all_sections, reuse_options)
+
             slug_counts = {}
             # When the template supplies its own cover topic, the source cover is
             # replaced by it. Emitting the generated cover topic too would leave a
@@ -9920,8 +10726,8 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
             prepared = []
             skipped_cover_content = ""
             for section in all_sections:
-                title = _clean_title(section["title"])
-                h1_title = _clean_title(section.get("h1", ""))
+                title = _english_sentence_style_title(_clean_title(section["title"]), dita_lang)
+                h1_title = _english_sentence_style_title(_clean_title(section.get("h1", "")), dita_lang)
                 if not title:
                     title = h1_title or f"Section {topic_index + 1}"
 
@@ -10077,21 +10883,35 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
             mfg_xml = ""
             template_referenced_files = set()
             docx_media_files = set()
+            verbatim_template_files = set()
             if template_parts and template_parts.get("frontmatter_xml"):
-                fm_xml, frontmatter_used_files = _rewrite_template_frontmatter(template_parts["frontmatter_xml"], topics_output)
+                fm_xml, frontmatter_used_files = _rewrite_template_frontmatter(
+                    template_parts["frontmatter_xml"], topics_output, reuse_options
+                )
             if template_parts and template_parts.get("manufacturer_xml"):
-                mfg_xml, manufacturer_used_files = _rewrite_template_frontmatter(template_parts["manufacturer_xml"], topics_output)
+                mfg_xml, manufacturer_used_files = _rewrite_template_frontmatter(
+                    template_parts["manufacturer_xml"], topics_output, reuse_options
+                )
             fm_xml = _rewrite_xml_language_attrs(fm_xml, dita_lang)
             mfg_xml = _rewrite_xml_language_attrs(mfg_xml, dita_lang)
+            safety_xml = ""
+            if template_parts and "safety" in reuse_options:
+                safety_xml = _rewrite_xml_language_attrs(
+                    template_parts.get("safety_xml") or "", dita_lang
+                )
             if template_parts:
-                template_referenced_files = _collect_template_dita_refs(fm_xml, mfg_xml)
+                template_referenced_files = _collect_template_dita_refs(fm_xml, mfg_xml, safety_xml)
 
             if source_format == "docx":
                 docx_media_files = _copy_docx_media_to_output(file_path, output_base)
 
             if template_parts:
                 cover_source = "\n".join(
-                    part for part in (source_content or "", skipped_cover_content or "") if part
+                    part for part in (
+                        source_content or "",
+                        skipped_cover_content or "",
+                        _docx_cover_text_blob(file_path) if source_format == "docx" else "",
+                    ) if part
                 )
                 cover_fields = _extract_cover_fields(file_path, cover_source, dita_lang)
                 for fname, content in template_parts["files"].items():
@@ -10100,14 +10920,23 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
                     if fname.lower().endswith((".dita", ".xml", ".ditamap")):
                         try:
                             text_content = content.decode("utf-8", errors="ignore")
-                            text_content = _rewrite_xml_language_attrs(text_content, dita_lang)
-                            if _is_cover_topic_xml(text_content):
-                                text_content = _patch_template_cover_fields(text_content, cover_fields)
-                            if _is_about_manual_topic(text_content):
-                                text_content = _patch_template_about_product(text_content, cover_fields)
-                            if _is_version_history_topic(text_content):
-                                text_content = _transpose_version_column_table(text_content)
-                            content = text_content.encode("utf-8")
+                            keep_verbatim = fname in template_referenced_files and _keep_reused_template_file(
+                                fname, text_content, reuse_options, _collect_template_dita_refs(safety_xml)
+                            )
+                            if not keep_verbatim:
+                                text_content = _rewrite_xml_language_attrs(text_content, dita_lang)
+                                if _is_cover_topic_xml(text_content):
+                                    text_content = _patch_template_cover_fields(text_content, cover_fields)
+                                if _is_about_manual_topic(text_content) and "about" not in reuse_options:
+                                    text_content = _patch_template_about_product(text_content, cover_fields)
+                                if _is_version_history_topic(text_content) and "revision" not in reuse_options:
+                                    text_content = _transpose_version_column_table(text_content)
+                                content = text_content.encode("utf-8")
+                            else:
+                                if _is_about_manual_topic(text_content):
+                                    text_content = _patch_template_about_product(text_content, cover_fields)
+                                    content = text_content.encode("utf-8")
+                                verbatim_template_files.add(os.path.basename(fname))
                         except Exception:
                             pass
                     tpl_fname = _safe_output_join(output_base, fname)
@@ -10151,7 +10980,11 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
                 for line in fm_xml.strip().split("\n"):
                     map_lines.append(f"  {line.strip()}")
 
-            referenced_topic_files = frontmatter_used_files | manufacturer_used_files
+            if safety_xml:
+                for line in safety_xml.strip().split("\n"):
+                    map_lines.append(f"  {line.strip()}")
+
+            referenced_topic_files = frontmatter_used_files | manufacturer_used_files | _collect_template_dita_refs(safety_xml)
             topic_roots = _build_topic_hierarchy(topics_output, referenced_topic_files)
             _append_bookmap_topics(map_lines, topic_roots, timestamp, dita_lang)
 
@@ -10178,11 +11011,15 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
                         size_map = {}
                 _apply_dita_placed_image_sizes(output_base, size_map)
                 _apply_dita_flow_and_symbol_sizes(output_base)
+            if source_format == "docx":
+                _apply_dita_image_page_widths(output_base)
+                _cap_dita_inline_icon_widths(output_base)
             if _should_limit_dita_image_widths(is_system_guide):
                 _apply_dita_inline_icon_widths(output_base)
                 _apply_dita_image_page_widths(output_base)
                 _apply_dita_overflow_image_widths(output_base)
-            _postprocess_dita_topics(output_base)
+            _postprocess_dita_topics(output_base, skip_files=verbatim_template_files)
+            _apply_english_ime_titles(output_base, dita_lang)
 
         metadata_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <metadata>
