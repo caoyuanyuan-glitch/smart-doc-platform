@@ -13854,6 +13854,10 @@ def _should_skip_rule_match(rule, match, content, document_language, file_type=N
         # 是产品部件编号的常规写法（板类载架C、底板组件A），不是中英混排缺空格。
         if re.fullmatch(r"[\u4e00-\u9fff]+[A-Z]", original_text) or re.fullmatch(r"[A-Z][\u4e00-\u9fff]+", original_text):
             return True
+        # 中文正文里的单个小写字母多是公式变量/下标/坐标轴刻度（为a、第i、有m、为b）。
+        # 真实英文词的混排至少两个连续字母；单字母不应触发中英混排空格规则。
+        if re.fullmatch(r"[\u4e00-\u9fff]+[a-z]", original_text) or re.fullmatch(r"[a-z][\u4e00-\u9fff]+", original_text):
+            return True
         window = content[max(0, start - 1):min(len(content), end + 1)]
         if re.search(r"[A-Za-z]{2,}", window):
             return True

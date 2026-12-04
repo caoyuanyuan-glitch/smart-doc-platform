@@ -4781,3 +4781,10 @@ def test_run_manual_engineering_audit_skips_continuous_table_numbers():
     ])
     issues = review_api._run_manual_engineering_audit(content, file_type="pdf")
     assert not any(item["rule"] == "DOC-FIGTAB-001" for item in issues)
+
+
+def test_should_skip_rule_match_r025_single_lowercase_variable():
+    rule = SimpleNamespace(rule_no="R025")
+    for text in ("为a", "为b", "第i", "有m"):
+        match = next(re.finditer(re.escape(text), text))
+        assert review_api._should_skip_rule_match(rule, match, text, "cn", file_type="pdf") is True
