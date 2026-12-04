@@ -216,3 +216,6 @@ backend/tests/fixtures/seed/*
 
 # 测试运行期在 goldset 目录留下的临时探针文件
 backend/goldset/_tmp_*.md
+
+# 本地知识库评测输出（按需重跑生成，不入库）
+backend/goldset/kb_*.json

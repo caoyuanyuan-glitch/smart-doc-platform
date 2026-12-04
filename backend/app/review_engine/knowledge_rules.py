@@ -48,6 +48,12 @@ class TypoEntry:
     language: str = "en"      # cn / en
     source: str = ""         # 溯源（文档号 + 页码）
     source_docs: list[str] = field(default_factory=list)  # 溯源文档号列表
+    # 溯源页码（PDF 物理页序，从 1 起）——按「文档号 → 页码」分组。
+    # 划词证据是**页级**的：`表示该→表明` 溯源 H-020-001181-00 p11，
+    # 人工标的是该文档 p11 图形符号说明表里那一行；该文档 p74 的
+    # 「表示该」是 SJ/T 11364 环保标识的**法定标准原文**，不能报。
+    # 文档级绑定挡不住这种情况，必须落到页级。
+    source_pages: dict[str, list[int]] = field(default_factory=dict)
     # 该对照是否被知识库标注为「上下文依赖（术语选择）」——
     # 知识库 § R-B2 明确列出这类词「只有在人工明确指出该处上下文时
     # 才可替换；同词在其他语境可能是正确用法」，故不进错别字检测通道。
@@ -248,10 +254,34 @@ def _iter_tables(text: str):
         i = j
 
 
+def _pick_sourcing_cell(cells: list[str]) -> str:
+    """从数据行里挑出**真正带划词证据**的那一列。
+
+    知识库里错词表有两种列结构，溯源列位置不同：
+
+      | 错误写法 | 正确写法 | 来源 |                    ← 附录表 12.1
+      | 错误写法 | 正确写法 | 证据等级 | 来源 |              ← R-B2 权威表
+
+    ⚠️ 曾固定读 `cells[2]`，在 R-B2 表上读到的是「A」/「A·划词」这种
+    **证据等级**而不是溯源 → `_has_sourcing` 判否 → **整张权威表被丢弃**，
+    实际生效的是附录表。后果：R-B2 标 `涡漩` 在 p59/p61，附录表只标 p59
+    → 权威表的 p61 证据丢失（实测：修正后 source_pages 从
+    `{000876: [59]}` 变为 `{000876: [59, 61]}`）。
+
+    改为**扫描第 3 列及之后，取第一个含划词证据的列**。这样两种表结构
+    都能取到真正的溯源列，且不依赖列序假设。
+    """
+    for raw in cells[2:]:
+        cell = _clean_cell(raw)
+        if cell and _has_sourcing(cell):
+            return cell
+    return ""
+
+
 def parse_replacement_pairs(text: str, context_dependent: set[str] | None = None) -> list[TypoEntry]:
     """抽取「错误写法 → 标准写法」错词对照。
 
-    **只认表头语义为「错误写法 | 标准写法」的表**，且要求第三列带
+    **只认表头语义为「错误写法 | 标准写法」的表**，且要求**某列**带
     划词证据（来源含文档号 `H-020-xxxxxx-xx` 或页码 `pNN`）。
     无溯源的条目不进检测——凭"看起来像错词"猜出来的对照会造成误报。
 
@@ -261,7 +291,7 @@ def parse_replacement_pairs(text: str, context_dependent: set[str] | None = None
     供调用方区分。
     """
     out: list[TypoEntry] = []
-    seen: set[str] = set()
+    index: dict[str, TypoEntry] = {}
     context_dependent = context_dependent or set()
     for kind, rows in _iter_tables(text):
         if kind != _TABLE_KIND_TYPO:
@@ -271,7 +301,7 @@ def parse_replacement_pairs(text: str, context_dependent: set[str] | None = None
                 continue
             wrong = _clean_cell(cells[0])
             correct = _clean_cell(cells[1])
-            source = _clean_cell(cells[2]) if len(cells) > 2 else ""
+            source = _pick_sourcing_cell(cells)
             if not wrong or not correct:
                 continue
             # 必须有划词证据
@@ -289,18 +319,38 @@ def parse_replacement_pairs(text: str, context_dependent: set[str] | None = None
             if wrong.lower() == correct.lower():
                 continue
             key = wrong.lower()
-            if key in seen:
+            existing = index.get(key)
+            if existing is not None:
+                # 同一错词在权威表与附录表各出现一次 → **合并溯源证据**，
+                # 不能「首次出现胜出」把后来的页码丢掉。
+                # 实测：`涡漩` 在 R-B2 标 p59/p61、附录表标 p59，
+                # 合并后 source_pages = {000876: [59, 61], 000619: [26]}。
+                _merge_sourcing(existing, source)
                 continue
-            seen.add(key)
-            out.append(TypoEntry(
+            entry = TypoEntry(
                 wrong=wrong,
                 correct=correct,
                 language="cn" if _is_chinese(wrong) else "en",
                 source=source,
                 source_docs=_extract_source_docs(source),
+                source_pages=_extract_source_pages(source),
                 context_dependent=key in context_dependent,
-            ))
+            )
+            index[key] = entry
+            out.append(entry)
     return out
+
+
+def _merge_sourcing(entry: TypoEntry, source: str) -> None:
+    """把另一条同 key 记录的溯源证据并进已有条目。"""
+    for doc in _extract_source_docs(source):
+        if doc not in entry.source_docs:
+            entry.source_docs.append(doc)
+    for doc, pages in _extract_source_pages(source).items():
+        target = entry.source_pages.setdefault(doc, [])
+        for page in pages:
+            if page not in target:
+                target.append(page)
 
 
 _DOC_NO_RE = re.compile(r"H-\d{3}-\d{6}-\d{2}")
@@ -362,6 +412,48 @@ def _extract_source_docs(source: str) -> list[str]:
         if match not in seen:
             seen.append(match)
     return seen
+
+
+def _extract_source_pages(source: str) -> dict[str, list[int]]:
+    """从溯源列提取「文档号 → 页码列表」。
+
+    溯源写法有三种，都要认：
+      · `cyy H-020-001370-00 p40`              —— 单文档单页
+      · `ivy H-020-000876-00 p59/p61`          —— 单文档多页
+      · `ivy H-020-000876-00 p59；joe H-020-000619-00 p26` —— 多文档各带页码
+
+    页码一律按 **PDF 物理页序**（从 1 起）解释。已实测校验：
+      · H-020-000876-00 的「涡漩」标注 p59/p61 → PDF 物理 p59/p61 确有
+      · H-020-000876-00 的「即刻置」标注 p65    → PDF 物理 p65 确有
+      · H-020-001249-00 的「consumbles」标注 p14 → PDF 物理 p14 确有
+      · H-020-001249-00 的「T-Regent」标注 p27  → PDF 物理 p27 确有
+      · H-020-001181-00 的「表示该」标注 p11    → PDF 物理 p11 确有
+    （不是印刷页码——1181 的物理 p11 印刷页码是 4。）
+    """
+    if not source:
+        return {}
+    out: dict[str, list[int]] = {}
+    # 逐段扫描「文档号 … 页码」：页码跟在文档号后面，中间隔 0~3 个分页符
+    for seg in re.split(r"[；;、]", source):
+        if not seg:
+            continue
+        doc_match = _DOC_NO_RE.search(seg)
+        if not doc_match:
+            continue
+        doc_no = doc_match.group(0)
+        tail = seg[doc_match.end():]
+        pages: list[int] = []
+        for p_match in re.finditer(r"p(\d{1,3})", tail):
+            page = int(p_match.group(1))
+            if page > 0 and page not in pages:
+                pages.append(page)
+        if not pages:
+            continue
+        out.setdefault(doc_no, [])
+        for page in pages:
+            if page not in out[doc_no]:
+                out[doc_no].append(page)
+    return out
 
 
 def _has_sourcing(source: str) -> bool:

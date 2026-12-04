@@ -425,6 +425,55 @@ def _mark_possible_false_positive(issue, reason=""):
     return issue
 
 
+def _mark_issue_hold(issue, reason=""):
+    """把疑点标成 HOLD，而不是静默丢弃。
+
+    这是“看见但不确定”的一等容器：问题仍保留原文、描述和建议，供人工裁定；
+    报告层据此单独成表，不混入已确认问题。
+    """
+    reason = str(reason or "needs_human_review").strip() or "needs_human_review"
+    _set_issue_value(issue, "publish_state", "hold")
+    _set_issue_value(issue, "hold_reason", reason)
+    _set_issue_value(issue, "needs_human_review", True)
+    position = _decode_issue_position(_issue_value(issue, "position", ""))
+    position["publish_state"] = "hold"
+    position["hold_reason"] = reason
+    position["needs_human_review"] = True
+    start = int(position.get("start") or 0)
+    end = int(position.get("end") or 0)
+    meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
+    _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
+    return issue
+
+
+def _issue_page_number(issue, position_meta=None):
+    for key in ("page_number", "page", "page_no"):
+        value = _issue_value(issue, key, None)
+        if value not in (None, ""):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    meta = position_meta or _decode_issue_position(_issue_value(issue, "position", ""))
+    for key in ("page_number", "page", "page_no"):
+        value = meta.get(key)
+        if value not in (None, ""):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _review_issue_publish_state(issue):
+    state = str(_issue_value(issue, "publish_state", "") or "").strip().lower()
+    if state:
+        return state
+    if bool(_issue_value(issue, "needs_human_review", False)):
+        return "hold"
+    return "confirmed"
+
+
 def _normalize_cluster_original(text):
     value = str(text or "")
     value = re.sub(r"X{2,}", "[X…]", value, flags=re.IGNORECASE)
@@ -3152,11 +3201,24 @@ def _apply_false_positive_signature_penalty(issues, false_positive_signatures, m
 
 _AI_KEEP_REWRITE_HINT = re.compile(r"建议补充|补充说明|未明确|步骤不完整|操作衔接|混匀")
 
+# 真正“结构上不可能成立”的硬失败：原文锚点不存在 / 截断 / 无任何实质建议 /
+# 建议本身引入新的数字单位错误 / 审计依据泄漏。这些继续丢弃。
+_AI_EVIDENCE_HARD_REJECT_REASONS = {
+    "missing_original_text",
+    "original_text_not_found",
+    "truncated_word_fragment",
+    "explicit_no_change",
+    "audit_basis_leak",
+    "noop_suggestion",
+    "number_unit_spacing_regression",
+    "ai_glued_word_artifact",
+}
+
 
 def _filter_ai_evidence_keep_diagnostic(issues, content):
     filtered = []
     dropped_by_reason = {}
-    marked = 0
+    held_by_reason = {}
     kept_rewrite = 0
     for issue in issues or []:
         if str(_issue_value(issue, "source", "") or "").lower() != "ai":
@@ -3175,28 +3237,29 @@ def _filter_ai_evidence_keep_diagnostic(issues, content):
         if result.accepted:
             filtered.append(issue)
             continue
+        reason = str(result.reason or "unknown")
         blob = " ".join([
             str(_issue_value(issue, "suggestion", "") or ""),
             str(_issue_value(issue, "description", "") or ""),
             str(_issue_value(issue, "rule", "") or ""),
         ])
-        if result.reason == "aggressive_rewrite" and _AI_KEEP_REWRITE_HINT.search(blob):
+        if reason == "aggressive_rewrite" and _AI_KEEP_REWRITE_HINT.search(blob):
             filtered.append(issue)
             kept_rewrite += 1
             continue
-        if result.reason in {"aggressive_rewrite", "speculative_completion"}:
-            _mark_possible_false_positive(issue, result.reason)
-            confidence = int(_issue_value(issue, "confidence", 0) or 0)
-            if confidence < 70:
-                _set_issue_value(issue, "confidence", 70)
-            filtered.append(issue)
-            marked += 1
+        if reason in _AI_EVIDENCE_HARD_REJECT_REASONS:
+            dropped_by_reason[reason] = dropped_by_reason.get(reason, 0) + 1
             continue
-        dropped_by_reason[result.reason] = dropped_by_reason.get(result.reason, 0) + 1
-    if kept_rewrite or marked or dropped_by_reason:
+        # 其余全部转 HOLD：语义风险、视觉不确定、低价值改写、描述缺失等，
+        # 不再由证据过滤器硬删。
+        _mark_issue_hold(issue, f"evidence:{reason}")
+        filtered.append(issue)
+        held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
+    if kept_rewrite or held_by_reason or dropped_by_reason:
         print(
-            f"[审核] AI证据兜底过滤: 过滤 {sum(dropped_by_reason.values())} 个, "
-            f"步骤类保留 {kept_rewrite} 个, 标记 {marked} 个, 剩余 {len(filtered)} 个, 原因={dropped_by_reason}"
+            f"[审核] AI证据分级: 硬过滤 {sum(dropped_by_reason.values())} 个, "
+            f"步骤类保留 {kept_rewrite} 个, 转HOLD {sum(held_by_reason.values())} 个, "
+            f"剩余 {len(filtered)} 个, 硬删原因={dropped_by_reason}, HOLD原因={held_by_reason}"
         )
     return filtered, dropped_by_reason
 
@@ -3254,13 +3317,39 @@ def _restore_high_value_rule_issues(selected_issues, candidate_issues):
         )
         for issue in restored
     }
+    # 这些规则族是“确定性高价值”：规则命中的锚点已经由代码定位，不应被
+    # AI 证据过滤器或语义阈值误杀。被 pipeline 丢掉的，恢复为 HOLD 而非
+    # confirmed，既保住宽松召回，也不污染已确认问题表。
+    high_value_prefixes = (
+        'CYY-',
+        'DOC-',
+        'KB-TYPO-',
+        'SPELL',
+        'GRAMMAR',
+        'TERM',
+        'UNIT',
+        'PUNCT',
+        'CHECKLIST-',
+        'HR',
+        'LOGIC',
+    )
     for issue in candidate_issues:
-        rule = str(issue.get('rule', '') or '').upper()
-        if not rule.startswith(('CYY-CN-PAGE-', 'CYY-CN-ADDR-')):
+        if issue.get('possible_false_positive') or issue.get('fp_reason'):
             continue
-        key = (rule, _normalize_search_text(issue.get('original_text', '') or ''))
+        rule = str(issue.get('rule', '') or '').upper()
+        source = str(issue.get('source', '') or '').lower()
+        if not rule.startswith(high_value_prefixes) and source not in {'spellcheck', 'term'}:
+            continue
+        key = (rule or source, _normalize_search_text(issue.get('original_text', '') or ''))
         if key in existing:
             continue
+        if not any(
+            str(selected.get('rule', '') or '').upper() == rule
+            and _normalize_search_text(selected.get('original_text', '') or '')
+            == _normalize_search_text(issue.get('original_text', '') or '')
+            for selected in restored
+        ):
+            _mark_issue_hold(issue, "pipeline:deterministic_rule_dropped")
         restored.append(issue)
         existing.add(key)
     return restored
@@ -3292,8 +3381,16 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
 
     ai_evidence_drop_samples = _sample_ai_evidence_filter_drops(issues, content)
     issues, ai_evidence_drop_reasons = _filter_ai_issues_without_document_evidence_with_reasons(issues, content)
+    held_by_reason = {}
+    for issue in issues:
+        if _review_issue_publish_state(issue) == "hold":
+            reason = str(_issue_value(issue, "hold_reason", "") or "")
+            if reason.startswith("evidence:"):
+                reason = reason.split(":", 1)[1]
+                held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
     ai_filter_diagnostics["after_document_evidence_ai"] = _count_ai_issues(issues)
     ai_filter_diagnostics["document_evidence_drop_reasons"] = ai_evidence_drop_reasons
+    ai_filter_diagnostics["document_evidence_held_reasons"] = held_by_reason
     ai_filter_diagnostics["document_evidence_drop_samples"] = ai_evidence_drop_samples
     issues, fp_signature_stats = _apply_false_positive_signature_penalty(
         issues, false_positive_signatures, false_positive_memory_payloads
@@ -6011,12 +6108,18 @@ def _report_issue_to_dict(issue):
     keys = [
         'id', 'review_id', 'severity', 'category', 'rule', 'chapter', 'original_text',
         'context', 'suggestion', 'description', 'audit_basis', 'confidence', 'source',
-        'position', 'status', 'created_at', 'updated_at'
+        'position', 'status', 'created_at', 'updated_at',
+        'publish_state', 'hold_reason', 'page_number', 'anchor_text', 'anchor_bbox',
+        'section_path', 'evidence_type',
     ]
     payload = {key: _issue_value(issue, key, '') for key in keys}
-    # page_number / needs_human_review 在 ORM 上没有对应列，只能从 position meta 投影
+    # page_number / needs_human_review 在旧库中可能只在 position meta 中。
     meta = _decode_issue_position(payload.get('position', ''))
-    page_number = meta.get('page_number') or meta.get('page') or meta.get('page_no')
+    if payload.get('publish_state') in (None, ''):
+        payload['publish_state'] = 'hold' if _issue_value(issue, 'needs_human_review', False) else 'confirmed'
+    if payload.get('hold_reason') in (None, ''):
+        payload['hold_reason'] = meta.get('hold_reason') or ''
+    page_number = payload.get('page_number') or meta.get('page_number') or meta.get('page') or meta.get('page_no')
     try:
         payload['page_number'] = int(page_number) if page_number not in (None, '') else None
     except (TypeError, ValueError):
@@ -6282,17 +6385,19 @@ def _prepare_report_issues(issues, content):
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
+        is_hold = str(item.get('publish_state') or '').lower() == 'hold'
         if str(item.get('status') or '').lower() == 'ignored':
             continue
-        if _should_drop_punctuation_issue(item):
-            continue
-        if _should_drop_known_false_positive_issue(item):
-            continue
+        if not is_hold:
+            if _should_drop_punctuation_issue(item):
+                continue
+            if _should_drop_known_false_positive_issue(item):
+                continue
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
         item['audit_basis'] = _report_audit_basis(item)
         item['chapter'] = _report_resolve_chapter(item, content)
-        if _should_drop_low_value_ai_report_issue(item):
+        if not is_hold and _should_drop_low_value_ai_report_issue(item):
             continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
             item['location_override'] = '1. Introduction（第2页）'
@@ -7646,6 +7751,79 @@ def _build_feedback_advice(issues):
     ]
 
 
+def _ratio_category_label(issue):
+    """报告统计用的分类归一化：只合并同义标签，不改问题本身的 category。"""
+    raw = str(_issue_value(issue, 'category', '') or '未分类').strip()
+    compact = re.sub(r'\s+', '', raw).replace('／', '/')
+    aliases = {
+        '拼写/用词错误': '拼写/用词',
+        '拼写': '拼写/用词',
+        '用词': '拼写/用词',
+        '信息不完整': '信息完整性',
+        '标点': '标点符号',
+        '术语': '术语一致性',
+        '格式': '格式规范',
+        '法规合规': '安全合规',
+    }
+    return aliases.get(compact, raw)
+
+
+def _build_category_ratio_rows(issues):
+    """按问题分类统计检出占比，并区分已确认与 HOLD。
+
+    比例分母使用全部检出问题（含 HOLD），这样读者能看到审核实际发现了什么；
+    已确认/HOLD 单列，避免把待裁定疑点混进已确认问题数。
+    """
+    total = len(issues)
+    counts = Counter(_ratio_category_label(issue) for issue in issues)
+    rows = []
+    for category, count in counts.most_common():
+        confirmed = sum(
+            1 for issue in issues
+            if _ratio_category_label(issue) == category
+            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() != 'hold'
+        )
+        hold = sum(
+            1 for issue in issues
+            if _ratio_category_label(issue) == category
+            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() == 'hold'
+        )
+        rows.append({
+            'category': category,
+            'count': count,
+            'confirmed': confirmed,
+            'hold': hold,
+            'percent': round(100.0 * count / total, 1) if total else 0.0,
+        })
+    return rows
+
+
+def _build_category_ratio_html(rows, total):
+    if not rows:
+        return '<div class="empty">暂无可统计的问题分类。</div>'
+    body = []
+    for row in rows:
+        width = max(0.0, min(100.0, float(row.get('percent') or 0)))
+        body.append(
+            '<tr>'
+            f'<td>{html_lib.escape(str(row.get("category") or "未分类"))}</td>'
+            f'<td>{int(row.get("count") or 0)}</td>'
+            f'<td><span class="ratio-track"><span class="ratio-fill" style="width:{width:.1f}%"></span></span>'
+            f'<span class="ratio-value">{width:.1f}%</span></td>'
+            f'<td>{int(row.get("confirmed") or 0)}</td>'
+            f'<td>{int(row.get("hold") or 0)}</td>'
+            '</tr>'
+        )
+    return (
+        '<h3>问题分类比例（含 HOLD）</h3>'
+        '<table id="category-ratio-table">'
+        '<thead><tr><th>问题分类</th><th>检出数</th><th>占比</th><th>已确认</th><th>HOLD</th></tr></thead>'
+        '<tbody>' + ''.join(body) + '</tbody></table>'
+        f'<div class="summary-table-note">分母为全部检出问题（含 HOLD）共 {int(total)} 条；'
+        '占比按分类降序，已确认与 HOLD 分列，避免把待裁定疑点混入确认问题。</div>'
+    )
+
+
 def _build_problem_summary_rows(issues):
     severity_keys = ['fatal', 'serious', 'general', 'suggestion']
     labels = {'fatal': '致命', 'serious': '严重', 'general': '一般', 'suggestion': '建议'}
@@ -7660,32 +7838,6 @@ def _build_problem_summary_rows(issues):
             row[f'{key}_label'] = labels[key]
         rows.append(row)
     return rows
-
-
-# v2 第 8 节：十项检查项 → 六维度映射，用于「通过项列举」
-TEN_CHECK_ITEMS = [
-    '标点符号', '错别字', '单位', '术语', '语法',
-    '格式', '结构', '索引与交叉引用', '法规', '语义',
-]
-
-_CHECK_ITEM_TO_DIMENSION = {
-    '标点符号': '语言质量', '错别字': '语言质量', '语法': '语言质量',
-    '术语': '术语一致性',
-    '结构': '逻辑完整性',
-    '索引与交叉引用': '交叉引用',
-    '法规': '安全合规',
-    '单位': '格式规范', '格式': '格式规范', '语义': '格式规范',
-}
-
-
-def _build_passed_items_line(issues):
-    """v2 第 8 节：通过项压成一段单行列举，不要展开、不要重复。"""
-    hit_dimensions = {_issue_dimension(issue) for issue in issues}
-    passed = [item for item in TEN_CHECK_ITEMS
-              if _CHECK_ITEM_TO_DIMENSION[item] not in hit_dimensions]
-    if not passed:
-        return '本次审核十项检查项均有检出，无完全通过项。'
-    return '、'.join(passed) + '：本次审核未发现问题。'
 
 
 def _group_issues_by_severity(issues):
@@ -8106,14 +8258,23 @@ def _generate_review_html_content(review, doc, issues):
     doc_name = doc.filename if doc else f"文档{review.document_id}"
     content = getattr(doc, 'content', '') if doc else ''
     metadata = _extract_document_metadata(doc, content)
-    report_issues = _prepare_report_issues(issues, content)
+    all_report_issues = _prepare_report_issues(issues, content)
+    hold_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() == 'hold'
+    ]
+    report_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() != 'hold'
+    ]
     summary_rows = _build_problem_summary_rows(report_issues)
+    category_ratio_rows = _build_category_ratio_rows(all_report_issues)
+    category_ratio_html = _build_category_ratio_html(category_ratio_rows, len(all_report_issues))
     grouped_issues = _group_issues_by_severity(report_issues)
     issue_index_map = _build_global_issue_index(grouped_issues)
     verdict = _build_report_verdict(report_issues)
     conclusion = _build_report_conclusion(report_issues)
     feedback_advice = _build_feedback_advice(report_issues)
-    passed_items_line = _build_passed_items_line(report_issues)
     nav_items = []
     for severity in ['fatal', 'serious', 'general', 'suggestion']:
         entries = grouped_issues.get(severity) or []
@@ -8140,7 +8301,7 @@ def _generate_review_html_content(review, doc, issues):
         .meta-card {{ background: linear-gradient(180deg, #ffffff, #f8fbff); border: 1px solid #e2eaf5; border-radius: 16px; padding: 15px 16px; }}
         .meta-label {{ font-size: 12px; color: var(--muted); margin-bottom: 8px; }}
         .meta-value {{ font-weight: 700; line-height: 1.5; }}
-        .summary-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0 10px; }}
+        .summary-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 18px 0 10px; }}
         .summary-card {{ padding: 18px 14px; text-align: center; border-radius: 18px; color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.12); }}
         .summary-card .num {{ font-size: 30px; font-weight: 800; }}
         .summary-card .label {{ font-size: 13px; margin-top: 6px; opacity: 0.92; }}
@@ -8148,6 +8309,7 @@ def _generate_review_html_content(review, doc, issues):
         .card-serious {{ background: linear-gradient(135deg, #d97706, var(--serious)); }}
         .card-general {{ background: linear-gradient(135deg, #4b5563, var(--general)); }}
         .card-suggestion {{ background: linear-gradient(135deg, #15803d, var(--suggestion)); }}
+        .card-hold {{ background: linear-gradient(135deg, #7c3aed, #a78bfa); }}
         .callout {{ border: 1px solid #cfe0f5; border-radius: 18px; padding: 18px 20px; background: linear-gradient(180deg, #f8fbff, #f1f6fc); line-height: 1.8; color: #2a4365; }}
         .issue {{ border: 1px solid #e4e7ed; border-radius: 18px; padding: 18px 20px; margin: 12px 0; background: #fff; box-shadow: 0 6px 18px rgba(15, 35, 60, 0.04); }}
         .issue.confirmed {{ border-left: 5px solid #67c23a; background: #f0f9eb; }}
@@ -8196,6 +8358,10 @@ def _generate_review_html_content(review, doc, issues):
         .compare-label {{ font-weight: 700; color: #163f6f; margin-bottom: 8px; }}
         .report-nav {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 18px; }}
         .report-nav a {{ color: #174e83; background: #eef6ff; border: 1px solid #cfe0f5; border-radius: 999px; padding: 7px 12px; text-decoration: none; font-size: 13px; font-weight: 700; }}
+        .ratio-track {{ width: 120px; height: 8px; background: #e8eff8; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }}
+        .ratio-fill {{ height: 100%; background: linear-gradient(90deg, #2f76c9, #67c23a); border-radius: 999px; }}
+        .ratio-value {{ color: #174e83; font-weight: 700; }}
+        .framework-table td {{ line-height: 1.65; }}
         h3 {{ margin: 22px 0 12px; }}
         .severity-fatal {{ color: var(--fatal); }}
         .severity-serious {{ color: var(--serious); }}
@@ -8222,19 +8388,26 @@ def _generate_review_html_content(review, doc, issues):
         </div>
         </div>
         <div class="section">
-        <h2>二、审核范围与依据</h2>
+        <h2>二、审核结构化框架</h2>
         <div class="callout">
             <div><strong>审核范围：</strong>全文档（{metadata['page_count']} 页 / {metadata['section_count']} 章节）</div>
+            <div><strong>审核路径：</strong>规则/知识库/AI/人工基线命中 → 文档证据核验 → 确认或 HOLD → 报告输出</div>
+            <div><strong>判定前提：</strong>产品分类与目标市场、人工批注、关键页渲染；缺依据的疑点进入 HOLD，不强行定级</div>
             <div><strong>内容维度：</strong>格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用</div>
-            <div><strong>审核依据（P0–P5）：</strong></div>
-            <ul>
-                <li>P0 平台规则库（10 大分类）</li>
-                <li>P1 中文风格指南</li>
-                <li>P2 英文风格指南</li>
-                <li>P3 错误清单</li>
-                <li>P4 公司特定规范</li>
-                <li>P5 人工裁定沉淀（CYY 人工审核经验基线）</li>
-            </ul>
+        </div>
+        <table class="framework-table" style="margin-top:12px">
+            <thead><tr><th>审核层级</th><th>核验对象</th><th>判定方式</th><th>输出状态</th></tr></thead>
+            <tbody>
+                <tr><td>文档级</td><td>封面、版本、页码、章节结构、全文完整性</td><td>元数据 + 结构规则 + 人工基线</td><td>已确认 / HOLD</td></tr>
+                <tr><td>章节级</td><td>目录、标题、编号、跨章节引用、前后一致性</td><td>结构规则 + 交叉引用核验</td><td>已确认 / HOLD</td></tr>
+                <tr><td>段落级</td><td>术语、语义、流程步骤、对象同一性</td><td>术语库 + AI 语义核验</td><td>已确认 / HOLD</td></tr>
+                <tr><td>语句级</td><td>语法、拼写、标点、单位、空格、括号、引号</td><td>确定性规则 + 词库</td><td>已确认</td></tr>
+                <tr><td>视觉级</td><td>图表、页脚、版式、图标、渲染后才能确认的疑点</td><td>视觉疑点核验</td><td>HOLD / 人工复核</td></tr>
+            </tbody>
+        </table>
+        <div class="callout" style="margin-top:12px">
+            <div><strong>审核说明：</strong>按格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用六维归类；致命/严重/一般/建议按影响放行、一致性与可读性分级；HOLD 表示证据不足、转人工裁定，单独统计，不计入已确认问题。</div>
+            <div><strong>审核依据：</strong>P0 规则库、P1/P2 中英文风格指南、P3 错误清单、P4 公司规范、P5 人工裁定沉淀。</div>
         </div>
         </div>
 
@@ -8245,7 +8418,10 @@ def _generate_review_html_content(review, doc, issues):
             <div class="summary-card card-serious"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'serious')}</div><div class="label">严重</div></div>
             <div class="summary-card card-general"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'general')}</div><div class="label">一般</div></div>
             <div class="summary-card card-suggestion"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'suggestion')}</div><div class="label">建议</div></div>
+            <div class="summary-card card-hold"><div class="num">{len(hold_issues)}</div><div class="label">待裁定 HOLD</div></div>
         </div>
+        <div class="summary-table-note">已确认问题 {len(report_issues)} 条；待裁定疑点 {len(hold_issues)} 条，单独列在下方，不计入已确认问题总数。</div>
+        {category_ratio_html}
         </div>
         <div class="section">
         <h2>四、分级问题清单</h2>
@@ -8322,6 +8498,30 @@ def _generate_review_html_content(review, doc, issues):
         </div>
 """
 
+    if hold_issues:
+        html += """
+        <h3 id="hold-list">待裁定疑点（HOLD）</h3>
+        <p class="summary-table-note">以下疑点已保留原文、位置与建议，但证据不足或涉及视觉/语义判断，需人工复核（HOLD）；不计入已确认问题。</p>
+        <table id="hold-table">
+            <thead><tr><th>#</th><th>位置</th><th>规则</th><th>原文</th><th>待裁定原因</th><th>建议</th></tr></thead>
+            <tbody>
+"""
+        for index, issue in enumerate(hold_issues, 1):
+            html += f"""
+            <tr>
+                <td>H{index:03d}</td>
+                <td>{html_lib.escape(str(_format_issue_location(issue, content)))}</td>
+                <td>{html_lib.escape(str(_issue_value(issue, 'rule', '') or _issue_value(issue, 'category', '') or '-'))}</td>
+                <td><span class="context">{html_lib.escape(str(_issue_value(issue, 'original_text', '') or '-'))}</span></td>
+                <td>{html_lib.escape(str(_issue_value(issue, 'hold_reason', '') or 'needs_human_review'))}</td>
+                <td>{html_lib.escape(str(_format_issue_suggestion(issue) or '-'))}</td>
+            </tr>
+"""
+        html += """
+            </tbody>
+        </table>
+"""
+
     html += f"""
         </div>
         <div class="section">
@@ -8329,7 +8529,6 @@ def _generate_review_html_content(review, doc, issues):
         <div class="callout">
             <div><strong>判定结果:</strong> {html_lib.escape(verdict)}</div>
             <div><strong>结论说明:</strong> {html_lib.escape(conclusion)}</div>
-            <div><strong>通过项:</strong> {html_lib.escape(passed_items_line)}</div>
             <div><strong>复审建议:</strong> {html_lib.escape(feedback_advice[0])}</div>
         </div>
         </div>
@@ -11285,6 +11484,145 @@ def _run_manual_engineering_audit(content, file_type=None):
 
     document_language = detect_language(content)
 
+    # 版本标签冒号：人工批注实例「版本 2.0」缺冒号（001396/001397 第 1 页）。
+    # 只匹配「版本/Version + 版本号」，不碰版本记录表头。
+    for match in re.finditer(
+        r'(?P<label>版本|Version)\s*(?P<colon>[:：])?\s*(?P<num>[Vv]?\d+(?:\.\d+)+)',
+        content,
+        re.IGNORECASE,
+    ):
+        if match.group('colon'):
+            continue
+        label = match.group('label')
+        num = match.group('num')
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-LABEL-001',
+            '格式规范',
+            f'{label}：{num}' if re.search(r'[\u4e00-\u9fff]', label) else f'{label}: {num}',
+            '版本标签后应使用冒号，再写版本号。',
+            '人工审核批注 - 版本标签冒号',
+            'general',
+            92,
+        )
+
+    # 倍数乘号：5x → 5×（人工批注 001397 第 4 页）。
+    for match in re.finditer(r'(?<![\w.])(?P<num>\d+(?:\.\d+)?)x\b', content):
+        num = match.group('num')
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'HR011',
+            '符号规范',
+            f'{num}×',
+            '倍数应使用乘号 ×，不要用字母 x 代替。',
+            '英文技术文档写作规范 §3.4 数学符号',
+            'general',
+            90,
+        )
+
+    # 重复右括号：)) → )（人工批注 001397 第 14 页）。
+    for match in re.finditer(r'\)\)', content):
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-PUNCT-003',
+            '标点符号',
+            ')',
+            '右括号重复，删除一个。',
+            '人工审核批注 - 括号重复',
+            'general',
+            90,
+        )
+
+    # 正文直引号 → 弯引号（人工批注 001397 第 13 页「引号反向了」）。
+    # 只处理成对包住短语的直引号，避免把 inch/inch 单位或代码符号当引号。
+    for match in re.finditer(r'"([^"\n]{2,80})"', content):
+        inner = match.group(1)
+        if re.search(r'\d\s*$', inner) or re.search(r'[=<>{}]', inner):
+            continue
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-QUOTE-002',
+            '标点符号',
+            f'“{inner}”',
+            '英文正文中的直接引语应使用弯引号“”，不要使用直引号"。',
+            '英文技术文档写作规范 - 引号规范',
+            'general',
+            90,
+        )
+
+    # 行内括号不配对（人工批注 001397 第 14 页「缺少反括号」）。
+    # 只扫正文行，跳过代码/命令/超长行，避免把代码示例当正文。
+    for match in re.finditer(r'^.*$', content, re.MULTILINE):
+        line = match.group(0)
+        stripped = line.strip()
+        if not stripped or len(stripped) > 240 or '(' not in stripped:
+            continue
+        if stripped.count('(') <= stripped.count(')'):
+            continue
+        if re.match(r'(?:#|```|def |class |if |for |while |print\(|import |from )', stripped):
+            continue
+        add_issue(
+            match.start() + len(line) - len(line.lstrip()),
+            match.start() + len(line.rstrip()),
+            stripped,
+            'DOC-BRACKET-001',
+            '标点符号',
+            stripped + ')' if not stripped.endswith(')') else stripped,
+            '行内左括号缺少对应的右括号，请补齐或删除多余左括号。',
+            '人工审核批注 - 括号配对',
+            'general',
+            90,
+        )
+
+    # 未声明的命令行短选项（人工批注 001396/001397 第 12 页「-v 未在参数表/命令格式声明」）。
+    # 命令既可能独占一行（file c -v），也可能嵌在正文里（执行 zarc -v 命令），
+    # 因此按「小写命令词 + 短选项」识别；只有该选项在参数表/选项说明里从未出现时才报告。
+    _command_options = defaultdict(list)
+    for opt_match in re.finditer(
+        r'(?<![\w-])(?P<cmd>[a-z][a-z0-9_.-]{1,30})\s+(?P<opt>-\w{1,2})(?![-\w])',
+        content,
+    ):
+        _command_options[opt_match.group('opt')].append((
+            opt_match.start() + len(opt_match.group('cmd')) - 1,
+            f"{opt_match.group('cmd')[-1]} {opt_match.group('opt')}",
+        ))
+
+    for option, command_hits in _command_options.items():
+        # 本轮只启用人工已确认的 -v 场景；其他短选项缺少参数表结构，先不自动判定，
+        # 避免把 -i/-z/-t 这类已在使用但未被本规则解析到的合法选项误报。
+        if option != '-v':
+            continue
+        # 说明性上下文（参数表、选项说明）里出现过，视为已声明，不报。
+        declared_in_explanation = False
+        for occ in re.finditer(re.escape(option), content):
+            occ_line = content[content.rfind('\n', 0, occ.start()) + 1:content.find('\n', occ.start())]
+            if re.search(r'参数|选项|含义|说明|描述|默认|Parameter|Option|Description|Default', occ_line, re.IGNORECASE):
+                declared_in_explanation = True
+                break
+        if declared_in_explanation:
+            continue
+        for start, snippet in command_hits[:5]:
+            add_issue(
+                start,
+                start + len(snippet),
+                snippet,
+                'DOC-CLI-001',
+                '信息完整性',
+                f'在参数表/命令格式中补充 {option} 的说明，或删除未声明选项。',
+                f'命令行使用了 {option}，但参数表、命令格式和正文均未声明该选项。',
+                '人工审核批注 - 命令行选项未声明',
+                'general',
+                88,
+            )
+
     title_window = content[:1200]
     for match in re.finditer(r'\bserise\b', title_window, re.IGNORECASE):
         add_issue(
@@ -11536,23 +11874,26 @@ def _run_manual_engineering_audit(content, file_type=None):
 
     # 数值范围波浪号两侧空格：L~5 μL / 100~200 属范围写法，波浪号两侧应各留一个空格。
     # 人工批注实例：000956「~ 两侧缺空格」、001397「~ 左侧缺空格」。
-    # 守卫：只匹配「数字或单位字母 + ~ + 数字」，排除版本号/正则/标识符中的 ~。
-    for match in re.finditer(r'(?<=[\dA-Za-z])~(?!~)\s*\d', content):
-        left = content[max(0, match.start() - 12):match.start()]
-        right = content[match.end():match.end() + 12]
-        # 左侧是长英文单词且无数字（如 Type~Name 标识符）→ 跳过
-        if re.search(r'[A-Za-z]{3,}$', left) and not re.search(r'\d', left[-6:]):
+    # 守卫：只匹配「数字（可带单位） + ~ + 数字（可带单位）」；左右空格分开捕获，
+    # 任一侧缺空格都要报，且 original_text 必须是完整范围，不能只截到 ~ 和右侧数字。
+    for match in re.finditer(
+        r'(?<![\w.])'
+        r'(?P<left>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)'
+        r'(?P<left_space>\s*)~(?P<right_space>\s*)'
+        r'(?P<right>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)',
+        content,
+    ):
+        if match.group('left_space') and match.group('right_space'):
             continue
-        # 波浪号两侧本来就都有空格 → 跳过
-        if match.start() > 0 and content[match.start() - 1].isspace() and re.match(r'\s', right):
-            continue
+        left = match.group('left')
+        right = match.group('right')
         add_issue(
             match.start(),
             match.end(),
             match.group(0),
             'DOC-SPACE-007',
             '空格与排版',
-            content[max(0, match.start() - 1):match.start()] + ' ~ ' + content[match.start() + 1:match.end()],
+            f'{left} ~ {right}',
             '数值范围的波浪号两侧应各保留一个空格（如 2 μL ~ 5 μL）。',
             '人工审核批注 - 数值范围波浪号空格',
             'general',
@@ -14709,6 +15050,11 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             })
             if issue.get("check_type"):
                 persisted_position["check_type"] = issue["check_type"]
+            page_number = _issue_page_number(issue, persisted_position)
+            anchor_bbox = issue.get("anchor_bbox")
+            if not anchor_bbox:
+                bbox = persisted_position.get("bbox") or persisted_position.get("rect")
+                anchor_bbox = json.dumps(bbox, ensure_ascii=False) if bbox else ""
             create_issue(db=db, issue=IssueCreate(
                 review_id=review_id,
                 severity=issue["severity"],
@@ -14725,6 +15071,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 position=json.dumps(persisted_position, ensure_ascii=False) if persisted_position else issue.get("position", ""),
                 status=str(issue.get("status") or "pending"),
                 providers=issue.get("providers", None),
+                publish_state=_review_issue_publish_state(issue),
+                hold_reason=str(issue.get("hold_reason") or ""),
+                page_number=page_number,
+                anchor_text=str(issue.get("original_text") or ""),
+                anchor_bbox=str(anchor_bbox or ""),
+                section_path=str(issue.get("chapter") or issue.get("section_path") or ""),
+                evidence_type=str(issue.get("evidence_type") or issue.get("source") or ""),
             ))
 
         review_ai_usage = {

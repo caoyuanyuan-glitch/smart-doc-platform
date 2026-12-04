@@ -179,51 +179,87 @@ def _platform_covered_spans(source: str, words: list[str]) -> dict[str, list[tup
 
 _CN_WORD_CACHE: dict[str, bool] = {}
 
-# 高频虚词/量词/方位词——它们可以自由跟在名词或动词后构成正常短语。
-# 错词末字若是这些字，说明它很可能是**正常用法**（如 `表示该仪器`、
-# `展示数据`、`连读现象`），不能当错别字报。
-_CN_FUNCTION_CHARS = set(
-    "该此这那每各某本该等种类项条个些位只把被让使给对从向到在於于为"
-    "以与和或及並并且则即如若虽但却而其所以如若上下中内外前后时"
-    "地得着了过吗呢吧啊呀哦嗯"
-)
 
+def _chinese_dict_freq(word: str) -> int:
+    """该词在 jieba 词典中的词频；词典里没有 → 0。
 
-def _is_legal_chinese_word(word: str) -> bool:
-    """该词是否是正常中文构词（可独立成词）。
+    ⚠️ 必须先 `jieba.initialize()`：jieba 的词典是**惰性加载**的，
+    未初始化时 `jieba.dt.FREQ` 只有极少条目，`展示` 会被误读成 0
+    （真实词频 2204），导致「错词非词典词」判据全线失效。
 
-    判据（两级）：
-      1. jieba 能整词切出 → 正常构词；
-      2. 被切碎但**末字是高频虚词** → 仍是正常短语
-         （`表示该` = 表示 + 该、`展示数据` = 展示 + 数据）；
-      3. 被切碎且末字是实词 → 形态上就是错的
-         （`即刻置` = 即刻 + 置、`涡漩` = 涡 + 漩）。
-
-    实测对照（知识库 15 条中文错词）：
-      判为非正常构词（可直报）→ `涡漩` `即刻置` `包含序` `缀述` `表示如`
-      判为正常构词（需溯源同文档）→ `表示该` `展示` `连读` `清洗液`
-                                `操作平台` `总毒基` `线揽` `液枪取`
-                                `传侍分` `户交户界`
-
-    jieba 不可用时**保守返回 True**（视为合法词）——宁可漏报也不误报。
+    jieba 不可用时返回 -1（表示「无法判定」）。
     """
-    text = str(word or "").strip()
-    if not text:
-        return True
-    if text in _CN_WORD_CACHE:
-        return _CN_WORD_CACHE[text]
     try:
         import jieba
-        pieces = [seg for seg in jieba.cut(text) if seg.strip()]
-        if len(pieces) == 1:
-            legal = True
-        else:
-            last_char = text[-1]
-            legal = last_char in _CN_FUNCTION_CHARS
+        jieba.setLogLevel(20)
+        jieba.initialize()
+        return int(jieba.dt.FREQ.get(word, 0))
     except Exception:
-        legal = True
-    _CN_WORD_CACHE[text] = legal
-    return legal
+        return -1
+
+
+def _is_single_char_variant(wrong: str, correct: str) -> bool:
+    """错词与正确写法是否只差**一个字**（词长相同）。
+
+    中文错别字的核心形态特征：把某个字写成了形近/同音的另一个字，
+    **词的长度不变**。而「多一字」「少一字」（`即刻置`→`立即`、
+    `包含序`→`包括`）和「整词语义替换」（`展示`→`显示`）属于别的类别，
+    不能靠形态判定——它们要么可能是正常短语，要么是术语选择。
+    """
+    w, c = str(wrong or ""), str(correct or "")
+    if len(w) != len(c) or len(w) < 2:
+        return False
+    return sum(1 for a, b in zip(w, c) if a != b) == 1
+
+
+def _is_chinese_shape_typo(wrong: str, correct: str) -> bool:
+    """该对照是否属于「一字之差 + 错词不构成中文词」的强形态证据。
+
+    这是中文版的「非词典词」层，与英文通道的 `_is_dictionary_word` 同构：
+    判"错"的依据来自词典本身，不来自推断。
+
+    三个条件缺一不可：
+
+    1. **只差一个字**（`_is_single_char_variant`）
+       —— 排除增字/减字类（`即刻置`→`立即`、`包含序`→`包括`）。
+    2. **错词本身不在 jieba 词典里**（词频 = 0）
+       —— 排除「本身是合法词」的情况（`连读` freq=3、`清洗液` freq=3、
+       `展示` freq=2204 都是正常词，只是术语选择问题）。
+    3. **正确写法是合法词或合法构词**
+       —— 排除「两边的写法都不是词」这种无法定向的情况。
+
+    实测对照（知识库 15 条中文错词）：
+
+    | 判据成立 | 对照 | 正确写法 |
+    |---|---|---|
+    | ✅ 跨文档可报 | `涡漩`→`涡旋`、`液枪取`→`液枪器`、`传侍分`→`传待分`、`缀述`→`赘述`、`线揽`→`线缆` | 均为真错别字（知识库划词 A/B 级先例） |
+    | ❌ 只在溯源文档报 | `连读`→`链接`、`清洗液`→`清洁剂`、`展示`→`显示` | 错词本身是合法词 → 可能是正常用法 |
+    | ❌ 只在溯源文档报 | `即刻置`→`立即`、`包含序`→`包括`、`表示如`/`表示该`→`表明`、`户交户界`→`交互`、`总毒基`→`汇总基因组覆盖度` | 词长不同 → 不是错别字，是增字/减字/语义替换 |
+
+    ⚠️ 反面教材（2026-12-03 实测纠正）：曾用「jieba 切碎成两个词 + 末字是实词」
+    当"形态非法"判据，结果把 1408 原文「即刻**置于**PCR 仪中」（副词+动词+介词，
+    语法完全正确）判成错别字并上报 6 条。**分词形态不能区分「错别字」与
+    「合法短语被切碎」**——`即刻置` 被切成「即刻」+「置」正是分词器的正常行为。
+    """
+    if not _is_single_char_variant(wrong, correct):
+        return False
+    wrong_freq = _chinese_dict_freq(wrong)
+    if wrong_freq < 0:            # jieba 不可用 → 保守不判
+        return False
+    if wrong_freq > 0:             # 错词本身是合法词 → 不是错别字
+        return False
+    correct_freq = _chinese_dict_freq(correct)
+    if correct_freq > 0:
+        return True
+    # 正确写法词典里也没有 → 至少要能整词切出（合法构词）
+    try:
+        import jieba
+        jieba.setLogLevel(20)
+        jieba.initialize()
+        pieces = [seg for seg in jieba.cut(correct) if seg.strip()]
+        return len(pieces) == 1
+    except Exception:
+        return False
 
 
 def _same_source_document(entry, doc_id: str) -> bool:
@@ -241,12 +277,81 @@ def _same_source_document(entry, doc_id: str) -> bool:
     平台已有同类先例：`learned_patch.check_learned_patches` 同样把学到的
     替换对绑定到来源文档，理由完全一致。
     """
+    return bool(_matching_source_doc(entry, doc_id))
+
+
+def _matching_source_doc(entry, doc_id: str) -> str:
+    """返回溯源文档号中与当前审核文档匹配的那个；不匹配返回空串。
+
+    `doc_id` 传的是文件名（如 `H-020-001408-00 DNBSEQ-T7+RS ...pdf`），
+    溯源文档号是 `H-020-001408-00` 形式，用子串匹配即可。
+    """
     if not doc_id:
+        return ""
+    for doc in getattr(entry, "source_docs", None) or []:
+        if doc and doc in doc_id:
+            return doc
+    return ""
+
+
+def _source_page_gate(entry, doc_no: str, page: int) -> bool:
+    """页级溯源闸：命中页必须落在人工划词的页上。
+
+    划词证据精确到页，且**页级证据有实际约束力**——实测
+    `表示该→表明` 溯源 H-020-001181-00 p11：
+
+      · p11  「表示该运输包装件可安全暴露的大气压力范围」
+              ← 同行相邻列写的是「表明」，是**真错**
+      · p13  「表示该仪器仅供科研使用」← 符号表法定表述，正常
+      · p74  「○：表示该有害物质……」      ← SJ/T 11364 环保标识
+                                           **法定标准原文**，不能报
+
+    文档级绑定挡不住这种情况——三处都在同一份文档里。必须落到页级。
+
+    该条目对 `doc_no` **没有**页码标注时（只有文档号）→ 退回文档级，
+    不限制页。
+    """
+    pages = getattr(entry, "source_pages", None) or {}
+    allowed = pages.get(doc_no)
+    if not allowed:
+        return True
+    return page in allowed
+
+
+def _chinese_splice_legal(source: str, wrong: str, end: int) -> bool:
+    """命中处**后接字符**是否与错词末字构成合法中文词。
+
+    判据：若 `错词末字 + 后接字符` 是一个合法中文词（jieba 词典 freq > 0），
+    说明原文该处是一个**合法构词**，错词只是更长合法词的左半截
+    （如 `即刻置` + `于` → `置于` freq=1028），不是错别字 → 不报。
+
+    这条判据是为了解决知识库条目本身有误的情况：知识库 R-B2 记
+    `即刻置→立即` 溯源 p65，但 p65 原文是「即刻置于PCR 仪中」
+    （副词+动词+介词，语法完全正确）——**条目本身是假阳性来源**。
+    不能为此写死规则，须有通用判据。
+
+    实测（2026-12-04，177 份 PDF + 21 份 DB 文档全量扫描）：
+      · 被此判据排除的 93 处命中**全部是合法用法**
+        （88 处「即刻置于PCR 仪中」+ 5 处「表示该位点 / 该区域 / 如果」）；
+      · 真错别字**零误伤**：`涡漩` 的 18 处续接均为「漩振」(freq=0)，
+        全部保留。
+
+    ⚠️ 只看**后接**，不看前接。理由：中文里「错词是更长合法词的左半截」
+    是最常见的合法短语形态（紧跟一个动词/介词）；前接形态在实测的真错里
+    从未出现，若加前接检查会引入不必要的漏报。
+    """
+    if end >= len(source):
         return False
-    docs = getattr(entry, "source_docs", None) or []
-    if not docs:
+    nxt = source[end]
+    if not ("\u4e00" <= nxt <= "\u9fff"):
         return False
-    return any(doc in doc_id for doc in docs)
+    pair = wrong[-1] + nxt
+    freq = _chinese_dict_freq(pair)
+    if freq < 0:
+        # jieba 不可用 → 无法判定。保守起见按「合法」处理（不报），
+        # 宁可漏一条也不制造一条误报。
+        return True
+    return freq > 0
 
 
 def _check_en_typos(
@@ -257,20 +362,33 @@ def _check_en_typos(
 ) -> list[dict]:
     """英文错词检测。
 
-    两层判据（按错词本身的词典合法性分层）：
+    三层判据（按错词本身的词典合法性分层）：
 
-    **第一层 · 非词典词**（如 `Pirmer` / `Mangement` / `teh`）
+    **第一层 · 非词典词**（如 `Pirmer` / `Mangement` / `teh` / `consumbles`）
         词典里根本没有这个词，它在英文中不可能是正确写法。
         知识库又给出了划词证据 → **直接报**，不要求文档内共现。
         误报风险为零：判"错"的依据来自词典本身，不来自我的推断。
+        **不加页级闸**：实测 `consumbles` 知识库只标 p14，但 p4 也是真错
+        （两处均为 "equipment, reagent, and consumbles"）→ 页级闸会漏。
 
-    **第二层 · 本身是合法词**（如 `includes` / `sing` / `waster`）
-        这些词在英文里确有合法用法（如 `includes` 在"包含"义上完全正常），
+    **第二层 · 派生拼写**（如 `waster`→`waste`、`predication`→`prediction`）
+        错词是合法词典词，但与正确写法只差一个字母（插入/删除型），
+        形态关系本身是拼写失误的强证据。判据：
+          · 正确写法必须在本文档出现（确立基线）；
+          · 正确写法出现次数 ≥ 错词出现次数（否则本文档本来就在用那个变体）；
+          · 错词不是技术术语/缩写（`T-Regent` 可能是产品型号）。
+        **不加溯源文档/页码闸**：派生拼写的形态证据独立于人工划词位置。
+
+    **第三层 · 合法词且非派生**（如 `twp`→`two`、`sing`→`single`、
+        `includes`→`types`）
+        这些词在英文里确有合法用法（`includes` 在"包含"义上完全正常），
         知识库里那条是**特定文档语境**下的裁定。
-        只有当**正确写法也在同一文档出现**时，才说明该文档已确立基线，
-        错词才是不一致 → 报。否则不报。
+        判据：溯源文档 + **标注页** + 文档内正确写法出现 → 报。
+        页级闸不可省：`includes` 在别的文档里报就是误报
+        （"The main unit includes ..." 是正常语法）。
 
-    知识库 22 条英文对照里，第一层 15 条、第二层 7 条。
+    知识库 21 条英文对照里，第一层 11 条、第二层 8 条、第三层 3 条
+    （`twp`/`sing`/`includes`；`waster`/`predication`/`T-Regent` 走第二层）。
     """
     issues: list[dict] = []
     if not source or not source.strip():
@@ -307,35 +425,38 @@ def _check_en_typos(
         # 派生拼写：错词 = 正确写法 ± 1 个字母（waste → waster）。
         # 这类错词在英语词典里是**合法词**（waster 是个真词），
         # 平台拼写通道查不出（实测 COMMON/FORCED 均无、非词典词判据不成立），
-        # 但「多/少一个字母」的形态关系本身就是拼写失误的强证据，
-        # 配合「正确写法在本文档出现」的基线判据即可判定。
+        # 但「多/少一个字母」的形态关系本身就是拼写失误的强证据。
         derivative = _is_insertion_derivative(wrong, correct)
+        src_doc = _matching_source_doc(entry, doc_id)
 
-        if not non_word:
-            if derivative:
-                # 派生拼写层：正确写法必须在本文档出现（确立基线），
-                # 且错词不能是技术术语/缩写（T-Regent 可能是产品型号）。
-                # 再加「错词是少数派」：正确写法出现次数必须 ≥ 错词出现次数，
-                # 否则本文档本来就在用那个变体（如 predication 变体），
-                # 报了就是误报。实测 1409：waste×120 vs waster×2 → 稳过。
-                if not correct_count:
-                    continue
-                if correct_count < len(hits):
-                    continue
-                if _is_technical_or_abbreviation(wrong):
-                    continue
-            else:
-                # 第三层：仅溯源同一文档才报。
-                # 跨文档套用会把一篇的用词习惯当另一篇的错误（实测：
-                # `waster container` 在非溯源文档里报就是误报、
-                # `The main unit includes ...` 是正常语法）。
-                if not _same_source_document(entry, doc_id):
-                    continue
-                if not correct_count:
-                    continue
+        eligible: list[tuple[int, int, str]] = []
+        if non_word:
+            # 第一层：非词典词 → 全部命中位置都可报。
+            eligible = list(hits)
+        elif derivative:
+            # 第二层：派生拼写 → 文档内基线 + 频次基线 + 非技术术语。
+            if not correct_count:
+                continue
+            if correct_count < len(hits):
+                continue
+            if _is_technical_or_abbreviation(wrong):
+                continue
+            eligible = list(hits)
+        else:
+            # 第三层：合法词且非派生 → 溯源文档 + 标注页 + 文档内基线。
+            if not src_doc:
+                continue
+            if not correct_count:
+                continue
+            eligible = [
+                (s, e, surf) for s, e, surf in hits
+                if _source_page_gate(entry, src_doc, _page_at(source, s))
+            ]
+            if not eligible:
+                continue
 
         reported = 0
-        for start, end, surface in hits:
+        for start, end, surface in eligible:
             if reported >= _MAX_PER_WRONG or len(issues) >= _MAX_REPORTS:
                 break
             # 跳过平台固定短语表已覆盖的位置（避免重复上报）
@@ -370,6 +491,38 @@ def _check_en_typos(
 
 
 def _check_cn_typos(source: str, assets, doc_id: str = "") -> list[dict]:
+    """中文错词检测。
+
+    两层判据（按中文错别字的形态强度分层）：
+
+    **第一层 · 强形态**（如 `涡漩`→`涡旋`、`液枪取`→`液枪器`、
+        `传侍分`→`传待分`、`缀述`→`赘述`、`线揽`→`线缆`）
+        判据来自**中文词典本身**（`_is_chinese_shape_typo`）：
+          · 错词与正确写法只差一个字；
+          · 错词不在 jieba 词典里（词频 = 0）；
+          · 正确写法是合法词或合法构词。
+        这类对照在任何文档里出现都是错别字 → 跨文档可报，
+        **且豁免「文档内基线」**。
+
+        豁免基线的依据（实测 2026-12-04，H-020-000876-00 全文）：
+          `涡漩` 出现 **18 次**（p50/58/59/61–69/90），
+          正确写法 `涡旋` 出现 **0 次**——该文档从未确立正确基线，
+          18 处**全是真错**（全部为「涡漩振荡器」）。
+          强形态证据已经独立成立，再要求文档内基线会把 18 条真错全拦掉。
+
+    **第二层 · 合法词 / 词长不同 / 语义替换**（如 `连读`→`链接`、
+        `表示该`→`表明`、`即刻置`→`立即`）
+        错词本身可能是合法词，或属于增字/减字/语义替换——
+        **无法靠形态判定**，必须靠溯源证据：
+          · 溯源文档（文档级绑定）；
+          · 人工标注的**页**（页级闸）；
+          · 文档内正确写法出现（文档级基线）。
+        不满足 → 不报。宁可漏，不可误报。
+
+    **通用前置闸 · 续接合法词**：若错词末字 + 后接字构成合法中文词，
+    说明原文该处是合法构词（如「即刻置于」），不是错别字 → 不报。
+    见 `_chinese_splice_legal` 的实测数据。
+    """
     issues: list[dict] = []
     if not source or not source.strip():
         return issues
@@ -390,53 +543,43 @@ def _check_cn_typos(source: str, assets, doc_id: str = "") -> list[dict]:
         if wrong == correct:
             continue
 
-        # 基线判据：正确写法必须在本文档也出现
-        if correct not in source:
-            continue
-
         hits = _find_cn_occurrences(source, wrong)
         if not hits:
             continue
 
-        correct_count = source.count(correct)
+        # 强形态证据：错词本身不构成中文词 + 正确写法是合法词。
+        # 判据来自词典本身，不来自推断。
+        shape_evidence = _is_chinese_shape_typo(wrong, correct)
+        src_doc = _matching_source_doc(entry, doc_id)
 
-        # 中文错别字采用**双条件**，两条都满足才报：
-        #
-        # ① **溯源文档绑定** 或 **形态非法**
-        #    该对照是人工在某份具体文档里划词确认的。
-        #    跨文档套用会把用词习惯当错误——实测 `表示该→表明` 溯源
-        #    H-020-001181-00，在 H-020-001408-00 里"表示该仪器仅供科研使用"
-        #    完全正常（该文档"表示"用了 51 次）；`展示→显示` 溯源
-        #    H-020-001367-00，而 H-020-001408-00 的人工批注里
-        #    "上表展示的是平均产出数据量" 人工并未判为错字。
-        #    平台既有的 `learned_patch.check_learned_patches` 同样绑定来源文档。
-        #
-        #    **形态非法是第二条通路**：某些错别字在**任何**文档里都构不成词
-        #    （`即刻置` 被 jieba 切碎成「即刻」+「置」，末字是实词 →
-        #    它根本不是一个中文词，任何文档里的"即刻置"都是错的）。
-        #    实测 1408：`即刻置`×4 而 `立即`×17 → 人工确认的真缺陷，
-        #    但其溯源文档是 000876 而非 1408，只靠溯源绑定会漏掉。
-        #
-        # ② **文档内基线**：正确写法也在本文档出现，且出现次数不少于错词
-        #    （文档自身已确立该写法，错词才是少数派不一致）。
-        #    1408 实测：`立即` 17 次 vs `即刻置` 4 次 → 基线成立。
-        #
-        # 两条都过不了就不报——宁可漏，不可误报。误报是本项目最贵的成本。
-        #
-        # 注意 `操作平台→操作台` 虽形态非法（切碎成「操作」+「平台」），
-        # 但它是**术语统一**问题而非错别字——「操作平台」本身在别的语境
-        # 是正常词组（软件的操作平台）。故形态非法只放行**末字为实词**
-        # 且**正确写法是文档中高频基线**的情况（基线判据已覆盖）。
-        illegal_form = not _is_legal_chinese_word(wrong)
-        if not illegal_form and not _same_source_document(entry, doc_id):
+        # 逐命中过闸：
+        #   ① 通用 · 续接合法词（合法构词 → 不报）
+        #   ② 页级溯源闸（非强形态层必须落在人工划词的页上）
+        eligible: list[tuple[int, int, str]] = []
+        for start, end, surface in hits:
+            if _chinese_splice_legal(source, wrong, end):
+                continue
+            if not shape_evidence:
+                if not src_doc:
+                    continue
+                if not _source_page_gate(entry, src_doc, _page_at(source, start)):
+                    continue
+            eligible.append((start, end, surface))
+        if not eligible:
             continue
-        if not correct_count:
-            continue
-        if correct_count < len(hits):
-            continue
+
+        correct_count = source.count(correct)
+        if not shape_evidence:
+            # 第二层：文档内基线——正确写法也在本文档出现，
+            # 且出现次数不少于（页级闸过滤后）错词次数。
+            # 文档自身已确立该写法，错词才是少数派不一致。
+            if not correct_count:
+                continue
+            if correct_count < len(eligible):
+                continue
 
         reported = 0
-        for start, end, surface in hits:
+        for start, end, surface in eligible:
             if reported >= _MAX_PER_WRONG or len(issues) >= _MAX_REPORTS:
                 break
             context = _context(source, start, end)
@@ -451,8 +594,10 @@ def _check_cn_typos(source: str, assets, doc_id: str = "") -> list[dict]:
                 "description": (
                     f"原文片段：'{context}'；「{surface}」为已溯源的错别字"
                     f"（{entry.source or '知识库划词证据'}），"
-                    f"本文档中正确写法为「{correct}」（全文出现 {correct_count} 次）。"
-                    f"建议修改为：「{correct}」。"
+                    + (f"本文档中正确写法为「{correct}」（全文出现 {correct_count} 次）。"
+                       if correct_count else
+                       "该错词本身不构成中文词，正确写法为「{correct}」。")
+                    + f"建议修改为：「{correct}」。"
                 ),
                 "audit_basis": "知识库替换对照词库（带划词证据）",
                 "confidence": 90,

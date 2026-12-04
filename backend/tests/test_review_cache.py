@@ -2633,6 +2633,73 @@ def test_run_manual_engineering_audit_detects_missing_space_before_units():
     assert any(issue["rule"] == "DOC-UNIT-001" and issue["original_text"] == "24VDC" for issue in issues)
 
 
+def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
+    issues = review_api._run_manual_engineering_audit(
+        "Add 1 μL~2 μL, then 3 μL ~4 μL; the valid form is 5 μL ~ 6 μL.",
+        file_type="pdf",
+    )
+
+    range_issues = [issue for issue in issues if issue["rule"] == "DOC-SPACE-007"]
+    originals = {issue["original_text"] for issue in range_issues}
+    assert "1 μL~2 μL" in originals
+    assert "3 μL ~4 μL" in originals
+    assert "5 μL ~ 6 μL" not in originals
+    suggestions = {issue["original_text"]: issue["suggestion"] for issue in range_issues}
+    assert suggestions["1 μL~2 μL"] == "1 μL ~ 2 μL"
+    assert suggestions["3 μL ~4 μL"] == "3 μL ~ 4 μL"
+
+
+def test_run_manual_engineering_audit_detects_undeclared_v_option_c_fragment():
+    issues = review_api._run_manual_engineering_audit(
+        "After executing the zarc -v command, the official version is available.\n",
+        file_type="pdf",
+    )
+
+    cli_issues = [issue for issue in issues if issue["rule"] == "DOC-CLI-001"]
+    assert any(issue["original_text"] == "c -v" for issue in cli_issues)
+    assert any("-v" in issue["suggestion"] for issue in cli_issues)
+
+
+def test_category_ratio_rows_counts_confirmed_and_hold():
+    issues = [
+        {'category': '标点符号', 'publish_state': 'confirmed'},
+        {'category': '标点符号', 'publish_state': 'hold'},
+        {'category': '术语一致性', 'publish_state': 'confirmed'},
+    ]
+
+    rows = review_api._build_category_ratio_rows(issues)
+    by_category = {row['category']: row for row in rows}
+
+    assert by_category['标点符号']['count'] == 2
+    assert by_category['标点符号']['confirmed'] == 1
+    assert by_category['标点符号']['hold'] == 1
+    assert by_category['标点符号']['percent'] == 66.7
+    html = review_api._build_category_ratio_html(rows, len(issues))
+    assert '问题分类比例（含 HOLD）' in html
+    assert '标点符号' in html
+
+
+def test_ai_evidence_soft_failure_is_held_not_dropped():
+    issues = [{
+        "source": "ai",
+        "rule": "AI-VISUAL",
+        "category": "版面",
+        "severity": "suggestion",
+        "original_text": "Figure 1",
+        "context": "Figure 1 shows the workflow.",
+        "suggestion": "",
+        "description": "",
+    }]
+
+    kept, dropped = review_api._filter_ai_evidence_keep_diagnostic(issues, "Figure 1 shows the workflow.")
+
+    assert len(kept) == 1
+    assert dropped == {}
+    assert kept[0]["publish_state"] == "hold"
+    assert kept[0]["hold_reason"] == "evidence:missing_suggestion_and_description"
+    assert kept[0]["needs_human_review"] is True
+
+
 def test_run_chinese_human_baseline_rules_detects_revision_table_column_layout():
     issues = review_api._run_chinese_human_baseline_rules(
         "修订记录 修订版本 发布日期 版本 2.0 1.0 2024-01-01 2023-01-01",

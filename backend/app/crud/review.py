@@ -127,6 +127,13 @@ def create_issue(db: Session, issue: IssueCreate):
         position=issue.position,
         status=issue.status,
         providers=issue.providers,
+        publish_state=issue.publish_state or "confirmed",
+        hold_reason=issue.hold_reason or None,
+        page_number=issue.page_number,
+        anchor_text=issue.anchor_text or None,
+        anchor_bbox=issue.anchor_bbox or None,
+        section_path=issue.section_path or None,
+        evidence_type=issue.evidence_type or None,
     )
     db.add(db_issue)
     db.commit()
