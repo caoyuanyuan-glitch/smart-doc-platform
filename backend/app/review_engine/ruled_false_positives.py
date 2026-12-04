@@ -511,6 +511,56 @@ def is_ruled_positive_verdict(issue: Any) -> bool:
     return bool(_POSITIVE_VERDICT.search(text)) and not _POSITIVE_NEGATION.search(blob)
 
 
+# ── 5d. 界面字面量字段 ─────────────────────────────────────────────
+# 用户裁定：sample_、SampleID_* 等是跟随界面的字面量；同理，原文就是
+# 【sample_dt】/【SampleID】这种完整字段名时，不把字段名本身当拼写/术语/
+# 空格问题上报。只匹配“整段原文就是字段名”的短 token，避免放过整句问题。
+_UI_LITERAL_FIELD = re.compile(r"^【([^】]{1,40})】$")
+_UI_FIELD_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+_UI_LITERAL_HINT = re.compile(
+    r"拼写|错字|用词|术语|统一|一致|空格|大小写|typo|spelling|consisten|format",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_ui_literal_field(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() not in {"ai", "spellcheck"}:
+        return False
+    original = _val(issue, "original_text").strip()
+    match = _UI_LITERAL_FIELD.match(original)
+    if not match or not _UI_FIELD_TOKEN.match(match.group(1)):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    return bool(_UI_LITERAL_HINT.search(blob))
+
+
+# ── 5e. 路径/文件名中的提取空格 ────────────────────────────────────
+# PDF 文本层在路径、文件名中插入空格，AI 把它当“路径无效”。建议若只是
+# 删除空格、不改变任何字符，则属于排版伪影，不再上报。
+_PATH_SPACE_HINT = re.compile(
+    r"stray\s+space|path|file\s*name|filename|路径|文件名|多余空格",
+    re.IGNORECASE,
+)
+_PATH_SHAPE = re.compile(r"/|\\|\.(?:docx|doc|pdf|xlsx|xls|fa|fasta|gz|zip|html|csv)\b", re.IGNORECASE)
+
+
+def is_ruled_path_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PATH_SPACE_HINT.search(blob):
+        return False
+    if not _PATH_SHAPE.search(original):
+        return False
+    return re.sub(r"\s+", "", original) == re.sub(r"\s+", "", suggestion)
+
+
 # ── 总入口 ─────────────────────────────────────────────────────────
 def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
     return (
@@ -521,6 +571,8 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_unit_zh_connect(issue)
         or is_ruled_ui_label_grammar(issue)
         or is_ruled_ui_identifier_space(issue)
+        or is_ruled_ui_literal_field(issue)
+        or is_ruled_path_space(issue)
         or is_ruled_learned_patch_overfit(issue)
         or is_ruled_politeness(issue)
         or is_ruled_spacing_style(issue)

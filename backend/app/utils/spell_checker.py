@@ -119,7 +119,7 @@ TECH_TERMS_WHITELIST = {
     'spectrophotometer', 'restriction', 'fragmentation', 'mutation', 'allele', 'genotype', 'phenotype',
     'haplotype', 'phylogenetic', 'homologous', 'orthologous', 'paralogous', 'heterologous', 'polymorphism',
     'BMG', 'coli', 'pre', 'tech', 'AXYGEN', 'Thermo Fisher Scientific',
-    'metagenomics', 'thermocycler', 'thermocyclers', 'multiplexing',
+    'metagenomics', 'thermocycler', 'thermocyclers', 'multiplexing', 'subtyping',
     'omics', 'genomics', 'proteomics', 'transcriptomics', 'metabolomics',
     'epigenomics', 'lipidomics', 'spatialomics', 'spatial',
     'circularization', 'adapter', 'ligation', 'elute', 'enhancer', 'vortexer',
@@ -2653,7 +2653,6 @@ COMMON_MISSPELLINGS = {
     'usage': 'usage',
     'use': 'use',
     'useing': 'using',
-    'used': 'use',
     'useful': 'useful',
     'useless': 'useless',
     'user': 'user',
@@ -3369,6 +3368,11 @@ def _should_skip_spelling_issue(word, context, file_type=None, ignore_short_word
 
     if word.lower() in _PDF_SPELL_SKIP_WORDS:
         return True
+
+    # 相邻字母换位可构成词典中的合法词（Mismacth -> Mismatch）时，
+    # 这是拼写错误的强信号，不能被“疑似拼合词”启发式吞掉。
+    if any(_is_dictionary_word(variant) for variant in _transposition_variants(word)):
+        return False
 
     if _looks_like_joined_words(word):
         return True

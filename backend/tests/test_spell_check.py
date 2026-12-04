@@ -684,3 +684,13 @@ def test_build_response_merges_same_start_duplicates():
 
     assert len(result["errors"]) == 1
     assert result["errors"][0]["word"] == "Disgestive"
+
+
+def test_transposition_typo_is_not_mistaken_for_joined_words():
+    # Mismacth 是 Mismatch 的相邻字母换位；PDF 场景下不能被
+    # “疑似拼合词”启发式跳过，否则真实拼写错误会漏检。
+    issues = spell_checker_utils.check_spelling(
+        "Mismacth\n\nmismatch", file_type="pdf"
+    )
+
+    assert any(issue["original_text"] == "Mismacth" for issue in issues)
