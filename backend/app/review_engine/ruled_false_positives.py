@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import re
+import difflib
 from typing import Any
 
 
@@ -409,6 +410,12 @@ _SPACING_SUBSTANCE = re.compile(
 # （Tina R02 批注：单位前面缺空格 / 括号前有多余空格）
 _NUM_UNIT_TIGHT = re.compile(r"\d(?:GB|TB|MB|min|bp|mm|cm|kg|mg|mL|μL|℃|°C|rpm|VDC)")
 _PAREN_SPACE_TIGHT = re.compile(r"[A-Za-z\u4e00-\u9fff]\s+（[^）]{1,8}）")
+# 中文与数字/单位紧贴（工作液1.8 mL、个10/100）——人工明确按“单位前缺空格”上报，
+# 不能当成中英文排版风格过滤。
+_CJK_NUM_UNIT_EDGE = re.compile(
+    r"[\u4e00-\u9fff][\d]|[\d][\u4e00-\u9fff]"
+)
+_UNIT_IN_TEXT = re.compile(r"mL|μL|℃|°C|GB|TB|MB|kg|mg|bp|mm|cm|rpm")
 _SPACING_EDGE = re.compile(
     r"[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]|[=+×*/]\s*\d|\d\s*[=+×*/]"
 )
@@ -425,8 +432,15 @@ def is_ruled_spacing_style(issue: Any) -> bool:
     if _SPACING_SUBSTANCE.search(blob):
         return False
     original = _val(issue, "original_text")
+    suggestion = _val(issue, "suggestion")
     if _NUM_UNIT_TIGHT.search(original) or _PAREN_SPACE_TIGHT.search(original):
         return False  # 数字与单位空格、括号前空格：人工要求上报
+    if (
+        _UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion)
+    ) and _CJK_NUM_UNIT_EDGE.search(original):
+        # 原文是“工作液1.8 mL”这类中文-数字紧贴，AI 建议加空格；
+        # 属于人工口径的“单位前缺空格”，不能按排版风格过滤。
+        return False
     # 中英文/数字边界、描述指向括号空格、或原文本身含空格
     return (
         bool(_SPACING_EDGE.search(original))
@@ -561,6 +575,57 @@ def is_ruled_path_space(issue: Any) -> bool:
     return re.sub(r"\s+", "", original) == re.sub(r"\s+", "", suggestion)
 
 
+# ── 5f. AI 低信号建议 ─────────────────────────────────────────────
+# AI 通道会把“可以更好/建议统一”的改稿建议当成问题，实测单册可到 200+
+# 条，且多数不属于人工审核口径。这里只保留“可执行、有具体改法”的问题：
+# - severity=suggestion 的整体降级，不进主报告；
+# - 没有 suggestion 的空壳问题；
+# - 术语一致性里只是增删空格/虚词、没有真实异形词证据的建议。
+_TERM_NORMALIZE = re.compile(r"[\s：:，,。.、；;×]+")
+
+
+def _is_typo_like_pair(original: str, suggestion: str) -> bool:
+    left = _TERM_NORMALIZE.sub("", original or "")
+    right = _TERM_NORMALIZE.sub("", suggestion or "")
+    if not left or not right or left == right:
+        return False
+    ratio = difflib.SequenceMatcher(None, left, right).ratio()
+    return ratio >= 0.75 and abs(len(left) - len(right)) <= 3
+
+
+def is_ruled_ai_non_actionable(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    severity = _val(issue, "severity").strip().lower()
+    if severity == "suggestion":
+        return True
+    suggestion = _val(issue, "suggestion").strip()
+    if not suggestion:
+        # 只有带 severity 的真实落库问题才按“空建议”丢弃；兼容只传
+        # original_text/description 的规则级单测与中间对象。
+        return bool(severity)
+    if _val(issue, "category").strip() == "术语一致性":
+        original = _val(issue, "original_text")
+        if (
+            (_UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion))
+            and _CJK_NUM_UNIT_EDGE.search(original)
+        ):
+            return False
+        blob = " ".join(
+            _val(issue, key) for key in ("description", "rule", "suggestion")
+        )
+        concrete = (
+            _TERM_CONCRETE.search(blob)
+            or _CJK_TERM_PAIR.search(blob)
+            or _ASCII_TERM_PAIR.search(blob)
+            or len(_QUOTED_TERM.findall(blob)) >= 2
+        )
+        if _is_typo_like_pair(original, suggestion) or concrete:
+            return False
+        return True
+    return False
+
+
 # ── 总入口 ─────────────────────────────────────────────────────────
 def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
     return (
@@ -573,6 +638,7 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_ui_identifier_space(issue)
         or is_ruled_ui_literal_field(issue)
         or is_ruled_path_space(issue)
+        or is_ruled_ai_non_actionable(issue)
         or is_ruled_learned_patch_overfit(issue)
         or is_ruled_politeness(issue)
         or is_ruled_spacing_style(issue)

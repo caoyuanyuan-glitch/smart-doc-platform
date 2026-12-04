@@ -64,3 +64,43 @@ class UiLiteralGuardTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _ai_issue(**kw):
+    base = {
+        "source": "ai",
+        "severity": "general",
+        "category": "语法",
+        "original_text": "准备相DNB 制备反应混合液",
+        "suggestion": "准备相应DNB 制备反应混合液",
+        "description": "",
+        "rule": "AI",
+    }
+    base.update(kw)
+    return base
+
+
+def test_ruled_ai_non_actionable_drops_suggestion_severity():
+    assert should_drop_ruled_fp(_ai_issue(severity="suggestion")) is True
+
+
+def test_ruled_ai_non_actionable_drops_empty_suggestion():
+    assert should_drop_ruled_fp(_ai_issue(suggestion="")) is True
+
+
+def test_ruled_ai_term_consistency_keeps_real_typo_pair():
+    issue = _ai_issue(
+        category="术语一致性",
+        original_text="清洗试剂槽表面有赃物",
+        suggestion="清洗试剂槽表面有脏污",
+    )
+    assert should_drop_ruled_fp(issue) is False
+
+
+def test_ruled_ai_term_consistency_drops_spacing_only_rewrite():
+    issue = _ai_issue(
+        category="术语一致性",
+        original_text="例3 PE 双Barcode 测序",
+        suggestion="例3 PE 双 Barcode 测序",
+    )
+    assert should_drop_ruled_fp(issue) is True
