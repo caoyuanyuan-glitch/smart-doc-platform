@@ -13,17 +13,28 @@
 - `Cover` topic 直接复用参考 DITA zip 包中的原始 topic。
  - 复用模板封面时，从源文档写入封面字段：Part No. / Serial number（手册编号）、Item / 手册名称、Version、Product model、产品名称。
  - 手册编号取文件名中的 `H-xxx-xxxxxx-xx`。
- - 英文手册名称：文件名或正文含 `User Manual` 则为 `User Manual`，含 `System Guide`（不含快速操作指南）则为 `System Guide`，其余为 `Instructions for Use`。中文默认为 `使用说明书`，系统操作指南为 `系统操作指南`。
- - 版本取正文 `The manual version is X` / `The version of the instructions for use is X` / `手册版本为 X`。
- - 产品型号取文件名中 `DNBSEQ-` 之后的型号，例如 `DNBSEQ-G400RS` 写入 `G400RS`。
- - 产品名称取「本说明书适用于…」或 `applicable to …` 句中的产品名。
+  - 英文手册名称：文件名或正文含 `User Manual` 则为 `User Manual`，含 `System Guide`（不含快速操作指南）则为 `System Guide`，其余为 `Instructions for Use`。中文默认为 `使用说明书`，系统操作指南为 `系统操作指南`。
+  - 文件名或正文含 `Product Manual` 时，英文手册名称为 `Product Manual`。
+  - 版本取正文 `The manual version is X` / `The version of the instructions for use is X` / `手册版本为 X`。
+  - 产品型号取文件名中 `DNBSEQ-` 之后的型号，例如 `DNBSEQ-G400RS` 写入 `G400RS`。
+  - 无 `DNBSEQ-` 时，产品型号可取正文中的 `αCube BioXpert` / `alphaCube BioXpert`。
+  - 封面公司名取源 Word 中的 `Shenzhen/Wuhan/Qingdao … Co., Ltd.`，写入 Cover 的 `outputclass="company"`。
+  - Word 封面文本框（python-docx 正文遍历读不到）也参与封面字段抽取，例如 `No. H-020-001284-00`、`Ver. 1.0`。
+  - 产品名称取「本说明书适用于…」或 `applicable to …` 句中的产品名。
 - 复用模板封面 topic 时，源 Word 的封面不再单独生成 topic，也不在 ditamap 中重复挂载。
 - 源 Word 的 `Version History` / `版本记录` 正文（含修订表）必须写进该 topic；复用模板封面时不得把这份内容带进 Cover 后丢掉。
+- 默认仍由源文档提供 `关于说明书` / `About this manual` 与 `Version History` / `Revision history`。当任务要求「直接复用参考包的扉页」时，改为原样复用参考包的 About、Revision history 与 Safety 章节，不再按源 Word 生成对应章节；封面字段仍从源文档写入 Cover。英文 About 可见标题改为 `About the instructions for use`，公司名按源文档改写。
+  - 复用英文 About 时，ditamap 的 `navtitle` / `cms:title` 同步改为 `About the instructions for use`，不得保留模板的 `About the guide`。
+  - IME 目录读 topic 的 `cms:title`。英文包复用参考 Safety / Cover 后，必须把中文或模板残留标题改成英文截图用词，并同步可见 `<title>` 与 ditamap `navtitle` / `cms:title`：`通用安全`→`General safety`，`电气安全`→`Electrical safety`，`机械安全`→`Mechanical safety`，`配件安全` / `Component safety`→`Components safety`，`生物安全`→`Biological safety`，`外箱`→`Packaging`，`仪器`→`Device`，`标签`→`Label`，`说明书` / `Guide`→`System guide`，`版本记录`→`Revision history`，`封面_EN-RUO` / `Cover_EN-RUO`→`Cover`，`Conventions used in this manual`→`Conventions used in this guide`。
 - 验收时源 Word 的封面标题与封面正文不计入标题结构和内容完整性比对范围。
 - `booklists/toc` 继续复用参考 DITA zip 包。
 - `Manufacturer information` 按源 Word 生成，不复用模板 appendix 内容。
  - `<frontmatter>` 内顺序为：封面（Cover）、`关于说明书`、`版本记录`，以及源文档中的 `About the sequencing set`；这些 topic 与封面平级，排在封面之后，不嵌套在封面下。
-- `制造商信息` 不是固定前部 topic，按源文档框架放置：IDML 中 `Title-Appen. n` 样式输出为正文之后的 `<appendix>`；Word 中按源章节位置生成。
+- `制造商信息` / `Manufacturer information` 不是固定前部 topic：IDML 中 `Title-Appen. n` 样式、以及 Word 中的 `Manufacturer information` / `Technical specifications` 输出为正文之后的 `<appendix>`。
+- Word 产品手册中 `Operation` / `操作` 与 `Product overview` 平级，输出为独立 `<chapter>`，不挂在产品概述下。
+- 英文手册不输出 `Hazardous Substances Table`。
+  - Word 中该节标题及其后表格一并丢弃，不得并进 Manufacturer 附录。
+- `Index` / `索引` 不生成正文 topic；ditamap 输出 `<backmatter>` > `<booklists>` > `<indexlist/>`。
 
  - 参考包若是快速操作指南（frontmatter 只有封面 topic，没有关于说明书和 toc），输出包跟随参考包：封面 topic 复用参考包结构，不生成关于说明书，不挂 booklists/toc。源 MD 标题前的适用平台并入第一章正文；文档日期写入封面「修订日期」，不再并入第一章。用户已填的封面字段（手册名称、编号、修订日期、版本）按该封面输出。
 
@@ -35,6 +46,7 @@
 - `.wps` 如本质为 OOXML 压缩包，可按 `.docx` 链路直接处理。
 - Word 自带目录块不进入 DITA 正文。
 - 纯页码段落不进入 DITA 正文。
+- Word 页眉页脚、空白页占位（`This Page Intentionally Left Blank`）以及 `Hazardous Substances Table Manual` / `Manufacturer Information Manual` 这类章节名+Manual 页眉不进入 DITA 正文；单独一行 `Manual` 同样丢弃。`Product Manual` / `User Manual` 是手册名称，保留。
 - Word 里因排版产生的句内断行需要自动合并，避免一句话被切成多段。
  - 转换前先接受全部修订：保留 `w:ins` / `w:moveTo` 中的文本，去掉 `w:del` / `w:moveFrom`。python-docx 默认读不到插入修订里的 run，不接受修订会丢字或把步骤编号读残。
 
@@ -99,6 +111,7 @@
 - 有序步骤列表转换为 `ol` 时保持连续。
 - 编号列表项即使很短且没有标点，也要保留列表编号，不能因为"短文本"被降级为普通段落。
  - Word `List Paragraph` 样式即使未写 `numPr`，也按项目符号输出；`文库适配测序平台：` 这类标签段落后的符号项嵌套为 `ul` 内的 `ul`。
+  - Word `numId=0` 关闭编号：该段接到上一项，不新开列表项，保持 Scenario 等步骤 `ol` 连续。
  - 测序试剂准备里，`测序仪：…` 与 `测序前请仔细阅读…` 输出普通 `<p>`，中间试剂套装名称保持 `<ul>`。
  - 正文里手打的大纲步骤（`3.2.1 …`、`4.1.3.2 …`）转为 `ol`，去掉手工编号；步骤之间的 `注意`/`提示` 仍挂在所属 `<li>` 内。仅编号行（`9.2.2`）和标题句不转。
 - 步骤下的图片、表格、note 挂到对应步骤项下。
@@ -125,7 +138,8 @@
  - 英文 `Silk screen` 样式名按连字符与空格等价匹配，覆盖 `Silk-screen-in para.-EN`、`Silk-screen-in general table-EN`、`Silk-screen-in warning table-EN`。
  - 英文方括号转 `uicontrol` 时，跳过内部列表标记：`UL`、`/UL`、`OL`、`/OL`、`LI`、`/LI`，避免 `[[/UL]]` 被拆成带 `uicontrol` 的残片。
 - `uicontrol` 去首尾空白；纯空格的对屏文本段保留为普通空格，不生成空控件。
- - `uicontrol` 标签两侧的源空格去掉：IME 会给控件加上 【】，源里的左右空格会变成双倍间隙。输出写成 `click<uicontrol>Start</uicontrol>button`。
+ - IDML 与中文源去掉 `uicontrol` 标签两侧的源空格：IME 会给控件加上 【】，源里的左右空格会变成双倍间隙。输出写成 `click<uicontrol>Start</uicontrol>button`。
+  - 英文 Word 源保留 `uicontrol` 两侧的源空格，IME 英文不加 【】。
 
 ### 术语（`term`）
 
@@ -152,7 +166,7 @@
 
 - 警告类内容输出 `type="warning"`：文本标签 `警告`、`小心`、`请勿`、`切勿`，以及英文 `Warning`、`Danger`。
 - 注意类内容输出 `type="caution"`：文本标签 `注意`，以及 `Caution`。
-- 提示类内容输出 `type="tip"`：文本标签 `提示`、`Tips`，英文 Word 的 `Note:`，以及无法判定为警告或注意的内容。
+- 提示类内容输出 `type="tip"`：文本标签 `提示`、`Tips`，英文 Word 的 `Note:`（研究用途声明除外，见「文本标签」），以及无法判定为警告或注意的内容。
   - 中文 `停止点` 与英文 `StopPoint` / `Stop point` 同类，输出 `type="stoppoint"`。
 - 未指定类型的普通 note 默认 `type="tip"`。
 - 上面三条对「文本标签类」note 生效；IDML 提示框则以图标判定类型（见下），不按正文文字改类型。
@@ -164,7 +178,9 @@
   - 中文另识别 `停止点`，输出 `type="stoppoint"`。
 - 英文 note 识别标签词：`Warning`、`Caution`、`Tips`、`Danger`、`StopPoint`、`Stop point`。
   - 英文 Word 另识别 `Note:`，按提示类输出 `type="tip"`。
+  - 英文 `Note:` 正文若是研究用途声明（含 `research use only` 或 `not for clinical diagnosis`，如 `This device is for research use only and not for clinical diagnosis.`），输出 `type="warning"`。
 - 英文普通 `Do not ...` 句子保持正文段落。
+  - Word 提示框常把两张小图标和正文放在同一段、且没有 `Note:` / `Warning:` 标签：丢掉图标后，`Do not …` 前补 `Warning:`，其余前补 `Note:`，再按文本标签转 note。列表项里只有一张小图标仍作句内按钮。
  - 中文 `请勿…` / `切勿…` 只有写成 `请勿：` / `切勿：` 标签时才升为 warning note；句中或句首无冒号的祈使句（如 `请勿将其置于室温以上的环境中。`）保持 `<p>`。
  - Word 无序列表项即使句中含 `请勿` / `切勿`，仍保持 `<li>`，不得因关键词升为 note。
 - note 图标图片不输出到最终 DITA。
@@ -233,6 +249,7 @@
 - 段落正文中的状态图标（文件名以 `icon` 开头，如 `icon_status sequencing_1_1.ai`）按内联图片输出，段落保持为正文而不是被拆成独立的块级图片。
 - 文件名以 `formula_` 开头的公式图同样按内联图标处理。
 - 内联图标解析失败、占位符被去掉时，仅当左右两侧都是字母或数字才插入空格；标点（含中文标点）紧贴图标时不补空格。
+- 内联小图标（非 `<fig>` 包裹、像素尺寸 ≤120×120 且自然宽度 >6 mm）统一压缩到 `width="6mm"`，高度按原始宽高比换算；`<fig>` 内的截图保持原尺寸。
   - 交叉引用（`CrossReferenceSource`）在解析阶段转成 `[[XREF:目标标题#页码]]` 标记（分隔符不用竖线，避免拆坏 markdown 表格）；页码取自 `TextVariableInstance/@ResultText`。中文源形态为 `第<页码>页“目标标题”`，英文源形态为 `<target title> on Page`。交叉引用一律空标签 `<xref href cms:title/>`，页码由 IME 生成，不得把 `第N 页“…"` 或最外层引号写进正文。标题查找折叠空白（`读长DNB` 与 `读长 DNB`）。只有标题、没有正文的容器节点映射到其后第一个真实 `.dita` 子 topic，以便可点。`图 N` / `表 N` 按 ditamap 顺序绑定到随后的 `<fig><title>` / `<table><title>`，`cms:title` 写实际图题或表题（如 `ssDNA文库所需量`、`PE测序的MGI Barcode文件`），不得保留「表 25」「图 121」。
   - 图/表交叉引用的真实题注从 IDML `Hyperlink Source` → `ParagraphDestination` 所在段落读取（如锚点「锚点 52」对应「PE测序的MGI Barcode文件」），不能只用 CrossReference 的「图 121 / 表 25」显示文本。
   - 索引标识见「索引（`indexterm`）」：`PageReference` / `ReferencedTopic` 转成正文包裹的 `<indexterm>`，不进 `prolog`。
@@ -266,7 +283,8 @@
 - 图像与图题包装为 `<fig><title>图题</title><image href="image/…"></image></fig>`；块级图只保留 `href`，与 IME 官方包一致。编号由 IME 自动生成，`<title>` 内不放 `图 N`/`Figure N`。
   - 无图题的块级截图同样包成 `<fig><image href="image/…"></image></fig>`（如「新建测序+分析任务」「生成测序+分析任务」步骤下的界面图）；句中按钮图标仍是内联 `<image>`，不包 `fig`。
   - 图片宽度沿用源尺寸：IDML 图框毫米写入 `<image width="…" height="…">`（Rectangle PathPointArray / ItemTransform）；缺图框时用 SVG 声明宽高。源为 `.ai` 时按同主干依次回退 `.svg` / `.jpg` / `.jpeg` / `.png`。
-  - 源图已有宽度时保持原值：不另写 `150mm`，不把超宽截图压到 `143 mm`，不强制 `icon` / `button_` 为 6 mm。
+  - IDML 源图已有宽度时保持原值：不另写 `150mm`，不把超宽截图压到 `143 mm`，不强制 `icon` / `button_` 为 6 mm。
+  - Word 大图（像素宽 ≥ 400）写入 `width="150mm"`，避免 IME 撑破版心。
   - SVG 若只是包了一张 data-URI 位图截图、几乎没有矢量路径，抽出 PNG/JPEG 作为 DITA `href`，避免 IME 丢图（如 Client.ini 文件位置）。
   - SVG 内若仍有 `<text>` / `<tspan>`（图内标注），即使包了一张位图也必须保留 SVG，不得抽成 JPEG 导致 Loading DNBs 等图内文字丢失。
   - 包装/设备符号表中的图标，较长边不足 15 mm 时按比例放大到 15 mm（如 Do not roll）。
@@ -311,6 +329,8 @@
   - `Performing a wash` / 洗液与频率表同样输出 `outputclass="180 mm"`。
   - IDML 表头行（`HeaderRowCount`）单元格不写 `vf:bgcolor`，避免 IME 把带填色的 thead 当成无表头。
   - `HeaderRowCount=0` 默认第一行进 `<thead>` 后，必须剥掉该行的 `[[BG:]]`，否则 IME 把带填色 thead 当成无表头。
+  - Word 正文单元格的浅灰斑马纹 `#EBEBEC` 不写 `vf:bgcolor`：IME 会把带填色的单元格文字渲染成白色，导致整表正文变白。表头行/首列的 `#A7A9AC` / `#C0C0C0` 填色保留，文字仍为白色。
+  - 纵列表头（`rowheader="firstcol"`）的表体首列与表头行统一填 `#A7A9AC`；表头左上角空单元格不填色。
   - `版本记录` 表头左上角 `white cell` 残留字（如单独一个「版本」）清空，只保留右侧「日期 / 版本 / 修订描述」。
  - `版本记录` / `Version History` 表以版本为行，列为 `版本` / `发布日期` / `修订内容摘要`。模板或源表若把版本号排成列，转换时转置。
  - 列宽合计低于 480 pt 的表保持默认宽度，例如约 392 pt（约 138 mm）的两列表、约 143 mm 的 Sequencing cycle 表。
@@ -340,6 +360,7 @@
  - IDML 表格列宽取自 `Column/@SingleColumnWidth`，按列宽占比写成 `<colspec colwidth="0.30*"/>` 这类相对宽度（各列之和为 `1.00*`）。解析阶段用 `[[COLW:0.30*,0.70*]]` 传递。缺少列宽时仍用 `1.00*`。提示框表格不写 colwidth。
   - 性能结果表（表题含 `Test results of genetic sequencer`）输出 `rowheader="firstcol"`，最左列按行表头识别。
  - Word 表格列宽取自 `w:tblGrid/w:gridCol/@w:w`，同样写成相对 `colspec colwidth`。无顶列表头且首列向下合并时，表头在左列，输出 `rowheader="firstcol"`（如客户自备物料清单的「仪器 / 试剂 / 耗材」列）。
+  - Word 表头列填充色与表头行同色时，也输出 `rowheader="firstcol"`；首列表头格可为白或空。Technical specifications 这类首列为数据色的表不加。
 
 ## 验收口径
 
@@ -369,7 +390,8 @@
 
 ## 当前批量转换基线
 
-- 当前稳定基线输出包：`当前工作区/backend/static/uploads/outputs/output_20260813_061625.zip`
+- 当前稳定基线输出包：`当前工作区/alphaCube_BioXpert_Product_Manual_EN_dita.zip`（源 `alphaCube_BioXpert_Product_Manual_EN.docx`，参考包 `参考包-PM021493_T7+ UM_English_RUO_V1.0_en-US.zip`）。
+- 当前基线规模：30 个 topic、139 个 zip 条目、107 张图片（54 张被引用，0 缺失）。
 - 当前核心实现文件：`当前工作区/backend/app/api/convert.py`
 - 当前包级验收脚本：`当前工作区/backend/tools/verify_word_to_dita_package.py`
 
