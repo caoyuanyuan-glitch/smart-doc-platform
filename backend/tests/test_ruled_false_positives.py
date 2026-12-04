@@ -7,10 +7,12 @@ from app.review_engine.ruled_false_positives import (
     should_drop_ruled_fp,
     should_hold_ruled_fp,
     is_ruled_ai_glued_word,
+    is_ruled_chapter_page_reference,
     is_ruled_icon_artifact,
     is_ruled_learned_patch_overfit,
     is_ruled_politeness,
     is_ruled_spacing_style,
+    is_ruled_ui_identifier_space,
     is_ruled_unit_zh_connect,
     is_ruled_warning_template,
 )
@@ -41,6 +43,71 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         # 不含模板句的真语法问题不能被误丢
         other = {"source": "ai", "original_text": "如操作不当，可能导致设备损坏。"}
         self.assertFalse(is_ruled_warning_template(other))
+
+    def test_warning_template_loss_variants_dropped(self):
+        """用户裁定：警示模板中的“严重损失/轻微或中度损失”同样不报。"""
+        for text in (
+            "如操作不当或不避免，则可能导致严重损失",
+            "如操作不当或不避免，则可能导致轻微或中度损失",
+        ):
+            issue = {"source": "ai", "original_text": text}
+            self.assertTrue(is_ruled_warning_template(issue), text)
+            self.assertTrue(should_drop_ruled_fp(issue), text)
+
+    def test_chapter_step_page_reference_dropped(self):
+        """用户裁定：章节起始页无法反推步骤精确页，该类差异不报。"""
+        issue = {
+            "source": "ai",
+            "original_text": "第41 页“表格导入”步骤3",
+            "description": "引用“步骤3”指向第 41 页，该步骤实际出现在第 42 页。",
+            "suggestion": "请将页码改为第 42 页",
+        }
+        self.assertTrue(is_ruled_chapter_page_reference(issue))
+        self.assertTrue(should_drop_ruled_fp(issue))
+        other = {
+            "source": "ai",
+            "original_text": "第41 页",
+            "description": "页脚页码缺失",
+        }
+        self.assertFalse(is_ruled_chapter_page_reference(other))
+
+    def test_ui_identifier_space_dropped(self):
+        """用户裁定：sample_ / SampleID_* / 模块名跟随界面，空格差异不报。"""
+        for issue in (
+            {
+                "source": "ai",
+                "original_text": "HIV_ Drug_Resistance",
+                "description": "Extra space inside module identifier breaks the name",
+                "suggestion": "HIV_Drug_Resistance",
+            },
+            {
+                "source": "ai",
+                "original_text": "SampleID_HIV-1_Drug_Resistance_Genotype_Test_ Report_*.docx",
+                "description": "Extra space inside file name breaks the literal file name",
+                "suggestion": "SampleID_HIV-1_Drug_Resistance_Genotype_Test_Report_*.docx",
+            },
+            {
+                "source": "ai",
+                "original_text": "SampleID_HXB2ref_ genome.fa",
+                "description": "File name must be reproduced exactly; stray space breaks the literal file name",
+                "suggestion": "SampleID_HXB2ref_genome.fa",
+            },
+            {
+                "source": "ai",
+                "original_text": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_ Report_*.docx",
+                "description": "File name must be reproduced exactly; stray space breaks the literal file name",
+                "suggestion": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_Report_*.docx",
+            },
+        ):
+            self.assertTrue(is_ruled_ui_identifier_space(issue), issue["original_text"])
+            self.assertTrue(should_drop_ruled_fp(issue), issue["original_text"])
+        other = {
+            "source": "ai",
+            "original_text": "HIV_ Drug_Resistance",
+            "description": "Extra space inside module identifier breaks the name",
+            "suggestion": "HIV_Drug_Resistance_V2",
+        }
+        self.assertFalse(is_ruled_ui_identifier_space(other))
 
     @unittest.skipUnless(HAS_FIXTURES, "需要本地 POSEQ/MGIDL 实测 issues.json 样例")
     def test_real_reported_icon_artifacts_dropped(self):

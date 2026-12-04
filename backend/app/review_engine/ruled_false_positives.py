@@ -51,13 +51,38 @@ def _is_rule_sourced(issue: Any) -> bool:
 # 锚定开头会让这类同源条目漏过（v5 实测 1 条）。
 _WARNING_TEMPLATE = re.compile(
     r"如操作不当或不避免[，,]?\s*则(?:将会|可能)(?:导致|存在)"
-    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险)"
+    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险"
+    r"|严重损失|轻微或中度损失|重大损失|财产损失)"
 )
 
 
 def is_ruled_warning_template(issue: Any) -> bool:
     original = _val(issue, "original_text").strip()
     return bool(_WARNING_TEMPLATE.search(original))
+
+
+# ── 1b. 章节页码引用 ────────────────────────────────────────────────
+# 用户裁定：中文说明书里的“第41页‘表格导入’步骤3”是章节起始页，
+# 不是步骤精确页；PDF 文本层无法稳定反推步骤页码，该类差异不再上报。
+_PAGE_REF_SHAPE = re.compile(r"第\s*\d+\s*页")
+_PAGE_REF_HINT = re.compile(
+    r"页码.*(?:实际|一致|章节|步骤)|引用.*页.*(?:实际|一致)"
+    r"|步骤.*页码|页码.*引用"
+)
+_STEP_REF_SHAPE = re.compile(r"步骤\s*\d+")
+
+
+def is_ruled_chapter_page_reference(issue: Any) -> bool:
+    original = _val(issue, "original_text").strip()
+    if not _PAGE_REF_SHAPE.search(original):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PAGE_REF_HINT.search(blob):
+        return False
+    # 只有“页码 + 步骤”的争议才丢；单纯的章节页码引用仍保留原规则。
+    return bool(_STEP_REF_SHAPE.search(original))
 
 
 # ── 2. UI 图标提取伪影 ─────────────────────────────────────────────
@@ -291,6 +316,38 @@ def is_ruled_learned_patch_overfit(issue: Any) -> bool:
     return any(a in blob and b in blob for a, b in _OVERFIT_LEARNED_PAIRS)
 
 
+# ── 5c. UI 标识符/文件名中的空格 ───────────────────────────────────
+# 用户裁定：sample_、SampleID_*、HIV_Drug_Resistance 等是跟随界面的字面量，
+# 文本层在“_”后插入的空格不代表文档错误，不再上报。
+_IDENTIFIER_SPACE_HINT = re.compile(
+    r"extra\s+space\s+inside\s+(?:module\s+identifier|file\s+name|identifier)"
+    r"|stray\s+space"
+    r"|space.{0,24}(?:breaks|splits|inside).{0,24}(?:file\s*name|filename|identifier|module|name)"
+    r"|(?:标识符|文件名|模块名).{0,12}(?:空格|空格差异)"
+    r"|(?:空格).{0,12}(?:标识符|文件名|模块名)",
+    re.IGNORECASE,
+)
+_IDENTIFIER_SPACE_SHAPE = re.compile(r"[A-Za-z0-9]+_\s+[A-Za-z0-9]|[A-Za-z0-9]\s+_[A-Za-z0-9]")
+
+
+def is_ruled_ui_identifier_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _IDENTIFIER_SPACE_HINT.search(blob):
+        return False
+    if not _IDENTIFIER_SPACE_SHAPE.search(original):
+        return False
+    # 建议只能删空格，不能顺手改写标识符内容；否则保留原问题。
+    compact_original = re.sub(r"\s+", "", original)
+    compact_suggestion = re.sub(r"\s+", "", suggestion)
+    return compact_original == compact_suggestion
+
+
 # ── 6. AI 输出伪影原文 ─────────────────────────────────────────────
 # AI 把两个词截断黏成新词（nonTips = non- + Tips），从未出现在文档中。
 # 这里只识别"某个词被插入另一个完整英文词"的明显伪影，避免误伤真拼写错误。
@@ -457,10 +514,12 @@ def is_ruled_positive_verdict(issue: Any) -> bool:
 def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
     return (
         is_ruled_warning_template(issue)
+        or is_ruled_chapter_page_reference(issue)
         or is_ruled_icon_artifact(issue)
         or is_ruled_table_header_concat(issue)
         or is_ruled_unit_zh_connect(issue)
         or is_ruled_ui_label_grammar(issue)
+        or is_ruled_ui_identifier_space(issue)
         or is_ruled_learned_patch_overfit(issue)
         or is_ruled_politeness(issue)
         or is_ruled_spacing_style(issue)

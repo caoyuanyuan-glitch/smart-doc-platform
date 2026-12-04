@@ -8717,6 +8717,24 @@ def _find_named_section_start(normalized, section_name):
     return None
 
 
+def _is_ui_identifier_occurrence(text, start, end):
+    """判断命中片段是否属于界面标识符/文件名，而非独立英文词。
+
+    用户裁定：`sample_dt`、`SampleID_*`、`HIV_Drug_Resistance` 跟随界面，
+    不能被“中文说明书应使用中文名词”的规则误报。
+    """
+    prev_char = text[start - 1] if start > 0 else ''
+    next_char = text[end] if end < len(text) else ''
+    if prev_char and (prev_char.isalnum() or prev_char in '_-./'):
+        return True
+    if next_char and (next_char.isalnum() or next_char in '_-./'):
+        return True
+    left_bracket = text.rfind('【', 0, start)
+    right_bracket = text.find('】', end)
+    return left_bracket != -1 and right_bracket != -1 and left_bracket < start < right_bracket
+
+
+
 # 已知的 UI 用词同义后缀（同一动作的两种界面写法），用于界面按钮文案一致性检查
 UI_LABEL_SYNONYM_SUFFIXES = {
     frozenset(('开启', '启动')),
@@ -9405,18 +9423,21 @@ def _run_chinese_human_baseline_rules(content):
         'ddH2O': ('超纯水', 'CYY-CN-MIXED-007', '中英文混用', '中文说明书中建议统一使用中文术语或在首次出现时解释缩写。'),
     }
     for original, (suggestion, rule, category, description) in mixed_language_replacements.items():
-        start = normalized.find(original)
-        if start >= 0:
+        for match in re.finditer(re.escape(original), normalized):
+            # 只有 sample 这个高频界面字段需要防 sample_dt/SampleID 误命中；
+            # OD260 等“缩写+数字”仍是应报项，不能一并放行。
+            if original == 'sample' and _is_ui_identifier_occurrence(normalized, match.start(), match.end()):
+                continue
             add_issue(
-                start, start + len(original), original,
+                match.start(), match.end(), original,
                 rule, category, suggestion, description,
                 'CYY人工审核经验基线 - 中文说明书术语统一', 'general', 94,
             )
+            break
 
     consistency_pairs = [
         ('文库构建', '文库制备', 'CYY-CN-CONSIST-001', '术语一致性', '全文统一为“文库制备”或按术语表确认', '同一概念在全文中应保持统一表述。'),
         ('逆转录', '反转录', 'CYY-CN-CONSIST-002', '术语一致性', '全文统一为“反转录”或按术语表确认', '同一概念在全文中应保持统一表述。'),
-        ('示意图', '流程图', 'CYY-CN-CONSIST-003', '术语一致性', '图标题建议统一为同一种命名', '图示命名在全文中应保持一致。'),
         ('Catalog Number', 'Cat. No.', 'CYY-CN-CONSIST-004', '术语一致性', '建议统一为“Catalog Number”或“Cat. No.”中的一种', '全称与缩写混用时应明确统一口径。'),
         ('外周血单个核细胞', 'PBMC', 'CYY-CN-CONSIST-005', '术语一致性', '建议统一为“PBMC”或“外周血单个核细胞”中的一种', '缩写与中文全称并存时应统一术语口径。'),
         ('RNA 质量', 'RNA 完整性', 'CYY-CN-CONSIST-006', '术语一致性', '建议统一为“RNA 完整性”或“RNA 质量”中的一种', '同一质量概念在全文中应保持统一。'),
@@ -9600,15 +9621,6 @@ def _run_chinese_human_baseline_rules(content):
             '建议补充生产日期的具体格式，例如 YYYY-MM-DD',
             '仅说明“格式规范”不足以指导读者识别生产日期写法，建议写明具体格式。',
             'CYY人工审核经验基线 - 日期字段说明完整性', 'general', 90,
-        )
-
-    for match in re.finditer(r'试剂盒套装', normalized):
-        add_issue(
-            match.start(), match.end(), '套装',
-            'CYY-CN-PRODUCT-001', '产品信息',
-            '建议核对是否保留“套装”一词，或与“试剂盒”二选一',
-            '产品名称中“套装”与“试剂盒”存在语义重叠。',
-            'CYY人工审核经验基线 - 产品命名精简', 'general', 91,
         )
 
     for match in re.finditer(r'H-020-000898-01', normalized):
@@ -10425,36 +10437,10 @@ def _run_chinese_human_baseline_rules(content):
         (int(match.group(1)), match.start())
         for match in re.finditer(r'(?m)^[ \t]*(\d{1,2})\.\s+\S', normalized)
     ]
-    page_step_ref_re = re.compile(
-        r'第\s*(\d+)\s*页\s*[“"「]?\s*([^”"」步骤]{0,40}?)\s*[”"」]?\s*步骤\s*(\d+)'
-    )
-    if page_spans and procedure_steps:
-        for match in page_step_ref_re.finditer(normalized):
-            cited_page = int(match.group(1))
-            section_name = re.sub(r'\s+', '', match.group(2) or '')
-            cited_step = int(match.group(3))
-            search_from = 0
-            if section_name:
-                heading_start = _find_named_section_start(normalized, match.group(2))
-                if heading_start is None:
-                    continue
-                search_from = heading_start
-            step_pos = next(
-                (pos for number, pos in procedure_steps if number == cited_step and pos >= search_from),
-                None,
-            )
-            if step_pos is None:
-                continue
-            actual_page = _printed_page_at_offset(page_spans, step_pos)
-            if actual_page is None or actual_page == cited_page:
-                continue
-            add_issue(
-                match.start(), match.end(), re.sub(r'\s+', ' ', match.group(0)).strip(),
-                'CYY-CN-REF-005', '交叉引用',
-                f'请将页码改为第 {actual_page} 页，或核对该步骤所在页',
-                f'引用“步骤{cited_step}”指向第 {cited_page} 页，该步骤实际出现在第 {actual_page} 页。',
-                'CYY人工审核经验基线 - 步骤页码交叉引用', 'serious', 95,
-            )
+    # 用户裁定：中文说明书里的“第41页‘表格导入’步骤3”引用的是章节起始页，
+    # 不是步骤精确页；PDF 文本层无法稳定反推步骤页码，这类差异不再上报。
+    # 保留 page_spans/procedure_steps 的解析结果供其他规则复用，但不再产出
+    # CYY-CN-REF-005。
 
     for match in re.finditer(r"操作如下[：:]", normalized):
         following = normalized[match.end():match.end() + 80]
