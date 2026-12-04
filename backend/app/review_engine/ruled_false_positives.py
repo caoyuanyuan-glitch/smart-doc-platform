@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import re
+import difflib
 from typing import Any
 
 
@@ -51,13 +52,38 @@ def _is_rule_sourced(issue: Any) -> bool:
 # 锚定开头会让这类同源条目漏过（v5 实测 1 条）。
 _WARNING_TEMPLATE = re.compile(
     r"如操作不当或不避免[，,]?\s*则(?:将会|可能)(?:导致|存在)"
-    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险)"
+    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险"
+    r"|严重损失|轻微或中度损失|重大损失|财产损失)"
 )
 
 
 def is_ruled_warning_template(issue: Any) -> bool:
     original = _val(issue, "original_text").strip()
     return bool(_WARNING_TEMPLATE.search(original))
+
+
+# ── 1b. 章节页码引用 ────────────────────────────────────────────────
+# 用户裁定：中文说明书里的“第41页‘表格导入’步骤3”是章节起始页，
+# 不是步骤精确页；PDF 文本层无法稳定反推步骤页码，该类差异不再上报。
+_PAGE_REF_SHAPE = re.compile(r"第\s*\d+\s*页")
+_PAGE_REF_HINT = re.compile(
+    r"页码.*(?:实际|一致|章节|步骤)|引用.*页.*(?:实际|一致)"
+    r"|步骤.*页码|页码.*引用"
+)
+_STEP_REF_SHAPE = re.compile(r"步骤\s*\d+")
+
+
+def is_ruled_chapter_page_reference(issue: Any) -> bool:
+    original = _val(issue, "original_text").strip()
+    if not _PAGE_REF_SHAPE.search(original):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PAGE_REF_HINT.search(blob):
+        return False
+    # 只有“页码 + 步骤”的争议才丢；单纯的章节页码引用仍保留原规则。
+    return bool(_STEP_REF_SHAPE.search(original))
 
 
 # ── 2. UI 图标提取伪影 ─────────────────────────────────────────────
@@ -291,6 +317,39 @@ def is_ruled_learned_patch_overfit(issue: Any) -> bool:
     return any(a in blob and b in blob for a, b in _OVERFIT_LEARNED_PAIRS)
 
 
+# ── 5c. UI 标识符/文件名中的空格 ───────────────────────────────────
+# 用户裁定：sample_、SampleID_*、HIV_Drug_Resistance 等是跟随界面的字面量，
+# 文本层在“_”后插入的空格不代表文档错误，不再上报。
+_IDENTIFIER_SPACE_HINT = re.compile(
+    r"extra\s+space\s+inside\s+(?:module\s+identifier|file\s+name|identifier)"
+    r"|stray\s+space"
+    r"|space.{0,24}(?:breaks|splits|inside).{0,24}(?:file\s*name|filename|identifier|module|name)"
+    r"|(?:file\s*name|filename|token|identifier|module).{0,40}(?:continuous\s+token|internal\s+spaces?)"
+    r"|(?:标识符|文件名|模块名).{0,12}(?:空格|空格差异)"
+    r"|(?:空格).{0,12}(?:标识符|文件名|模块名)",
+    re.IGNORECASE,
+)
+_IDENTIFIER_SPACE_SHAPE = re.compile(r"[A-Za-z0-9]+_\s+[A-Za-z0-9]|[A-Za-z0-9]\s+_[A-Za-z0-9]")
+
+
+def is_ruled_ui_identifier_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _IDENTIFIER_SPACE_HINT.search(blob):
+        return False
+    if not _IDENTIFIER_SPACE_SHAPE.search(original):
+        return False
+    # 建议只能删空格，不能顺手改写标识符内容；否则保留原问题。
+    compact_original = re.sub(r"\s+", "", original)
+    compact_suggestion = re.sub(r"\s+", "", suggestion)
+    return compact_original == compact_suggestion
+
+
 # ── 6. AI 输出伪影原文 ─────────────────────────────────────────────
 # AI 把两个词截断黏成新词（nonTips = non- + Tips），从未出现在文档中。
 # 这里只识别"某个词被插入另一个完整英文词"的明显伪影，避免误伤真拼写错误。
@@ -351,6 +410,12 @@ _SPACING_SUBSTANCE = re.compile(
 # （Tina R02 批注：单位前面缺空格 / 括号前有多余空格）
 _NUM_UNIT_TIGHT = re.compile(r"\d(?:GB|TB|MB|min|bp|mm|cm|kg|mg|mL|μL|℃|°C|rpm|VDC)")
 _PAREN_SPACE_TIGHT = re.compile(r"[A-Za-z\u4e00-\u9fff]\s+（[^）]{1,8}）")
+# 中文与数字/单位紧贴（工作液1.8 mL、个10/100）——人工明确按“单位前缺空格”上报，
+# 不能当成中英文排版风格过滤。
+_CJK_NUM_UNIT_EDGE = re.compile(
+    r"[\u4e00-\u9fff][\d]|[\d][\u4e00-\u9fff]"
+)
+_UNIT_IN_TEXT = re.compile(r"mL|μL|℃|°C|GB|TB|MB|kg|mg|bp|mm|cm|rpm")
 _SPACING_EDGE = re.compile(
     r"[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]|[=+×*/]\s*\d|\d\s*[=+×*/]"
 )
@@ -367,8 +432,15 @@ def is_ruled_spacing_style(issue: Any) -> bool:
     if _SPACING_SUBSTANCE.search(blob):
         return False
     original = _val(issue, "original_text")
+    suggestion = _val(issue, "suggestion")
     if _NUM_UNIT_TIGHT.search(original) or _PAREN_SPACE_TIGHT.search(original):
         return False  # 数字与单位空格、括号前空格：人工要求上报
+    if (
+        _UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion)
+    ) and _CJK_NUM_UNIT_EDGE.search(original):
+        # 原文是“工作液1.8 mL”这类中文-数字紧贴，AI 建议加空格；
+        # 属于人工口径的“单位前缺空格”，不能按排版风格过滤。
+        return False
     # 中英文/数字边界、描述指向括号空格、或原文本身含空格
     return (
         bool(_SPACING_EDGE.search(original))
@@ -453,14 +525,120 @@ def is_ruled_positive_verdict(issue: Any) -> bool:
     return bool(_POSITIVE_VERDICT.search(text)) and not _POSITIVE_NEGATION.search(blob)
 
 
+# ── 5d. 界面字面量字段 ─────────────────────────────────────────────
+# 用户裁定：sample_、SampleID_* 等是跟随界面的字面量；同理，原文就是
+# 【sample_dt】/【SampleID】这种完整字段名时，不把字段名本身当拼写/术语/
+# 空格问题上报。只匹配“整段原文就是字段名”的短 token，避免放过整句问题。
+_UI_LITERAL_FIELD = re.compile(r"^【([^】]{1,40})】$")
+_UI_FIELD_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+_UI_LITERAL_HINT = re.compile(
+    r"拼写|错字|用词|术语|统一|一致|空格|大小写|typo|spelling|consisten|format",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_ui_literal_field(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() not in {"ai", "spellcheck"}:
+        return False
+    original = _val(issue, "original_text").strip()
+    match = _UI_LITERAL_FIELD.match(original)
+    if not match or not _UI_FIELD_TOKEN.match(match.group(1)):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    return bool(_UI_LITERAL_HINT.search(blob))
+
+
+# ── 5e. 路径/文件名中的提取空格 ────────────────────────────────────
+# PDF 文本层在路径、文件名中插入空格，AI 把它当“路径无效”。建议若只是
+# 删除空格、不改变任何字符，则属于排版伪影，不再上报。
+_PATH_SPACE_HINT = re.compile(
+    r"stray\s+space|path|file\s*name|filename|路径|文件名|多余空格",
+    re.IGNORECASE,
+)
+_PATH_SHAPE = re.compile(r"/|\\|\.(?:docx|doc|pdf|xlsx|xls|fa|fasta|gz|zip|html|csv)\b", re.IGNORECASE)
+
+
+def is_ruled_path_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PATH_SPACE_HINT.search(blob):
+        return False
+    if not _PATH_SHAPE.search(original):
+        return False
+    return re.sub(r"\s+", "", original) == re.sub(r"\s+", "", suggestion)
+
+
+# ── 5f. AI 低信号建议 ─────────────────────────────────────────────
+# AI 通道会把“可以更好/建议统一”的改稿建议当成问题，实测单册可到 200+
+# 条，且多数不属于人工审核口径。这里只保留“可执行、有具体改法”的问题：
+# - severity=suggestion 的整体降级，不进主报告；
+# - 没有 suggestion 的空壳问题；
+# - 术语一致性里只是增删空格/虚词、没有真实异形词证据的建议。
+_TERM_NORMALIZE = re.compile(r"[\s：:，,。.、；;×]+")
+
+
+def _is_typo_like_pair(original: str, suggestion: str) -> bool:
+    left = _TERM_NORMALIZE.sub("", original or "")
+    right = _TERM_NORMALIZE.sub("", suggestion or "")
+    if not left or not right or left == right:
+        return False
+    ratio = difflib.SequenceMatcher(None, left, right).ratio()
+    return ratio >= 0.75 and abs(len(left) - len(right)) <= 3
+
+
+def is_ruled_ai_non_actionable(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    severity = _val(issue, "severity").strip().lower()
+    if severity == "suggestion":
+        return True
+    suggestion = _val(issue, "suggestion").strip()
+    if not suggestion:
+        # 只有带 severity 的真实落库问题才按“空建议”丢弃；兼容只传
+        # original_text/description 的规则级单测与中间对象。
+        return bool(severity)
+    if _val(issue, "category").strip() == "术语一致性":
+        original = _val(issue, "original_text")
+        if (
+            (_UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion))
+            and _CJK_NUM_UNIT_EDGE.search(original)
+        ):
+            return False
+        blob = " ".join(
+            _val(issue, key) for key in ("description", "rule", "suggestion")
+        )
+        concrete = (
+            _TERM_CONCRETE.search(blob)
+            or _CJK_TERM_PAIR.search(blob)
+            or _ASCII_TERM_PAIR.search(blob)
+            or len(_QUOTED_TERM.findall(blob)) >= 2
+        )
+        if _is_typo_like_pair(original, suggestion) or concrete:
+            return False
+        return True
+    return False
+
+
 # ── 总入口 ─────────────────────────────────────────────────────────
 def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
     return (
         is_ruled_warning_template(issue)
+        or is_ruled_chapter_page_reference(issue)
         or is_ruled_icon_artifact(issue)
         or is_ruled_table_header_concat(issue)
         or is_ruled_unit_zh_connect(issue)
         or is_ruled_ui_label_grammar(issue)
+        or is_ruled_ui_identifier_space(issue)
+        or is_ruled_ui_literal_field(issue)
+        or is_ruled_path_space(issue)
+        or is_ruled_ai_non_actionable(issue)
         or is_ruled_learned_patch_overfit(issue)
         or is_ruled_politeness(issue)
         or is_ruled_spacing_style(issue)
@@ -468,3 +646,15 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_positive_verdict(issue)
         or is_ruled_ai_glued_word(issue, content)
     )
+
+
+def should_hold_ruled_fp(issue: Any) -> bool:
+    """软过滤：不应硬删、但证据不足以直接确认的问题降级为 HOLD。
+
+    回归背景：中文 HIV-GenomePro 实测 158 条在持久化关口被
+    `should_drop_ruled_fp` 硬删到 80 条，其中大量是真实空格/术语问题
+    （`Hiv_trace` 大小写、`HIV_Drug_ Resistance`、`input_ files`）。
+    这些类型属于“风格/一致性”争议，不应静默消失；保留为 HOLD，
+    由人工在待裁定表中裁定，既保召回又不污染 confirmed。
+    """
+    return is_ruled_spacing_style(issue) or is_ruled_vague_term_claim(issue)

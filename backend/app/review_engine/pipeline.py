@@ -442,6 +442,10 @@ def issue_to_mapping(issue: Any) -> dict[str, Any]:
         "position": issue_value(issue, "position", "") or "",
         "chapter": issue_value(issue, "chapter", "") or "",
         "status": issue_value(issue, "status", "") or "",
+        "publish_state": issue_value(issue, "publish_state", "") or "",
+        "hold_reason": issue_value(issue, "hold_reason", "") or "",
+        "needs_human_review": issue_value(issue, "needs_human_review", False),
+        "possible_false_positive": issue_value(issue, "possible_false_positive", False),
     }
 
 
@@ -948,6 +952,15 @@ def _log_pipeline_drop(reason: str, issue: Any, score: int | None = None, thresh
         pass
 
 
+def _issue_is_hold(data: dict[str, Any]) -> bool:
+    if data.get("possible_false_positive"):
+        return False
+    state = str(data.get("publish_state") or "").strip().lower()
+    if state:
+        return state == "hold"
+    return bool(data.get("needs_human_review"))
+
+
 def select_review_issues(issues: list[Any], min_score: int = 45, status_filter: bool = False) -> list[Any]:
     counters: Counter = Counter()
     selected_by_key: dict[str, Any] = {}
@@ -974,6 +987,18 @@ def select_review_issues(issues: list[Any], min_score: int = 45, status_filter: 
             continue
         if not data["original_text"]:
             _drop_or_downgrade("empty_original_text", issue)
+            continue
+        # HOLD 是一等状态：它已经过证据分级，只是不确定/需人工确认；
+        # 不允许被 noise/阈值/视觉版式规则二次硬删。
+        if _issue_is_hold(data):
+            key = dedupe_key(issue)
+            existing = selected_by_key.get(key)
+            if existing is None or issue_rank(issue) > issue_rank(existing):
+                if existing is not None:
+                    _log_pipeline_drop("dedupe_shadowed", existing)
+                selected_by_key[key] = issue
+            else:
+                _log_pipeline_drop("dedupe_shadowed", issue)
             continue
         if is_noise(issue, counters):
             _drop_or_downgrade("noise", issue)

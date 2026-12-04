@@ -763,3 +763,26 @@ def test_t13_space_unit_rule_survives_sanitize_and_threshold():
     assert int(sample.get("confidence", 0)) >= 80, "confidence 被误降"
     from app.review_engine.pipeline import normalize_issue, value_score
     assert value_score(normalize_issue(sample)) >= 45, "value_score 仍低于流水线阈值"
+
+
+def test_t14_hold_issue_bypasses_pipeline_noise_and_threshold():
+    """HOLD 是一等状态，不能被 noise/阈值二次硬删。"""
+    from app.review_engine.pipeline import select_review_issues
+
+    issues = select_review_issues([{
+        "id": 1,
+        "source": "ai",
+        "rule": "AI-VISUAL",
+        "category": "版面",
+        "severity": "suggestion",
+        "original_text": "the this",
+        "suggestion": "this",
+        "description": "重复冠词",
+        "audit_basis": "语法规范",
+        "publish_state": "hold",
+        "hold_reason": "evidence:visual_control_ambiguity",
+        "needs_human_review": True,
+    }])
+
+    assert len(issues) == 1
+    assert issues[0].get("publish_state") == "hold"

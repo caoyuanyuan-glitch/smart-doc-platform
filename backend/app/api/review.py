@@ -241,16 +241,21 @@ def _reconcile_review_runtime_state(db: Session, review):
         return review
 
     progress = get_progress(review.id)
-    if progress.get('status') == 'running':
-        heartbeat = getattr(review, 'heartbeat_at', None) or getattr(review, 'started_at', None) or review.created_at
-        timeout = max(30, _review_env_int('REVIEW_TASK_HEARTBEAT_TIMEOUT', '900'))
-        if heartbeat and (datetime.utcnow() - heartbeat).total_seconds() > timeout:
-            return _mark_review_as_failed(db, review, '审核任务心跳超时，已回收')
+    status = str(progress.get('status') or '')
+    # 2026-12-02 修正：原实现在 progress.status 既非 running 也非 cancelled 时
+    # 无条件判 failed，导致「AI 审核已完成、正在收尾落库」的窗口期被误杀
+    # （实测 4 次跑批有 2 次 0956 审核被标 failed，残留 issue 污染了评测指标）。
+    # 现在改为：以心跳为准判僵死，已完成/已失败的状态只做同步不误杀。
+    if status in ('completed', 'failed'):
         return review
-    if progress.get('status') == 'cancelled' or _is_review_cancelled(review.id):
+    if status == 'cancelled' or _is_review_cancelled(review.id):
         return _mark_review_as_cancelled(db, review)
 
-    return _mark_review_as_failed(db, review, '审核任务已中断，请重新发起审核')
+    heartbeat = getattr(review, 'heartbeat_at', None) or getattr(review, 'started_at', None) or review.created_at
+    timeout = max(30, _review_env_int('REVIEW_TASK_HEARTBEAT_TIMEOUT', '900'))
+    if heartbeat and (datetime.utcnow() - heartbeat).total_seconds() > timeout:
+        return _mark_review_as_failed(db, review, '审核任务心跳超时，已回收')
+    return review
 
 
 def _get_active_review_for_document(db: Session, document_id: int):
@@ -418,6 +423,55 @@ def _mark_possible_false_positive(issue, reason=""):
     meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
     _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
     return issue
+
+
+def _mark_issue_hold(issue, reason=""):
+    """把疑点标成 HOLD，而不是静默丢弃。
+
+    这是“看见但不确定”的一等容器：问题仍保留原文、描述和建议，供人工裁定；
+    报告层据此单独成表，不混入已确认问题。
+    """
+    reason = str(reason or "needs_human_review").strip() or "needs_human_review"
+    _set_issue_value(issue, "publish_state", "hold")
+    _set_issue_value(issue, "hold_reason", reason)
+    _set_issue_value(issue, "needs_human_review", True)
+    position = _decode_issue_position(_issue_value(issue, "position", ""))
+    position["publish_state"] = "hold"
+    position["hold_reason"] = reason
+    position["needs_human_review"] = True
+    start = int(position.get("start") or 0)
+    end = int(position.get("end") or 0)
+    meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
+    _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
+    return issue
+
+
+def _issue_page_number(issue, position_meta=None):
+    for key in ("page_number", "page", "page_no"):
+        value = _issue_value(issue, key, None)
+        if value not in (None, ""):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    meta = position_meta or _decode_issue_position(_issue_value(issue, "position", ""))
+    for key in ("page_number", "page", "page_no"):
+        value = meta.get(key)
+        if value not in (None, ""):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _review_issue_publish_state(issue):
+    state = str(_issue_value(issue, "publish_state", "") or "").strip().lower()
+    if state:
+        return state
+    if bool(_issue_value(issue, "needs_human_review", False)):
+        return "hold"
+    return "confirmed"
 
 
 def _normalize_cluster_original(text):
@@ -3147,11 +3201,24 @@ def _apply_false_positive_signature_penalty(issues, false_positive_signatures, m
 
 _AI_KEEP_REWRITE_HINT = re.compile(r"建议补充|补充说明|未明确|步骤不完整|操作衔接|混匀")
 
+# 真正“结构上不可能成立”的硬失败：原文锚点不存在 / 截断 / 无任何实质建议 /
+# 建议本身引入新的数字单位错误 / 审计依据泄漏。这些继续丢弃。
+_AI_EVIDENCE_HARD_REJECT_REASONS = {
+    "missing_original_text",
+    "original_text_not_found",
+    "truncated_word_fragment",
+    "explicit_no_change",
+    "audit_basis_leak",
+    "noop_suggestion",
+    "number_unit_spacing_regression",
+    "ai_glued_word_artifact",
+}
+
 
 def _filter_ai_evidence_keep_diagnostic(issues, content):
     filtered = []
     dropped_by_reason = {}
-    marked = 0
+    held_by_reason = {}
     kept_rewrite = 0
     for issue in issues or []:
         if str(_issue_value(issue, "source", "") or "").lower() != "ai":
@@ -3170,28 +3237,29 @@ def _filter_ai_evidence_keep_diagnostic(issues, content):
         if result.accepted:
             filtered.append(issue)
             continue
+        reason = str(result.reason or "unknown")
         blob = " ".join([
             str(_issue_value(issue, "suggestion", "") or ""),
             str(_issue_value(issue, "description", "") or ""),
             str(_issue_value(issue, "rule", "") or ""),
         ])
-        if result.reason == "aggressive_rewrite" and _AI_KEEP_REWRITE_HINT.search(blob):
+        if reason == "aggressive_rewrite" and _AI_KEEP_REWRITE_HINT.search(blob):
             filtered.append(issue)
             kept_rewrite += 1
             continue
-        if result.reason in {"aggressive_rewrite", "speculative_completion"}:
-            _mark_possible_false_positive(issue, result.reason)
-            confidence = int(_issue_value(issue, "confidence", 0) or 0)
-            if confidence < 70:
-                _set_issue_value(issue, "confidence", 70)
-            filtered.append(issue)
-            marked += 1
+        if reason in _AI_EVIDENCE_HARD_REJECT_REASONS:
+            dropped_by_reason[reason] = dropped_by_reason.get(reason, 0) + 1
             continue
-        dropped_by_reason[result.reason] = dropped_by_reason.get(result.reason, 0) + 1
-    if kept_rewrite or marked or dropped_by_reason:
+        # 其余全部转 HOLD：语义风险、视觉不确定、低价值改写、描述缺失等，
+        # 不再由证据过滤器硬删。
+        _mark_issue_hold(issue, f"evidence:{reason}")
+        filtered.append(issue)
+        held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
+    if kept_rewrite or held_by_reason or dropped_by_reason:
         print(
-            f"[审核] AI证据兜底过滤: 过滤 {sum(dropped_by_reason.values())} 个, "
-            f"步骤类保留 {kept_rewrite} 个, 标记 {marked} 个, 剩余 {len(filtered)} 个, 原因={dropped_by_reason}"
+            f"[审核] AI证据分级: 硬过滤 {sum(dropped_by_reason.values())} 个, "
+            f"步骤类保留 {kept_rewrite} 个, 转HOLD {sum(held_by_reason.values())} 个, "
+            f"剩余 {len(filtered)} 个, 硬删原因={dropped_by_reason}, HOLD原因={held_by_reason}"
         )
     return filtered, dropped_by_reason
 
@@ -3249,13 +3317,39 @@ def _restore_high_value_rule_issues(selected_issues, candidate_issues):
         )
         for issue in restored
     }
+    # 这些规则族是“确定性高价值”：规则命中的锚点已经由代码定位，不应被
+    # AI 证据过滤器或语义阈值误杀。被 pipeline 丢掉的，恢复为 HOLD 而非
+    # confirmed，既保住宽松召回，也不污染已确认问题表。
+    high_value_prefixes = (
+        'CYY-',
+        'DOC-',
+        'KB-TYPO-',
+        'SPELL',
+        'GRAMMAR',
+        'TERM',
+        'UNIT',
+        'PUNCT',
+        'CHECKLIST-',
+        'HR',
+        'LOGIC',
+    )
     for issue in candidate_issues:
-        rule = str(issue.get('rule', '') or '').upper()
-        if not rule.startswith(('CYY-CN-PAGE-', 'CYY-CN-ADDR-')):
+        if issue.get('possible_false_positive') or issue.get('fp_reason'):
             continue
-        key = (rule, _normalize_search_text(issue.get('original_text', '') or ''))
+        rule = str(issue.get('rule', '') or '').upper()
+        source = str(issue.get('source', '') or '').lower()
+        if not rule.startswith(high_value_prefixes) and source not in {'spellcheck', 'term'}:
+            continue
+        key = (rule or source, _normalize_search_text(issue.get('original_text', '') or ''))
         if key in existing:
             continue
+        if not any(
+            str(selected.get('rule', '') or '').upper() == rule
+            and _normalize_search_text(selected.get('original_text', '') or '')
+            == _normalize_search_text(issue.get('original_text', '') or '')
+            for selected in restored
+        ):
+            _mark_issue_hold(issue, "pipeline:deterministic_rule_dropped")
         restored.append(issue)
         existing.add(key)
     return restored
@@ -3287,8 +3381,16 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
 
     ai_evidence_drop_samples = _sample_ai_evidence_filter_drops(issues, content)
     issues, ai_evidence_drop_reasons = _filter_ai_issues_without_document_evidence_with_reasons(issues, content)
+    held_by_reason = {}
+    for issue in issues:
+        if _review_issue_publish_state(issue) == "hold":
+            reason = str(_issue_value(issue, "hold_reason", "") or "")
+            if reason.startswith("evidence:"):
+                reason = reason.split(":", 1)[1]
+                held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
     ai_filter_diagnostics["after_document_evidence_ai"] = _count_ai_issues(issues)
     ai_filter_diagnostics["document_evidence_drop_reasons"] = ai_evidence_drop_reasons
+    ai_filter_diagnostics["document_evidence_held_reasons"] = held_by_reason
     ai_filter_diagnostics["document_evidence_drop_samples"] = ai_evidence_drop_samples
     issues, fp_signature_stats = _apply_false_positive_signature_penalty(
         issues, false_positive_signatures, false_positive_memory_payloads
@@ -4737,6 +4839,7 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
         return diagnostics
 
     source_path = _get_document_upload_path(document)
+    diagnostics["source_path"] = str(source_path) if source_path else ""
     block_counts_by_page: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     layout_signals_by_page: dict[int, dict] = {}
     if source_path and source_path.exists():
@@ -4786,9 +4889,24 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
 
 def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
     pages = page_metadata.get("pages") or []
+    # L1 几何扫描：纯 fitz，零 API 成本。疑点只作候选页排序信号，
+    # 不直接产出 issue（避免撑大 issue 分母、拉低 precision）。
+    # L2 视觉模型复核有 key 时会复核这些候选页；无 key 时在日志里明确 blocked。
+    geometry_by_page: dict[int, list[str]] = defaultdict(list)
+    source_path = str(page_metadata.get("source_path") or "")
+    if source_path and Path(source_path).exists():
+        try:
+            from app.review_engine.pdf_geometry_audit import run_pdf_geometry_audit
+            language = str(page_metadata.get("language") or "cn")
+            for candidate in run_pdf_geometry_audit(source_path, language=language):
+                page_no = int(candidate.get("page_number") or 0)
+                if page_no:
+                    geometry_by_page[page_no].append(candidate.get("check") or "版式疑点")
+        except Exception as exc:
+            print(f"[审核] 几何扫描失败（不影响主流程）: {exc}")
     candidates = []
     for page in pages:
-        reasons = []
+        reasons = list(geometry_by_page.get(int(page.get("page_number") or 0), []))
         text = " ".join([
             str(page.get("text_preview") or ""),
             " ".join(str(item or "") for item in page.get("footer_preview") or []),
@@ -5990,12 +6108,18 @@ def _report_issue_to_dict(issue):
     keys = [
         'id', 'review_id', 'severity', 'category', 'rule', 'chapter', 'original_text',
         'context', 'suggestion', 'description', 'audit_basis', 'confidence', 'source',
-        'position', 'status', 'created_at', 'updated_at'
+        'position', 'status', 'created_at', 'updated_at',
+        'publish_state', 'hold_reason', 'page_number', 'anchor_text', 'anchor_bbox',
+        'section_path', 'evidence_type',
     ]
     payload = {key: _issue_value(issue, key, '') for key in keys}
-    # page_number / needs_human_review 在 ORM 上没有对应列，只能从 position meta 投影
+    # page_number / needs_human_review 在旧库中可能只在 position meta 中。
     meta = _decode_issue_position(payload.get('position', ''))
-    page_number = meta.get('page_number') or meta.get('page') or meta.get('page_no')
+    if payload.get('publish_state') in (None, ''):
+        payload['publish_state'] = 'hold' if _issue_value(issue, 'needs_human_review', False) else 'confirmed'
+    if payload.get('hold_reason') in (None, ''):
+        payload['hold_reason'] = meta.get('hold_reason') or ''
+    page_number = payload.get('page_number') or meta.get('page_number') or meta.get('page') or meta.get('page_no')
     try:
         payload['page_number'] = int(page_number) if page_number not in (None, '') else None
     except (TypeError, ValueError):
@@ -6261,17 +6385,19 @@ def _prepare_report_issues(issues, content):
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
+        is_hold = str(item.get('publish_state') or '').lower() == 'hold'
         if str(item.get('status') or '').lower() == 'ignored':
             continue
-        if _should_drop_punctuation_issue(item):
-            continue
-        if _should_drop_known_false_positive_issue(item):
-            continue
+        if not is_hold:
+            if _should_drop_punctuation_issue(item):
+                continue
+            if _should_drop_known_false_positive_issue(item):
+                continue
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
         item['audit_basis'] = _report_audit_basis(item)
         item['chapter'] = _report_resolve_chapter(item, content)
-        if _should_drop_low_value_ai_report_issue(item):
+        if not is_hold and _should_drop_low_value_ai_report_issue(item):
             continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
             item['location_override'] = '1. Introduction（第2页）'
@@ -6379,31 +6505,62 @@ def _read_review_spec_file_text(file_info):
 
 
 def _load_review_spec_texts(db: Session):
+    """加载审核依据文本（知识库统一取数层）。
+
+    取数链（每个角色独立走）：
+      ① 知识库 DB 登记的物理文件（用户上传/平台同步的权威副本）
+      ② 仓库 seed 副本（backend/seed/knowledge，随 git 版本化、团队共享）
+      ③ 本地兜底副本（C:\\MyFileAudit\\审核工作区\\审核依据）
+
+    2026-12-03 起改为目录树语义驱动（见 review_engine/knowledge_basis.py），
+    不再只认 4 个硬编码文件名——「审核依据汇总」「技术文档审核规则库」
+    「句式清单」「拼写检查模块检查项清单」等此前完全不进 prompt 的文件已纳入。
+    """
+    from app.review_engine.knowledge_basis import ROLE_TO_SPEC_KEY, load_review_basis
+
     spec_texts = {}
-    spec_files = _get_review_spec_files_from_knowledge(db)
-    for spec_key, file_info in spec_files.items():
-        try:
-            if isinstance(file_info, list):
-                spec_texts[spec_key] = "\n\n".join(
-                    text for text in (_read_review_spec_file_text(item) for item in file_info) if text
-                )
-            else:
-                spec_texts[spec_key] = _read_review_spec_file_text(file_info)
-        except Exception as exc:
-            print(f"[审核] 读取知识库规范文件失败 {spec_key}: {exc}")
-            spec_texts[spec_key] = ""
-    # 本地兜底：知识库文件夹缺失或物理文件不可读（ACL）时，回退到「审核依据」本地副本。
-    # 知识库原文优先，仅填充空键，不覆盖已读到的知识库文本。
+    basis_diag = {}
+    try:
+        basis = load_review_basis(db, document_language="both")
+    except Exception as exc:
+        print(f"[审核] 审核依据统一取数失败，回退旧路径: {exc}")
+        basis = {}
+
+    for role, entry in (basis or {}).items():
+        spec_key = ROLE_TO_SPEC_KEY.get(role, role)
+        spec_texts[spec_key] = entry.text or ""
+        basis_diag[spec_key] = {
+            "source": entry.source,
+            "origin": entry.origin,
+            "chars": len(entry.text or ""),
+        }
+
+    # 旧键兜底：知识库/seed 都没取到时，用 writing_standards_fallback 填空白键。
     try:
         from app.review_engine.writing_standards_fallback import load_fallback_spec_texts
         fallback_texts = load_fallback_spec_texts()
     except Exception as exc:
         print(f"[审核] 加载本地规范兜底目录失败: {exc}")
         fallback_texts = {}
-    for spec_key, fallback_text in fallback_texts.items():
-        if not spec_texts.get(spec_key) and fallback_text:
-            print(f"[审核] 规范基线 {spec_key} 知识库为空，启用本地兜底副本（{len(fallback_text)} 字符）")
-            spec_texts[spec_key] = fallback_text
+
+    fallback_spec_key_map = {
+        "cn_style": "cn_style",
+        "en_style": "en_style",
+        "common_errors": "common_errors",
+        "human_review_kb": "human_review_kb",
+    }
+    for fb_key, spec_key in fallback_spec_key_map.items():
+        if not spec_texts.get(spec_key) and fallback_texts.get(fb_key):
+            spec_texts[spec_key] = fallback_texts[fb_key]
+            basis_diag.setdefault(spec_key, {})
+            basis_diag[spec_key].update({
+                "source": "local_fallback",
+                "origin": "writing_standards_fallback",
+                "chars": len(fallback_texts[fb_key]),
+            })
+            print(f"[审核] 规范基线 {spec_key} 知识库为空，启用本地兜底副本（{len(fallback_texts[fb_key])} 字符）")
+
+    print(f"[审核] 审核依据取数完成: {json.dumps(basis_diag, ensure_ascii=False)}")
     return spec_texts
 
 
@@ -6413,11 +6570,27 @@ def _compact_basis_text(value, limit=120):
 
 
 def _build_cyy_basis_section_text(category, category_count):
-    return "\n".join([
+    """CYY 类别 section：输出抽象判定要点，不输出具体文档意见原文。
+
+    历史坑（commit 42733b2）：把 comment 原文塞进 prompt 会让模型照搬臆造误报，
+    因此 test_load_cyy_human_review_basis_sections_omits_comment_details 守护"不含原文"。
+    这里改为从 human_review_patterns.CATEGORY_PATTERNS 取该类别的抽象模式描述，
+    既给模型可判定的要点，又不违反"不含具体错误原文"的约束。
+    """
+    pattern_text = ""
+    try:
+        from app.review_engine.human_review_patterns import CATEGORY_PATTERNS, FALLBACK_PATTERN
+        pattern_text = CATEGORY_PATTERNS.get(category, FALLBACK_PATTERN)
+    except Exception:
+        pattern_text = ""
+    lines = [
         f"【CYY人工审核经验基线 - {category}】",
         f"该类人工问题出现 {category_count} 次。",
-        "优先关注该类问题的证据充分性与上下文一致性。",
-    ])
+    ]
+    if pattern_text:
+        lines.append(f"判定要点：{pattern_text}")
+    lines.append("仅在当前原文有明确证据时报告，不得照搬历史样例。")
+    return "\n".join(lines)
 
 
 def _load_cyy_human_review_basis_sections():
@@ -6525,7 +6698,7 @@ def _build_ai_review_basis(spec_texts, document_language):
     return "\n\n".join(selected)
 
 
-def _build_ai_review_basis_sections(spec_texts, document_language):
+def _build_ai_review_basis_sections(spec_texts, document_language, document_name=""):
     parts = []
     if document_language in ("cn", "both") and spec_texts.get("cn_style"):
         parts.append({
@@ -6564,7 +6737,74 @@ def _build_ai_review_basis_sections(spec_texts, document_language):
             "tags": ["checklist", "release"],
             "is_checklist": True,
         })
+    # 技术文档审核规则库：知识库「技术文档审核规则库」目录的规则条目。
+    # 2026-12-03 起纳入——此前该目录的知识文件完全不进 prompt。
+    if spec_texts.get("rule_library"):
+        parts.append({
+            "label": "技术文档审核规则库",
+            "text": "【技术文档审核规则库】\n" + spec_texts["rule_library"][:1600],
+            "priority": 4,
+            "language": "both",
+            "basis_type": "rule_library",
+            "tags": ["rule-library"],
+        })
+    # 句式清单：**不进 prompt**。
+    # 该目录内容是具体句子的历史范例（"用户反馈修正 - 试剂反复冻融 4 次稳定" 等），
+    # 灌入 prompt 会诱导模型照搬历史样例臆造当前文档问题——
+    # 这正是 human_review_fewshot 实测稳定 −3 条的机制。
+    # 仅在取数层保留可查（knowledge_basis.load_review_basis 可取到），不进 prompt。
     parts.extend(_load_cyy_human_review_basis_sections())
+    # 知识库驱动的人工裁定资产（2026-12-03）：从「审核依据汇总」正文解析而来，
+    # 随知识库内容自动更新。三段分别对应「不得报的」「该怎么判的」「统一写法」。
+    try:
+        from app.review_engine.knowledge_rules import (
+            render_exemption_section,
+            render_rules_section,
+            render_term_pairs_section,
+            render_typo_section,
+        )
+        exemption_text = render_exemption_section()
+        if exemption_text:
+            parts.append({
+                "label": "人工已裁定不需改的情形",
+                "text": exemption_text,
+                "priority": 7,
+                "language": "both",
+                "basis_type": "kb_exemptions",
+                "tags": ["false-positive-guard", "precedent", "knowledge-driven"],
+            })
+        rules_text = render_rules_section()
+        if rules_text:
+            parts.append({
+                "label": "人工审核判定规则清单",
+                "text": rules_text,
+                "priority": 6,
+                "language": "both",
+                "basis_type": "kb_rules",
+                "tags": ["rule-library", "knowledge-driven"],
+            })
+        typo_text = render_typo_section()
+        if typo_text:
+            parts.append({
+                "label": "已溯源错词对照",
+                "text": typo_text,
+                "priority": 5,
+                "language": "both",
+                "basis_type": "kb_typos",
+                "tags": ["typo", "knowledge-driven"],
+            })
+        term_text = render_term_pairs_section()
+        if term_text:
+            parts.append({
+                "label": "术语统一对照",
+                "text": term_text,
+                "priority": 4,
+                "language": "both",
+                "basis_type": "kb_term_pairs",
+                "tags": ["term", "knowledge-driven"],
+            })
+    except Exception as exc:
+        print(f"[审核] 知识库裁定资产注入失败: {exc}")
     # 人工审核判定硬约束：来自《2026历史人工审核意见知识库》的免报清单+判定流程+证据要求。
     # 断言型意见必须满足证据要求才能出报告——术语一致性润色建议型误报的对症约束。
     kb_text = spec_texts.get("human_review_kb") or ""
@@ -6588,6 +6828,47 @@ def _build_ai_review_basis_sections(spec_texts, document_language):
     try:
         from app.review_engine.human_review_patterns import load_pattern_sections
         parts.extend(load_pattern_sections())
+    except Exception:
+        pass
+    # 本地审核工作区依据：.workbuddy/skills + .workbuddy/memory 里的判定规则与免报裁定
+    # （园园 2026-12-02 裁定：审核依据须同时调取平台知识库 + 本地 skill + memory）。
+    # 平台知识库物理文件受 Windows ACL 限制不可读，此处补上人工审核方法论侧的依据。
+    try:
+        from app.review_engine.local_audit_precedents import load_review_precedents
+        precedents = load_review_precedents(
+            document_language=document_language,
+            document_name=document_name,
+        )
+    except Exception as exc:
+        print(f"[审核] 加载本地审核工作区依据失败: {exc}")
+        precedents = {}
+    if precedents.get("firewall"):
+        parts.append({
+            "label": "人工审核裁定与误报防火墙",
+            "text": precedents["firewall"],
+            "priority": 6,
+            "language": "both",
+            "basis_type": "local_precedents",
+            "tags": ["false-positive-guard", "precedent"],
+        })
+    if precedents.get("methodology"):
+        parts.append({
+            "label": "本类文档审核方法要点",
+            "text": precedents["methodology"],
+            "priority": 6,
+            "language": "both",
+            "basis_type": "local_precedents",
+            "tags": ["methodology", "precedent"],
+        })
+    # 真实判定实例（原文+人工意见+泛化边界）：园园 2026-12-01 裁定，用真实样例教发散。
+    # 2026-12-02 起默认关闭（REVIEW_HUMAN_FEWSHOT=1 才启用）：两轮 4 份验证稳定 −3 条。
+    # 这里只放占位 section；实际注入在 _select_relevant_ai_review_basis 里按当前 chunk
+    # 命中类别重建（避免 5 条全量 1174 字符撑大 prompt，实测宽松 recall 下降）。
+    try:
+        from app.review_engine.human_review_fewshot import build_fewshot_section
+        fewshot_section = build_fewshot_section()  # 全量占位，select 阶段按 content 替换
+        if fewshot_section:
+            parts.append(fewshot_section)
     except Exception:
         pass
     return parts
@@ -6778,15 +7059,32 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
 
     # 抽象问题模式清单不含具体文档错误原文，作为全局审核偏好单独提取，
     # 两条返回路径（ES 命中 / 本地兜底）都会纳入。
+    # 真实判定 few-shot 实例：按当前 chunk 命中类别重建（只注入相关样例，预算受
+    # REVIEW_HUMAN_FEWSHOT_BUDGET 控制），避免全量 1174 字符撑大 prompt 稀释注意力。
     human_pattern_sections = [s for s in basis_sections if s.get("basis_type") == "human_pattern"]
     human_pattern_text = "\n\n".join(
         f"## {s.get('label')}\n{s.get('text')}" for s in human_pattern_sections
         if str(s.get("text") or "").strip()
     )
+    # 本地审核工作区依据（skill + memory 的判定规则/免报裁定）同属全局审核偏好，
+    # 不受 relevance 阈值与 section budget 限制，始终纳入一次。
+    local_precedent_sections = [s for s in basis_sections if s.get("basis_type") == "local_precedents"]
+    if local_precedent_sections:
+        human_pattern_text += "\n\n" + "\n\n".join(
+            f"## {s.get('label')}\n{s.get('text')}" for s in local_precedent_sections
+            if str(s.get("text") or "").strip()
+        )
+    try:
+        from app.review_engine.human_review_fewshot import build_fewshot_section
+        fewshot_section = build_fewshot_section(content=content)
+        if fewshot_section and str(fewshot_section.get("text") or "").strip():
+            human_pattern_text += "\n\n" + f"## {fewshot_section['label']}\n{fewshot_section['text']}"
+    except Exception:
+        pass
 
     es_sections = _fetch_es_relevant_basis_sections(content, basis_sections, document_language, limit=max_sections + 1)
-    # ES 不应重复召回本地构造的抽象模式 section
-    es_sections = [s for s in es_sections if s.get("basis_type") != "human_pattern"]
+    # ES 不应重复召回本地构造的抽象模式 / few-shot section
+    es_sections = [s for s in es_sections if s.get("basis_type") not in ("human_pattern", "human_fewshot", "local_precedents")]
     if es_sections:
         selected = []
         total_length = 0
@@ -6861,11 +7159,9 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
         is_summary = _is_summary_basis_section(label)
         is_checklist = _is_checklist_basis_section(label)
         is_cyy_example = label.startswith("CYY人工审核经验基线-")
-        # 人工审核意见的抽象模式清单是全局审核偏好（不含具体文档错误原文），
-        # 独立于 CYY 样例 budget，也不受 relevance 阈值限制，始终纳入一次。
-        if section.get("basis_type") == "human_pattern":
-            if human_pattern_entry is None:
-                human_pattern_entry = (section, text)
+        # 抽象模式清单 / 真实判定 few-shot 都是全局审核偏好，已在 human_pattern_text
+        # 中无条件拼接（两条返回路径都带），不进 budget 排序、不受 relevance 阈值限制。
+        if section.get("basis_type") in ("human_pattern", "human_fewshot", "local_precedents"):
             continue
         if is_summary:
             if summary_entry is None or priority > summary_entry[2]:
@@ -7455,6 +7751,79 @@ def _build_feedback_advice(issues):
     ]
 
 
+def _ratio_category_label(issue):
+    """报告统计用的分类归一化：只合并同义标签，不改问题本身的 category。"""
+    raw = str(_issue_value(issue, 'category', '') or '未分类').strip()
+    compact = re.sub(r'\s+', '', raw).replace('／', '/')
+    aliases = {
+        '拼写/用词错误': '拼写/用词',
+        '拼写': '拼写/用词',
+        '用词': '拼写/用词',
+        '信息不完整': '信息完整性',
+        '标点': '标点符号',
+        '术语': '术语一致性',
+        '格式': '格式规范',
+        '法规合规': '安全合规',
+    }
+    return aliases.get(compact, raw)
+
+
+def _build_category_ratio_rows(issues):
+    """按问题分类统计检出占比，并区分已确认与 HOLD。
+
+    比例分母使用全部检出问题（含 HOLD），这样读者能看到审核实际发现了什么；
+    已确认/HOLD 单列，避免把待裁定疑点混进已确认问题数。
+    """
+    total = len(issues)
+    counts = Counter(_ratio_category_label(issue) for issue in issues)
+    rows = []
+    for category, count in counts.most_common():
+        confirmed = sum(
+            1 for issue in issues
+            if _ratio_category_label(issue) == category
+            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() != 'hold'
+        )
+        hold = sum(
+            1 for issue in issues
+            if _ratio_category_label(issue) == category
+            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() == 'hold'
+        )
+        rows.append({
+            'category': category,
+            'count': count,
+            'confirmed': confirmed,
+            'hold': hold,
+            'percent': round(100.0 * count / total, 1) if total else 0.0,
+        })
+    return rows
+
+
+def _build_category_ratio_html(rows, total):
+    if not rows:
+        return '<div class="empty">暂无可统计的问题分类。</div>'
+    body = []
+    for row in rows:
+        width = max(0.0, min(100.0, float(row.get('percent') or 0)))
+        body.append(
+            '<tr>'
+            f'<td>{html_lib.escape(str(row.get("category") or "未分类"))}</td>'
+            f'<td>{int(row.get("count") or 0)}</td>'
+            f'<td><span class="ratio-track"><span class="ratio-fill" style="width:{width:.1f}%"></span></span>'
+            f'<span class="ratio-value">{width:.1f}%</span></td>'
+            f'<td>{int(row.get("confirmed") or 0)}</td>'
+            f'<td>{int(row.get("hold") or 0)}</td>'
+            '</tr>'
+        )
+    return (
+        '<h3>问题分类比例（含 HOLD）</h3>'
+        '<table id="category-ratio-table">'
+        '<thead><tr><th>问题分类</th><th>检出数</th><th>占比</th><th>已确认</th><th>HOLD</th></tr></thead>'
+        '<tbody>' + ''.join(body) + '</tbody></table>'
+        f'<div class="summary-table-note">分母为全部检出问题（含 HOLD）共 {int(total)} 条；'
+        '占比按分类降序，已确认与 HOLD 分列，避免把待裁定疑点混入确认问题。</div>'
+    )
+
+
 def _build_problem_summary_rows(issues):
     severity_keys = ['fatal', 'serious', 'general', 'suggestion']
     labels = {'fatal': '致命', 'serious': '严重', 'general': '一般', 'suggestion': '建议'}
@@ -7469,32 +7838,6 @@ def _build_problem_summary_rows(issues):
             row[f'{key}_label'] = labels[key]
         rows.append(row)
     return rows
-
-
-# v2 第 8 节：十项检查项 → 六维度映射，用于「通过项列举」
-TEN_CHECK_ITEMS = [
-    '标点符号', '错别字', '单位', '术语', '语法',
-    '格式', '结构', '索引与交叉引用', '法规', '语义',
-]
-
-_CHECK_ITEM_TO_DIMENSION = {
-    '标点符号': '语言质量', '错别字': '语言质量', '语法': '语言质量',
-    '术语': '术语一致性',
-    '结构': '逻辑完整性',
-    '索引与交叉引用': '交叉引用',
-    '法规': '安全合规',
-    '单位': '格式规范', '格式': '格式规范', '语义': '格式规范',
-}
-
-
-def _build_passed_items_line(issues):
-    """v2 第 8 节：通过项压成一段单行列举，不要展开、不要重复。"""
-    hit_dimensions = {_issue_dimension(issue) for issue in issues}
-    passed = [item for item in TEN_CHECK_ITEMS
-              if _CHECK_ITEM_TO_DIMENSION[item] not in hit_dimensions]
-    if not passed:
-        return '本次审核十项检查项均有检出，无完全通过项。'
-    return '、'.join(passed) + '：本次审核未发现问题。'
 
 
 def _group_issues_by_severity(issues):
@@ -7915,14 +8258,23 @@ def _generate_review_html_content(review, doc, issues):
     doc_name = doc.filename if doc else f"文档{review.document_id}"
     content = getattr(doc, 'content', '') if doc else ''
     metadata = _extract_document_metadata(doc, content)
-    report_issues = _prepare_report_issues(issues, content)
+    all_report_issues = _prepare_report_issues(issues, content)
+    hold_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() == 'hold'
+    ]
+    report_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() != 'hold'
+    ]
     summary_rows = _build_problem_summary_rows(report_issues)
+    category_ratio_rows = _build_category_ratio_rows(all_report_issues)
+    category_ratio_html = _build_category_ratio_html(category_ratio_rows, len(all_report_issues))
     grouped_issues = _group_issues_by_severity(report_issues)
     issue_index_map = _build_global_issue_index(grouped_issues)
     verdict = _build_report_verdict(report_issues)
     conclusion = _build_report_conclusion(report_issues)
     feedback_advice = _build_feedback_advice(report_issues)
-    passed_items_line = _build_passed_items_line(report_issues)
     nav_items = []
     for severity in ['fatal', 'serious', 'general', 'suggestion']:
         entries = grouped_issues.get(severity) or []
@@ -7949,7 +8301,7 @@ def _generate_review_html_content(review, doc, issues):
         .meta-card {{ background: linear-gradient(180deg, #ffffff, #f8fbff); border: 1px solid #e2eaf5; border-radius: 16px; padding: 15px 16px; }}
         .meta-label {{ font-size: 12px; color: var(--muted); margin-bottom: 8px; }}
         .meta-value {{ font-weight: 700; line-height: 1.5; }}
-        .summary-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0 10px; }}
+        .summary-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 18px 0 10px; }}
         .summary-card {{ padding: 18px 14px; text-align: center; border-radius: 18px; color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.12); }}
         .summary-card .num {{ font-size: 30px; font-weight: 800; }}
         .summary-card .label {{ font-size: 13px; margin-top: 6px; opacity: 0.92; }}
@@ -7957,6 +8309,7 @@ def _generate_review_html_content(review, doc, issues):
         .card-serious {{ background: linear-gradient(135deg, #d97706, var(--serious)); }}
         .card-general {{ background: linear-gradient(135deg, #4b5563, var(--general)); }}
         .card-suggestion {{ background: linear-gradient(135deg, #15803d, var(--suggestion)); }}
+        .card-hold {{ background: linear-gradient(135deg, #7c3aed, #a78bfa); }}
         .callout {{ border: 1px solid #cfe0f5; border-radius: 18px; padding: 18px 20px; background: linear-gradient(180deg, #f8fbff, #f1f6fc); line-height: 1.8; color: #2a4365; }}
         .issue {{ border: 1px solid #e4e7ed; border-radius: 18px; padding: 18px 20px; margin: 12px 0; background: #fff; box-shadow: 0 6px 18px rgba(15, 35, 60, 0.04); }}
         .issue.confirmed {{ border-left: 5px solid #67c23a; background: #f0f9eb; }}
@@ -8005,6 +8358,10 @@ def _generate_review_html_content(review, doc, issues):
         .compare-label {{ font-weight: 700; color: #163f6f; margin-bottom: 8px; }}
         .report-nav {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 18px; }}
         .report-nav a {{ color: #174e83; background: #eef6ff; border: 1px solid #cfe0f5; border-radius: 999px; padding: 7px 12px; text-decoration: none; font-size: 13px; font-weight: 700; }}
+        .ratio-track {{ width: 120px; height: 8px; background: #e8eff8; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }}
+        .ratio-fill {{ height: 100%; background: linear-gradient(90deg, #2f76c9, #67c23a); border-radius: 999px; }}
+        .ratio-value {{ color: #174e83; font-weight: 700; }}
+        .framework-table td {{ line-height: 1.65; }}
         h3 {{ margin: 22px 0 12px; }}
         .severity-fatal {{ color: var(--fatal); }}
         .severity-serious {{ color: var(--serious); }}
@@ -8031,19 +8388,26 @@ def _generate_review_html_content(review, doc, issues):
         </div>
         </div>
         <div class="section">
-        <h2>二、审核范围与依据</h2>
+        <h2>二、审核结构化框架</h2>
         <div class="callout">
             <div><strong>审核范围：</strong>全文档（{metadata['page_count']} 页 / {metadata['section_count']} 章节）</div>
+            <div><strong>审核路径：</strong>规则/知识库/AI/人工基线命中 → 文档证据核验 → 确认或 HOLD → 报告输出</div>
+            <div><strong>判定前提：</strong>产品分类与目标市场、人工批注、关键页渲染；缺依据的疑点进入 HOLD，不强行定级</div>
             <div><strong>内容维度：</strong>格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用</div>
-            <div><strong>审核依据（P0–P5）：</strong></div>
-            <ul>
-                <li>P0 平台规则库（10 大分类）</li>
-                <li>P1 中文风格指南</li>
-                <li>P2 英文风格指南</li>
-                <li>P3 错误清单</li>
-                <li>P4 公司特定规范</li>
-                <li>P5 人工裁定沉淀（CYY 人工审核经验基线）</li>
-            </ul>
+        </div>
+        <table class="framework-table" style="margin-top:12px">
+            <thead><tr><th>审核层级</th><th>核验对象</th><th>判定方式</th><th>输出状态</th></tr></thead>
+            <tbody>
+                <tr><td>文档级</td><td>封面、版本、页码、章节结构、全文完整性</td><td>元数据 + 结构规则 + 人工基线</td><td>已确认 / HOLD</td></tr>
+                <tr><td>章节级</td><td>目录、标题、编号、跨章节引用、前后一致性</td><td>结构规则 + 交叉引用核验</td><td>已确认 / HOLD</td></tr>
+                <tr><td>段落级</td><td>术语、语义、流程步骤、对象同一性</td><td>术语库 + AI 语义核验</td><td>已确认 / HOLD</td></tr>
+                <tr><td>语句级</td><td>语法、拼写、标点、单位、空格、括号、引号</td><td>确定性规则 + 词库</td><td>已确认</td></tr>
+                <tr><td>视觉级</td><td>图表、页脚、版式、图标、渲染后才能确认的疑点</td><td>视觉疑点核验</td><td>HOLD / 人工复核</td></tr>
+            </tbody>
+        </table>
+        <div class="callout" style="margin-top:12px">
+            <div><strong>审核说明：</strong>按格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用六维归类；致命/严重/一般/建议按影响放行、一致性与可读性分级；HOLD 表示证据不足、转人工裁定，单独统计，不计入已确认问题。</div>
+            <div><strong>审核依据：</strong>P0 规则库、P1/P2 中英文风格指南、P3 错误清单、P4 公司规范、P5 人工裁定沉淀。</div>
         </div>
         </div>
 
@@ -8054,7 +8418,10 @@ def _generate_review_html_content(review, doc, issues):
             <div class="summary-card card-serious"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'serious')}</div><div class="label">严重</div></div>
             <div class="summary-card card-general"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'general')}</div><div class="label">一般</div></div>
             <div class="summary-card card-suggestion"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'suggestion')}</div><div class="label">建议</div></div>
+            <div class="summary-card card-hold"><div class="num">{len(hold_issues)}</div><div class="label">待裁定 HOLD</div></div>
         </div>
+        <div class="summary-table-note">已确认问题 {len(report_issues)} 条；待裁定疑点 {len(hold_issues)} 条，单独列在下方，不计入已确认问题总数。</div>
+        {category_ratio_html}
         </div>
         <div class="section">
         <h2>四、分级问题清单</h2>
@@ -8131,6 +8498,30 @@ def _generate_review_html_content(review, doc, issues):
         </div>
 """
 
+    if hold_issues:
+        html += """
+        <h3 id="hold-list">待裁定疑点（HOLD）</h3>
+        <p class="summary-table-note">以下疑点已保留原文、位置与建议，但证据不足或涉及视觉/语义判断，需人工复核（HOLD）；不计入已确认问题。</p>
+        <table id="hold-table">
+            <thead><tr><th>#</th><th>位置</th><th>规则</th><th>原文</th><th>待裁定原因</th><th>建议</th></tr></thead>
+            <tbody>
+"""
+        for index, issue in enumerate(hold_issues, 1):
+            html += f"""
+            <tr>
+                <td>H{index:03d}</td>
+                <td>{html_lib.escape(str(_format_issue_location(issue, content)))}</td>
+                <td>{html_lib.escape(str(_issue_value(issue, 'rule', '') or _issue_value(issue, 'category', '') or '-'))}</td>
+                <td><span class="context">{html_lib.escape(str(_issue_value(issue, 'original_text', '') or '-'))}</span></td>
+                <td>{html_lib.escape(str(_issue_value(issue, 'hold_reason', '') or 'needs_human_review'))}</td>
+                <td>{html_lib.escape(str(_format_issue_suggestion(issue) or '-'))}</td>
+            </tr>
+"""
+        html += """
+            </tbody>
+        </table>
+"""
+
     html += f"""
         </div>
         <div class="section">
@@ -8138,7 +8529,6 @@ def _generate_review_html_content(review, doc, issues):
         <div class="callout">
             <div><strong>判定结果:</strong> {html_lib.escape(verdict)}</div>
             <div><strong>结论说明:</strong> {html_lib.escape(conclusion)}</div>
-            <div><strong>通过项:</strong> {html_lib.escape(passed_items_line)}</div>
             <div><strong>复审建议:</strong> {html_lib.escape(feedback_advice[0])}</div>
         </div>
         </div>
@@ -8325,6 +8715,24 @@ def _find_named_section_start(normalized, section_name):
     # 标题目录/同名章节会让标题在正文中多次出现，无法确定唯一锚点，
     # 此时放弃页码判断，避免取到错误章节造成误报。
     return None
+
+
+def _is_ui_identifier_occurrence(text, start, end):
+    """判断命中片段是否属于界面标识符/文件名，而非独立英文词。
+
+    用户裁定：`sample_dt`、`SampleID_*`、`HIV_Drug_Resistance` 跟随界面，
+    不能被“中文说明书应使用中文名词”的规则误报。
+    """
+    prev_char = text[start - 1] if start > 0 else ''
+    next_char = text[end] if end < len(text) else ''
+    if prev_char and (prev_char.isalnum() or prev_char in '_-./'):
+        return True
+    if next_char and (next_char.isalnum() or next_char in '_-./'):
+        return True
+    left_bracket = text.rfind('【', 0, start)
+    right_bracket = text.find('】', end)
+    return left_bracket != -1 and right_bracket != -1 and left_bracket < start < right_bracket
+
 
 
 # 已知的 UI 用词同义后缀（同一动作的两种界面写法），用于界面按钮文案一致性检查
@@ -9015,18 +9423,21 @@ def _run_chinese_human_baseline_rules(content):
         'ddH2O': ('超纯水', 'CYY-CN-MIXED-007', '中英文混用', '中文说明书中建议统一使用中文术语或在首次出现时解释缩写。'),
     }
     for original, (suggestion, rule, category, description) in mixed_language_replacements.items():
-        start = normalized.find(original)
-        if start >= 0:
+        for match in re.finditer(re.escape(original), normalized):
+            # 只有 sample 这个高频界面字段需要防 sample_dt/SampleID 误命中；
+            # OD260 等“缩写+数字”仍是应报项，不能一并放行。
+            if original == 'sample' and _is_ui_identifier_occurrence(normalized, match.start(), match.end()):
+                continue
             add_issue(
-                start, start + len(original), original,
+                match.start(), match.end(), original,
                 rule, category, suggestion, description,
                 'CYY人工审核经验基线 - 中文说明书术语统一', 'general', 94,
             )
+            break
 
     consistency_pairs = [
         ('文库构建', '文库制备', 'CYY-CN-CONSIST-001', '术语一致性', '全文统一为“文库制备”或按术语表确认', '同一概念在全文中应保持统一表述。'),
         ('逆转录', '反转录', 'CYY-CN-CONSIST-002', '术语一致性', '全文统一为“反转录”或按术语表确认', '同一概念在全文中应保持统一表述。'),
-        ('示意图', '流程图', 'CYY-CN-CONSIST-003', '术语一致性', '图标题建议统一为同一种命名', '图示命名在全文中应保持一致。'),
         ('Catalog Number', 'Cat. No.', 'CYY-CN-CONSIST-004', '术语一致性', '建议统一为“Catalog Number”或“Cat. No.”中的一种', '全称与缩写混用时应明确统一口径。'),
         ('外周血单个核细胞', 'PBMC', 'CYY-CN-CONSIST-005', '术语一致性', '建议统一为“PBMC”或“外周血单个核细胞”中的一种', '缩写与中文全称并存时应统一术语口径。'),
         ('RNA 质量', 'RNA 完整性', 'CYY-CN-CONSIST-006', '术语一致性', '建议统一为“RNA 完整性”或“RNA 质量”中的一种', '同一质量概念在全文中应保持统一。'),
@@ -9210,15 +9621,6 @@ def _run_chinese_human_baseline_rules(content):
             '建议补充生产日期的具体格式，例如 YYYY-MM-DD',
             '仅说明“格式规范”不足以指导读者识别生产日期写法，建议写明具体格式。',
             'CYY人工审核经验基线 - 日期字段说明完整性', 'general', 90,
-        )
-
-    for match in re.finditer(r'试剂盒套装', normalized):
-        add_issue(
-            match.start(), match.end(), '套装',
-            'CYY-CN-PRODUCT-001', '产品信息',
-            '建议核对是否保留“套装”一词，或与“试剂盒”二选一',
-            '产品名称中“套装”与“试剂盒”存在语义重叠。',
-            'CYY人工审核经验基线 - 产品命名精简', 'general', 91,
         )
 
     for match in re.finditer(r'H-020-000898-01', normalized):
@@ -10035,36 +10437,10 @@ def _run_chinese_human_baseline_rules(content):
         (int(match.group(1)), match.start())
         for match in re.finditer(r'(?m)^[ \t]*(\d{1,2})\.\s+\S', normalized)
     ]
-    page_step_ref_re = re.compile(
-        r'第\s*(\d+)\s*页\s*[“"「]?\s*([^”"」步骤]{0,40}?)\s*[”"」]?\s*步骤\s*(\d+)'
-    )
-    if page_spans and procedure_steps:
-        for match in page_step_ref_re.finditer(normalized):
-            cited_page = int(match.group(1))
-            section_name = re.sub(r'\s+', '', match.group(2) or '')
-            cited_step = int(match.group(3))
-            search_from = 0
-            if section_name:
-                heading_start = _find_named_section_start(normalized, match.group(2))
-                if heading_start is None:
-                    continue
-                search_from = heading_start
-            step_pos = next(
-                (pos for number, pos in procedure_steps if number == cited_step and pos >= search_from),
-                None,
-            )
-            if step_pos is None:
-                continue
-            actual_page = _printed_page_at_offset(page_spans, step_pos)
-            if actual_page is None or actual_page == cited_page:
-                continue
-            add_issue(
-                match.start(), match.end(), re.sub(r'\s+', ' ', match.group(0)).strip(),
-                'CYY-CN-REF-005', '交叉引用',
-                f'请将页码改为第 {actual_page} 页，或核对该步骤所在页',
-                f'引用“步骤{cited_step}”指向第 {cited_page} 页，该步骤实际出现在第 {actual_page} 页。',
-                'CYY人工审核经验基线 - 步骤页码交叉引用', 'serious', 95,
-            )
+    # 用户裁定：中文说明书里的“第41页‘表格导入’步骤3”引用的是章节起始页，
+    # 不是步骤精确页；PDF 文本层无法稳定反推步骤页码，这类差异不再上报。
+    # 保留 page_spans/procedure_steps 的解析结果供其他规则复用，但不再产出
+    # CYY-CN-REF-005。
 
     for match in re.finditer(r"操作如下[：:]", normalized):
         following = normalized[match.end():match.end() + 80]
@@ -11094,6 +11470,145 @@ def _run_manual_engineering_audit(content, file_type=None):
 
     document_language = detect_language(content)
 
+    # 版本标签冒号：人工批注实例「版本 2.0」缺冒号（001396/001397 第 1 页）。
+    # 只匹配「版本/Version + 版本号」，不碰版本记录表头。
+    for match in re.finditer(
+        r'(?P<label>版本|Version)\s*(?P<colon>[:：])?\s*(?P<num>[Vv]?\d+(?:\.\d+)+)',
+        content,
+        re.IGNORECASE,
+    ):
+        if match.group('colon'):
+            continue
+        label = match.group('label')
+        num = match.group('num')
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-LABEL-001',
+            '格式规范',
+            f'{label}：{num}' if re.search(r'[\u4e00-\u9fff]', label) else f'{label}: {num}',
+            '版本标签后应使用冒号，再写版本号。',
+            '人工审核批注 - 版本标签冒号',
+            'general',
+            92,
+        )
+
+    # 倍数乘号：5x → 5×（人工批注 001397 第 4 页）。
+    for match in re.finditer(r'(?<![\w.])(?P<num>\d+(?:\.\d+)?)x\b', content):
+        num = match.group('num')
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'HR011',
+            '符号规范',
+            f'{num}×',
+            '倍数应使用乘号 ×，不要用字母 x 代替。',
+            '英文技术文档写作规范 §3.4 数学符号',
+            'general',
+            90,
+        )
+
+    # 重复右括号：)) → )（人工批注 001397 第 14 页）。
+    for match in re.finditer(r'\)\)', content):
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-PUNCT-003',
+            '标点符号',
+            ')',
+            '右括号重复，删除一个。',
+            '人工审核批注 - 括号重复',
+            'general',
+            90,
+        )
+
+    # 正文直引号 → 弯引号（人工批注 001397 第 13 页「引号反向了」）。
+    # 只处理成对包住短语的直引号，避免把 inch/inch 单位或代码符号当引号。
+    for match in re.finditer(r'"([^"\n]{2,80})"', content):
+        inner = match.group(1)
+        if re.search(r'\d\s*$', inner) or re.search(r'[=<>{}]', inner):
+            continue
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-QUOTE-002',
+            '标点符号',
+            f'“{inner}”',
+            '英文正文中的直接引语应使用弯引号“”，不要使用直引号"。',
+            '英文技术文档写作规范 - 引号规范',
+            'general',
+            90,
+        )
+
+    # 行内括号不配对（人工批注 001397 第 14 页「缺少反括号」）。
+    # 只扫正文行，跳过代码/命令/超长行，避免把代码示例当正文。
+    for match in re.finditer(r'^.*$', content, re.MULTILINE):
+        line = match.group(0)
+        stripped = line.strip()
+        if not stripped or len(stripped) > 240 or '(' not in stripped:
+            continue
+        if stripped.count('(') <= stripped.count(')'):
+            continue
+        if re.match(r'(?:#|```|def |class |if |for |while |print\(|import |from )', stripped):
+            continue
+        add_issue(
+            match.start() + len(line) - len(line.lstrip()),
+            match.start() + len(line.rstrip()),
+            stripped,
+            'DOC-BRACKET-001',
+            '标点符号',
+            stripped + ')' if not stripped.endswith(')') else stripped,
+            '行内左括号缺少对应的右括号，请补齐或删除多余左括号。',
+            '人工审核批注 - 括号配对',
+            'general',
+            90,
+        )
+
+    # 未声明的命令行短选项（人工批注 001396/001397 第 12 页「-v 未在参数表/命令格式声明」）。
+    # 命令既可能独占一行（file c -v），也可能嵌在正文里（执行 zarc -v 命令），
+    # 因此按「小写命令词 + 短选项」识别；只有该选项在参数表/选项说明里从未出现时才报告。
+    _command_options = defaultdict(list)
+    for opt_match in re.finditer(
+        r'(?<![\w-])(?P<cmd>[a-z][a-z0-9_.-]{1,30})\s+(?P<opt>-\w{1,2})(?![-\w])',
+        content,
+    ):
+        _command_options[opt_match.group('opt')].append((
+            opt_match.start() + len(opt_match.group('cmd')) - 1,
+            f"{opt_match.group('cmd')[-1]} {opt_match.group('opt')}",
+        ))
+
+    for option, command_hits in _command_options.items():
+        # 本轮只启用人工已确认的 -v 场景；其他短选项缺少参数表结构，先不自动判定，
+        # 避免把 -i/-z/-t 这类已在使用但未被本规则解析到的合法选项误报。
+        if option != '-v':
+            continue
+        # 说明性上下文（参数表、选项说明）里出现过，视为已声明，不报。
+        declared_in_explanation = False
+        for occ in re.finditer(re.escape(option), content):
+            occ_line = content[content.rfind('\n', 0, occ.start()) + 1:content.find('\n', occ.start())]
+            if re.search(r'参数|选项|含义|说明|描述|默认|Parameter|Option|Description|Default', occ_line, re.IGNORECASE):
+                declared_in_explanation = True
+                break
+        if declared_in_explanation:
+            continue
+        for start, snippet in command_hits[:5]:
+            add_issue(
+                start,
+                start + len(snippet),
+                snippet,
+                'DOC-CLI-001',
+                '信息完整性',
+                f'在参数表/命令格式中补充 {option} 的说明，或删除未声明选项。',
+                f'命令行使用了 {option}，但参数表、命令格式和正文均未声明该选项。',
+                '人工审核批注 - 命令行选项未声明',
+                'general',
+                88,
+            )
+
     title_window = content[:1200]
     for match in re.finditer(r'\bserise\b', title_window, re.IGNORECASE):
         add_issue(
@@ -11341,6 +11856,34 @@ def _run_manual_engineering_audit(content, file_type=None):
             '说明书审核能力补强方案 - 标点后空格',
             'general',
             91,
+        )
+
+    # 数值范围波浪号两侧空格：L~5 μL / 100~200 属范围写法，波浪号两侧应各留一个空格。
+    # 人工批注实例：000956「~ 两侧缺空格」、001397「~ 左侧缺空格」。
+    # 守卫：只匹配「数字（可带单位） + ~ + 数字（可带单位）」；左右空格分开捕获，
+    # 任一侧缺空格都要报，且 original_text 必须是完整范围，不能只截到 ~ 和右侧数字。
+    for match in re.finditer(
+        r'(?<![\w.])'
+        r'(?P<left>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)'
+        r'(?P<left_space>\s*)~(?P<right_space>\s*)'
+        r'(?P<right>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)',
+        content,
+    ):
+        if match.group('left_space') and match.group('right_space'):
+            continue
+        left = match.group('left')
+        right = match.group('right')
+        add_issue(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'DOC-SPACE-007',
+            '空格与排版',
+            f'{left} ~ {right}',
+            '数值范围的波浪号两侧应各保留一个空格（如 2 μL ~ 5 μL）。',
+            '人工审核批注 - 数值范围波浪号空格',
+            'general',
+            90,
         )
 
     # 缺失/多余空格：微升符号被空格拆开（如 10 μ L -> 10 μL）
@@ -13311,6 +13854,10 @@ def _should_skip_rule_match(rule, match, content, document_language, file_type=N
         # 是产品部件编号的常规写法（板类载架C、底板组件A），不是中英混排缺空格。
         if re.fullmatch(r"[\u4e00-\u9fff]+[A-Z]", original_text) or re.fullmatch(r"[A-Z][\u4e00-\u9fff]+", original_text):
             return True
+        # 中文正文里的单个小写字母多是公式变量/下标/坐标轴刻度（为a、第i、有m、为b）。
+        # 真实英文词的混排至少两个连续字母；单字母不应触发中英混排空格规则。
+        if re.fullmatch(r"[\u4e00-\u9fff]+[a-z]", original_text) or re.fullmatch(r"[a-z][\u4e00-\u9fff]+", original_text):
+            return True
         window = content[max(0, start - 1):min(len(content), end + 1)]
         if re.search(r"[A-Za-z]{2,}", window):
             return True
@@ -13585,7 +14132,7 @@ def dedupe_issues_by_original(issues):
     return list(seen)
 
 
-def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str = ""):
+def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str = "", document_language: str = "cn"):
     issues = []
 
     try:
@@ -13634,6 +14181,19 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
         issues.extend(check_cn_typos(content))
     except Exception as e:
         print(f"[审核] 中文错别字规则执行失败: {e}")
+
+    try:
+        # 知识库替换对照词库（带划词证据）：覆盖平台硬编码词典检不出的
+        # 已溯源错词。判定依赖文档内形态与溯源文档绑定，
+        # 见 knowledge_typo_rules 模块说明。
+        from app.review_engine.knowledge_typo_rules import check_knowledge_typos
+        issues.extend(check_knowledge_typos(
+            content,
+            document_language=document_language,
+            doc_id=str(doc_id or ""),
+        ))
+    except Exception as e:
+        print(f"[审核] 知识库错词规则执行失败: {e}")
 
     try:
         # 传入 doc_id：学到的替换对绑定来源文档，跨文档套用会把一篇的
@@ -13911,6 +14471,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             pdf_page_metadata["content_truncation"] = content_truncation
         pdf_suspicious_pages = _collect_pdf_suspicious_pages(pdf_page_metadata)
         document_language = detect_language(content)
+        # 知识库资产同步（动态更新）：知识库内容变了则重新注入运行时
+        # （免报词入拼写白名单等），内部按指纹判断，内容未变则零开销。
+        try:
+            from app.review_engine.knowledge_sync import sync_knowledge_assets
+            sync_knowledge_assets(db)
+        except Exception as exc:
+            print(f"[审核] 知识库资产同步失败: {exc}")
         from app.review_engine.document_model import build_document_model
         from app.review_engine.pairing import resolve_input_pairing
         from app.review_engine.profile import build_document_profile
@@ -14053,7 +14620,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
 
                     try:
                         supplemental_issues = _run_reference_and_term_consistency_audit(
-                            db, content, doc_id=str(getattr(document, "filename", "") or "")
+                            db, content,
+                            doc_id=str(getattr(document, "filename", "") or ""),
+                            document_language=document_language,
                         )
                         print(f"[审核] 引用/术语规则发现问题: {len(supplemental_issues)}个")
                         rule_issues.extend(supplemental_issues)
@@ -14191,7 +14760,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             _begin_stage("ai_deep_review")
             pre_ai_count = len(issues)
             _stage_input_counts["ai_deep_review"] = pre_ai_count
-            ai_review_basis_sections = _build_ai_review_basis_sections(spec_texts, document_language)
+            ai_review_basis_sections = _build_ai_review_basis_sections(
+                spec_texts, document_language, document_name=str(document.filename or "")
+            )
             # 自主进化：注入人工确认启用的学习规则（抽象要点，非原文正则）
             try:
                 from app.review_engine.learned_rules import load_enabled_sections
@@ -14335,7 +14906,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if engine_mode == "ai" and not snippet_review and document.file_type != 'xlsx':
                 try:
                     ai_supplemental_issues = _run_reference_and_term_consistency_audit(
-                        db, content, doc_id=str(getattr(document, "filename", "") or "")
+                        db, content,
+                        doc_id=str(getattr(document, "filename", "") or ""),
+                        document_language=document_language,
                     )
                     print(f"[审核] AI模式补充确定性审计发现问题: {len(ai_supplemental_issues)}个")
                     for _dbg in ai_supplemental_issues[:10]:
@@ -14451,11 +15024,19 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             # 那个函数是展示层宽过滤器（含"AI 缺 audit_basis 即丢"等宽规则），
             # 放到持久化关口会误删 pipeline 特意保留的问题（实测 25→5）。
             try:
-                from app.review_engine.ruled_false_positives import should_drop_ruled_fp
+                from app.review_engine.ruled_false_positives import (
+                    should_drop_ruled_fp,
+                    should_hold_ruled_fp,
+                )
                 if should_drop_ruled_fp(issue, content):
-                    print(f"[审核] 已裁定误报丢弃: {issue.get('rule') or issue.get('category', '')} | "
-                          f"{str(issue.get('original_text') or '')[:40]!r}")
-                    continue
+                    if should_hold_ruled_fp(issue):
+                        _mark_issue_hold(issue, "ruled_fp:soft_filter")
+                        print(f"[审核] 已裁定软过滤转HOLD: {issue.get('rule') or issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
+                    else:
+                        print(f"[审核] 已裁定误报丢弃: {issue.get('rule') or issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
+                        continue
             except ImportError:
                 pass
             issue = canonicalize_issue_rule(issue)
@@ -14467,6 +15048,11 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             })
             if issue.get("check_type"):
                 persisted_position["check_type"] = issue["check_type"]
+            page_number = _issue_page_number(issue, persisted_position)
+            anchor_bbox = issue.get("anchor_bbox")
+            if not anchor_bbox:
+                bbox = persisted_position.get("bbox") or persisted_position.get("rect")
+                anchor_bbox = json.dumps(bbox, ensure_ascii=False) if bbox else ""
             create_issue(db=db, issue=IssueCreate(
                 review_id=review_id,
                 severity=issue["severity"],
@@ -14483,6 +15069,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 position=json.dumps(persisted_position, ensure_ascii=False) if persisted_position else issue.get("position", ""),
                 status=str(issue.get("status") or "pending"),
                 providers=issue.get("providers", None),
+                publish_state=_review_issue_publish_state(issue),
+                hold_reason=str(issue.get("hold_reason") or ""),
+                page_number=page_number,
+                anchor_text=str(issue.get("original_text") or ""),
+                anchor_bbox=str(anchor_bbox or ""),
+                section_path=str(issue.get("chapter") or issue.get("section_path") or ""),
+                evidence_type=str(issue.get("evidence_type") or issue.get("source") or ""),
             ))
 
         review_ai_usage = {
@@ -14563,13 +15156,30 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             "issue_status_counts": issue_status_counts,
         })
 
-        completion_message = f'审核完成，发现 {len(issues)} 个问题'
+        # summary 与 total_issues 必须按“落库后”的问题计算：上面的
+        # should_drop_ruled_fp 会删问题，若仍用过滤前的 issues 列表，
+        # 报告总数会大于实际问题数（实测 268 vs 159）。
+        persisted_issues = (
+            db.query(IssueModel)
+            .filter(IssueModel.review_id == review_id)
+            .all()
+        )
+        persisted_total = len(persisted_issues)
+        severity_values = [str(getattr(i, "severity", "") or "") for i in persisted_issues]
+        summary.update({
+            "total": persisted_total,
+            "fatal": severity_values.count("fatal"),
+            "serious": severity_values.count("serious"),
+            "general": severity_values.count("general"),
+            "suggestion": severity_values.count("suggestion"),
+        })
+        completion_message = f'审核完成，发现 {persisted_total} 个问题'
         if ai_degraded:
             completion_message += '（AI 未参与，本次为规则审核结果）'
         _ensure_review_not_cancelled(review_id)
         set_progress(review_id, 'completed', '完成', 100, completion_message)
-        update_review_status(db, review_id, "completed", len(issues), summary)
-        print(f"[审核] 任务完成, review_id={review_id}, 问题数={len(issues)}")
+        update_review_status(db, review_id, "completed", persisted_total, summary)
+        print(f"[审核] 任务完成, review_id={review_id}, 问题数={persisted_total}")
 
     except ReviewCancelled as e:
         set_progress(review_id, 'cancelled', '已停止', 0, str(e), allow_when_cancelled=True)

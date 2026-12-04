@@ -2680,6 +2680,10 @@ SEMANTIC QUALITY CHECKS (apply sentence by sentence, not only word by word):
 - Sentence constituents: report missing or extra characters that break the sentence, and name the affected constituent. Use category "句子成分".
 Each semantic issue must quote the complete sentence from the excerpt as evidence, and the same defect must not be reported twice.
 
+GENERALIZATION (generalize detection, not severity):
+- After confirming one concrete issue with textual evidence in the excerpt, actively scan the same excerpt and the wider document for analogous cases: other rows of the same table, other parameters/steps in the same section, and other occurrences of the same wording or term. Report all of them instead of only the first.
+- Generalize only within the same object class: differences across different standard families, models, or configuration items are NOT issues. Each generalized hit still needs its own evidence from the current text and must pass the adjudication protocol; when evidence is insufficient, set needs_human_review=true and never invent from historical examples or assumptions.
+
 MANDATORY CONTENT CHECKS (report as serious/fatal when violated, with evidence):
 - Safety/grounding statements: report when a safety warning, protective-grounding instruction, or electrical-safety statement is truncated, contradicts another statement in the same excerpt, or misses a required protective-action clause (e.g. grounding requirements without wiring instructions). Category "安全合规".
 - Permission/access statements: report when a function is stated as restricted (e.g. "admin only", "available to administrator") but the excerpt provides no administrator configuration path, or the permission wording is ambiguous about who can perform the action. Category "法规合规" or "信息不完整".
@@ -2708,7 +2712,7 @@ IMPORTANT REMINDERS:
 - Do not report extracted text fragments, truncated words, line-break artifacts, or isolated half words as spelling errors.
 - Do not report repeated UI verbs such as click/select/open unless the object is missing and the user cannot know which button, icon, field, menu, or page to use.
 - When a UI object is missing, do not invent a button/icon name such as Browse or Edit unless that exact name is present in the excerpt. Use a generic suggestion such as "click the corresponding icon" when the exact object is not available.
-- Treat visual layout, column width, font size, icon size, image size, crowded tables, and graphic placement as manual review items. Report table or figure issues only when the text evidence proves missing content, wrong numbering, wrong title, or broken reference.
+- Layout/visual suspects (extra or missing table rules, incomplete figure borders, in-figure text larger than body text, stale table of contents, Chinese text left in English figures, blank pages splitting tables): when the excerpt carries determinable textual or geometric clues, report as severity=suggestion with needs_human_review=true for manual confirmation. Never silently drop them solely because they are visual, and never invent them without any clue.
 - The correction must preserve the original meaning exactly. Do not change reagent names, supplier/customer roles, product names, legal statements, storage actions, or technical terms unless the provided rules explicitly require that exact replacement.
 - Do not change numeric values, quantities, counts, column/row numbers, temperatures, times, volumes, concentrations, or page references unless the source text itself explicitly proves the number is wrong.
 - Keep one space between numbers and units, including μL, mL, ng, bp, °C, %, ×, and buffer names. Correct missing spaces, but never remove an existing number-unit space.
@@ -2811,6 +2815,11 @@ Return all issues with confidence >= 50. Do not return an empty issues array onl
 - 索引页码准确性：目录或索引中的页码与实际章节页码不符时，报告，category=编号引用。
 - 商标或专有名词大小写：品牌名如 macOS、DNBSEQ、GenSeq 的大小写与官方写法不一致且同文档内混用时，报告，category=术语一致性。
 - 步骤引用逻辑性：当正文出现“参见 Step N”“如第 N 步所示”“完成步骤 N 后”等引用时，除核验该步骤是否存在、编号是否连续外，还需判断被引用步骤的内容与引用处上下文在逻辑上是否相符（如“参见 Step 3 清洗样品”处，Step 3 确实为清洗类操作）。若逻辑不符，按 suggestion 级上报，并写明被引用步骤的实际内容与引用处的预期。若无法确认被引用步骤的实际内容，不得凭猜测上报（置信度需 ≥ 70）。
+
+发散识别（举一反三，只放宽召回不放宽定级）：
+- 发现一处具体问题并确认当前节选有文本证据后，主动扫同节选及全文同类位置：同一表格的其他行、同一章节的其他参数/步骤、同一写法或术语在全文的其他出现处，是否存在同类问题，一并输出，不要只报第一处。
+- 发散只限同类对象：不同标准体系、不同型号、不同配置项之间的差异不算问题；每条发散命中的问题仍需独立给出当前原文证据并过裁定程序，证据不足时置 needs_human_review=true，不得凭历史样例或常识臆造。
+- 版面/视觉类疑点（表格竖线多余或缺失、边框显示不全、图片文字大于正文、目录未刷新、图内残留中文、空白页拆表）：当前节选若有可判定的文本或几何线索，按 suggestion 输出并置 needs_human_review=true 交人工复核；不得因属于视觉类而静默丢弃，也不得在无任何线索时臆造。
 
 🚫 严禁输出的问题类型（违反即为错误）：
 - ❌ Unicode 等价字符差异，例如 µ(U+00B5) 与 μ(U+03BC)、全角与半角数字、U+2212 减号与 U+002D 连字符，在视觉呈现一致时不得报错

@@ -119,7 +119,7 @@ TECH_TERMS_WHITELIST = {
     'spectrophotometer', 'restriction', 'fragmentation', 'mutation', 'allele', 'genotype', 'phenotype',
     'haplotype', 'phylogenetic', 'homologous', 'orthologous', 'paralogous', 'heterologous', 'polymorphism',
     'BMG', 'coli', 'pre', 'tech', 'AXYGEN', 'Thermo Fisher Scientific',
-    'metagenomics', 'thermocycler', 'thermocyclers', 'multiplexing',
+    'metagenomics', 'thermocycler', 'thermocyclers', 'multiplexing', 'subtyping',
     'omics', 'genomics', 'proteomics', 'transcriptomics', 'metabolomics',
     'epigenomics', 'lipidomics', 'spatialomics', 'spatial',
     'circularization', 'adapter', 'ligation', 'elute', 'enhancer', 'vortexer',
@@ -2653,7 +2653,6 @@ COMMON_MISSPELLINGS = {
     'usage': 'usage',
     'use': 'use',
     'useing': 'using',
-    'used': 'use',
     'useful': 'useful',
     'useless': 'useless',
     'user': 'user',
@@ -3370,6 +3369,11 @@ def _should_skip_spelling_issue(word, context, file_type=None, ignore_short_word
     if word.lower() in _PDF_SPELL_SKIP_WORDS:
         return True
 
+    # 相邻字母换位可构成词典中的合法词（Mismacth -> Mismatch）时，
+    # 这是拼写错误的强信号，不能被“疑似拼合词”启发式吞掉。
+    if any(_is_dictionary_word(variant) for variant in _transposition_variants(word)):
+        return False
+
     if _looks_like_joined_words(word):
         return True
 
@@ -3450,6 +3454,36 @@ def _find_pdf_fixed_phrase_issues(content, seen_issue_keys):
                 "position": f"{match.start()}-{match.end()}"
             })
     return issues
+
+
+def find_fixed_phrase_spans(content, words=None):
+    """找出固定短语表已覆盖的**错词位置**。
+
+    返回 {错词小写: [(start, end), ...]}。
+
+    用途：知识库错词通道（`knowledge_typo_rules`）需要避开平台已报过的
+    位置，避免同一处缺陷被两条规则各报一次（实测 `waster container`
+    会被 SPELL-PHRASE 检出，知识库层再报一次就是重复上报）。
+
+    `words` 为 None 时返回全部固定短语命中的错词位置；传入具体词列表时
+    只返回这些词的命中位置（省去无用扫描）。
+    """
+    result: dict[str, list[tuple[int, int]]] = {}
+    wanted = {str(w).lower() for w in words} if words else None
+    for pattern, _correct in _PDF_FIXED_PHRASE_MISSPELLINGS:
+        for match in pattern.finditer(content or ''):
+            token = match.group(0)
+            # 取短语里第一个「像单词」的片段作为错词定位（waster container → waster）
+            hit_word = None
+            for piece in re.findall(r"[A-Za-z][A-Za-z\-']+", token):
+                if wanted is None or piece.lower() in wanted:
+                    hit_word = piece
+                    break
+            if not hit_word:
+                continue
+            key = hit_word.lower()
+            result.setdefault(key, []).append((match.start(), match.end()))
+    return result
 
 
 def add_runtime_whitelist_terms(terms):
@@ -3624,6 +3658,9 @@ def _find_term_variant_issues(content, seen_issue_keys):
 # 粘连词拆分的最低词频：两段都必须是常用词，才允许判为「两个词粘在一起」。
 # 低频词参与切分会产生大量伪建议（如把生僻品牌名拆开），因此宁可漏报。
 _JOIN_SPLIT_MIN_FREQ = 300
+# 上限按「不同词」计，而非 issue 条数：同一词在文档多处出现是位置不同的独立问题，
+# 但不应吃掉其他词的名额。实测 001187 全文：Deepwell 一处连报 4 次占满 8 条上限，
+# 后面的真问题 Doormonitoring（人工批注 p54「单词粘连」）被静默截断。
 _JOIN_SPLIT_MAX_ISSUES = 8
 
 
@@ -3641,6 +3678,7 @@ def detect_joined_words(content, file_type=None):
     issues = []
     if not content:
         return issues
+    seen_words: set[str] = set()
 
     for match in re.finditer(r"\b[A-Za-z]{8,}\b", content):
         word = match.group(0)
@@ -3684,6 +3722,10 @@ def detect_joined_words(content, file_type=None):
         suggestion = f"{left} {right}"
         if suggestion.lower() == lowered:
             continue
+        # 上限按不同词计：同词多处出现仍各自成 issue（位置不同），但不重复占名额。
+        if lowered not in seen_words and len(seen_words) >= _JOIN_SPLIT_MAX_ISSUES:
+            continue
+        seen_words.add(lowered)
         issues.append({
             "severity": "general",
             "category": "拼写/用词错误",
@@ -3699,8 +3741,8 @@ def detect_joined_words(content, file_type=None):
             "status": "pending",
             "position": f"{match.start()}-{match.end()}",
         })
-        if len(issues) >= _JOIN_SPLIT_MAX_ISSUES:
-            break
+        # 末尾 break 移除：上限已由上方「不同词」计数控制。保留按全文扫描，
+        # 保证文档后段出现的粘连词不会因前段同词重复而被截断。
 
     return issues
 
