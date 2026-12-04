@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app.review_engine.ruled_false_positives import (
     should_drop_ruled_fp,
+    should_hold_ruled_fp,
     is_ruled_ai_glued_word,
     is_ruled_icon_artifact,
     is_ruled_learned_patch_overfit,
@@ -341,6 +342,36 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         }
         self.assertTrue(is_ruled_spacing_style(issue))
         self.assertTrue(should_drop_ruled_fp(issue))
+
+    def test_soft_filters_hold_instead_of_hard_drop(self):
+        """空格/模糊术语类软过滤必须可转 HOLD，不能静默消失。
+
+        回归背景：HIV-GenomePro 中文 158 条在持久化关口被硬删到 80 条，
+        丢失了 `Hiv_trace` 大小写、`HIV_Drug_ Resistance`、`input_ files`
+        等真实问题。硬伪影（警示模板/图标/黏连词）仍应直接丢。
+        """
+        soft = {
+            "source": "ai",
+            "original_text": "通过内置的 write_fastq 分析流程将其转换成FASTQ 文件。",
+            "description": "英文缩写与中文之间应保留空格，全文统一",
+        }
+        self.assertTrue(should_drop_ruled_fp(soft))
+        self.assertTrue(should_hold_ruled_fp(soft))
+
+        vague_term = {
+            "source": "ai",
+            "original_text": "Hiv_trace 流程输出HIV-TRACE 分子网络图。",
+            "description": "同一术语大小写全文必须一致",
+        }
+        self.assertTrue(should_drop_ruled_fp(vague_term))
+        self.assertTrue(should_hold_ruled_fp(vague_term))
+
+        hard_artifact = {
+            "source": "ai",
+            "original_text": "提示操作者按照说明进行操作，如操作不当或不避免，则将会导致死亡或严重伤害",
+        }
+        self.assertTrue(should_drop_ruled_fp(hard_artifact))
+        self.assertFalse(should_hold_ruled_fp(hard_artifact))
 
     def test_table_header_concat_reads_rule_before_canonicalize(self):
         """表头粘连判定同样要在 description 为空时读 rule 字段。"""

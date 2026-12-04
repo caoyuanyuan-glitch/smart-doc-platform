@@ -468,3 +468,15 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_positive_verdict(issue)
         or is_ruled_ai_glued_word(issue, content)
     )
+
+
+def should_hold_ruled_fp(issue: Any) -> bool:
+    """软过滤：不应硬删、但证据不足以直接确认的问题降级为 HOLD。
+
+    回归背景：中文 HIV-GenomePro 实测 158 条在持久化关口被
+    `should_drop_ruled_fp` 硬删到 80 条，其中大量是真实空格/术语问题
+    （`Hiv_trace` 大小写、`HIV_Drug_ Resistance`、`input_ files`）。
+    这些类型属于“风格/一致性”争议，不应静默消失；保留为 HOLD，
+    由人工在待裁定表中裁定，既保召回又不污染 confirmed。
+    """
+    return is_ruled_spacing_style(issue) or is_ruled_vague_term_claim(issue)

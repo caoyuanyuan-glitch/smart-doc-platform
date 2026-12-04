@@ -15034,11 +15034,19 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             # 那个函数是展示层宽过滤器（含"AI 缺 audit_basis 即丢"等宽规则），
             # 放到持久化关口会误删 pipeline 特意保留的问题（实测 25→5）。
             try:
-                from app.review_engine.ruled_false_positives import should_drop_ruled_fp
+                from app.review_engine.ruled_false_positives import (
+                    should_drop_ruled_fp,
+                    should_hold_ruled_fp,
+                )
                 if should_drop_ruled_fp(issue, content):
-                    print(f"[审核] 已裁定误报丢弃: {issue.get('rule') or issue.get('category', '')} | "
-                          f"{str(issue.get('original_text') or '')[:40]!r}")
-                    continue
+                    if should_hold_ruled_fp(issue):
+                        _mark_issue_hold(issue, "ruled_fp:soft_filter")
+                        print(f"[审核] 已裁定软过滤转HOLD: {issue.get('rule') or issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
+                    else:
+                        print(f"[审核] 已裁定误报丢弃: {issue.get('rule') or issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
+                        continue
             except ImportError:
                 pass
             issue = canonicalize_issue_rule(issue)
