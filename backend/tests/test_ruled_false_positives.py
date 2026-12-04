@@ -94,6 +94,12 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
             },
             {
                 "source": "ai",
+                "original_text": "SampleID_HXB2ref_ genome.fa",
+                "description": "File name must be rendered as a continuous token without internal spaces",
+                "suggestion": "SampleID_HXB2ref_genome.fa",
+            },
+            {
+                "source": "ai",
                 "original_text": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_ Report_*.docx",
                 "description": "File name must be reproduced exactly; stray space breaks the literal file name",
                 "suggestion": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_Report_*.docx",

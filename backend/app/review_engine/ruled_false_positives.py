@@ -323,6 +323,7 @@ _IDENTIFIER_SPACE_HINT = re.compile(
     r"extra\s+space\s+inside\s+(?:module\s+identifier|file\s+name|identifier)"
     r"|stray\s+space"
     r"|space.{0,24}(?:breaks|splits|inside).{0,24}(?:file\s*name|filename|identifier|module|name)"
+    r"|(?:file\s*name|filename|token|identifier|module).{0,40}(?:continuous\s+token|internal\s+spaces?)"
     r"|(?:标识符|文件名|模块名).{0,12}(?:空格|空格差异)"
     r"|(?:空格).{0,12}(?:标识符|文件名|模块名)",
     re.IGNORECASE,
