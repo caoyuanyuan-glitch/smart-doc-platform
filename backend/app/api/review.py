@@ -15156,13 +15156,30 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             "issue_status_counts": issue_status_counts,
         })
 
-        completion_message = f'审核完成，发现 {len(issues)} 个问题'
+        # summary 与 total_issues 必须按“落库后”的问题计算：上面的
+        # should_drop_ruled_fp 会删问题，若仍用过滤前的 issues 列表，
+        # 报告总数会大于实际问题数（实测 268 vs 159）。
+        persisted_issues = (
+            db.query(IssueModel)
+            .filter(IssueModel.review_id == review_id)
+            .all()
+        )
+        persisted_total = len(persisted_issues)
+        severity_values = [str(getattr(i, "severity", "") or "") for i in persisted_issues]
+        summary.update({
+            "total": persisted_total,
+            "fatal": severity_values.count("fatal"),
+            "serious": severity_values.count("serious"),
+            "general": severity_values.count("general"),
+            "suggestion": severity_values.count("suggestion"),
+        })
+        completion_message = f'审核完成，发现 {persisted_total} 个问题'
         if ai_degraded:
             completion_message += '（AI 未参与，本次为规则审核结果）'
         _ensure_review_not_cancelled(review_id)
         set_progress(review_id, 'completed', '完成', 100, completion_message)
-        update_review_status(db, review_id, "completed", len(issues), summary)
-        print(f"[审核] 任务完成, review_id={review_id}, 问题数={len(issues)}")
+        update_review_status(db, review_id, "completed", persisted_total, summary)
+        print(f"[审核] 任务完成, review_id={review_id}, 问题数={persisted_total}")
 
     except ReviewCancelled as e:
         set_progress(review_id, 'cancelled', '已停止', 0, str(e), allow_when_cancelled=True)
