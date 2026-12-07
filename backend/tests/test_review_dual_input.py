@@ -235,10 +235,24 @@ def test_cross_chunk_same_issue_merged_different_chapter_kept():
     assert len(kept) == 2
 
 
-def test_cluster_keeps_different_chapters_separate():
+def test_cluster_merges_same_rule_across_chapters_with_full_scan_hint():
     issues = [
-        {"rule": "PUNCT-001", "category": "标点符号", "chapter": "第1章", "original_text": "，", "position": '{"start":1,"end":2}'},
-        {"rule": "PUNCT-001", "category": "标点符号", "chapter": "第2章", "original_text": "，", "position": '{"start":10,"end":11}'},
+        {"rule": "PUNCT-001", "category": "标点符号", "chapter": "第1章", "original_text": "，", "description": "全角逗号", "position": '{"start":1,"end":2}'},
+        {"rule": "PUNCT-001", "category": "标点符号", "chapter": "第2章", "original_text": "，", "description": "全角逗号", "position": '{"start":10,"end":11}'},
     ]
     merged = review_api._cluster_merge_issues(issues)
-    assert len(merged) == 2
+    assert len(merged) == 1
+    assert merged[0]["count"] == 2
+    assert "全文通查" in merged[0]["description"]
+
+
+def test_cluster_merges_ui_object_missing_variants():
+    issues = [
+        {"category": "信息不完整", "description": "UI object missing: click target not named", "original_text": "Click ."},
+        {"category": "信息不完整", "description": "UI object missing for tap action", "original_text": "Tap ."},
+        {"category": "信息不完整", "description": "UI object missing; user cannot know which control to tap", "original_text": "Tap the control."},
+    ]
+    merged = review_api._cluster_merge_issues(issues)
+    assert len(merged) == 1
+    assert merged[0]["count"] == 3
+    assert "全文通查" in merged[0]["description"]

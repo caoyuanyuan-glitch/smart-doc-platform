@@ -481,20 +481,47 @@ def _normalize_cluster_original(text):
     return re.sub(r"\s+", "", value).lower()
 
 
+def _normalize_cluster_description(text):
+    value = str(text or "").lower()
+    value = re.sub(r"\s+", "", value)
+    value = re.sub(r"\d+", "#", value)
+    return value
+
+
+def _cluster_issue_family(issue):
+    """把同一错法的不同措辞归成同一类，便于全文只报一次。"""
+    description = _normalize_cluster_description(_issue_value(issue, "description", ""))
+    original = _normalize_cluster_description(_issue_value(issue, "original_text", ""))
+    blob = description + original
+    if (
+        "uiobjectmissing" in blob
+        or ("missingobject" in blob)
+        or ("clicktargetnotnamed" in blob)
+        or ("objecttoclickisnotnamed" in blob)
+    ):
+        return "ui_object_missing"
+    if "troubleshoot" in blob and ("resolution" in blob or "complete" in blob):
+        return "troubleshooting_without_resolution"
+    if "左括号" in description or "右括号" in description or "括号未配对" in description:
+        return "unbalanced_parentheses"
+    if "重复" in description and ("句子" in description or "单词" in description):
+        return "repeated_content"
+    if "数值与单位" in description and "空格" in description:
+        return "number_unit_space"
+    if "范围" in description and ("to" in description or "至" in description):
+        return "range_expression"
+    if "大小写" in description or "混用" in description or "不统一" in description:
+        return "terminology_casing"
+    return description[:120] or str(_issue_value(issue, "rule", "") or "")
+
+
 def _cluster_merge_key(issue):
     rule = str(_issue_value(issue, "rule", "") or "").upper()
     category = str(_issue_value(issue, "category", "") or "")
-    original = _normalize_cluster_original(_issue_value(issue, "original_text", ""))
-    from app.review_engine.matching.identity import issue_identity_key
-    return "|".join(str(part) for part in issue_identity_key({
-        "rule": rule,
-        "category": category,
-        "type": _issue_value(issue, "type", ""),
-        "chapter": _issue_value(issue, "chapter", ""),
-        "original_text": original or _issue_value(issue, "original_text", ""),
-        "position": _issue_value(issue, "position", ""),
-        "page": _issue_value(issue, "page", ""),
-    }))
+    source = str(_issue_value(issue, "source", "") or "").lower()
+    family = _cluster_issue_family(issue)
+    return "|".join((source, rule, category, family))
+
 
 
 def _cluster_merge_issues(issues):
@@ -523,9 +550,10 @@ def _cluster_merge_issues(issues):
             positions.append({"chapter": chapter, "offset": int(pos.get("start") or 0)})
         description = str(_issue_value(primary, "description", "") or "").strip()
         chapter_hint = "、".join(chapters[:6]) if chapters else "多处"
-        count_text = f"全文共 {len(items)} 处同类问题，分布于：{chapter_hint}"
+        count_text = f"全文共 {len(items)} 处同类问题，建议全文通查；代表性位置：{chapter_hint}"
         _set_issue_value(primary, "description", f"{count_text}。{description}" if description else count_text)
         _set_issue_value(primary, "count", len(items))
+        _set_issue_value(primary, "check_scope", "全文")
         _set_issue_value(primary, "cluster_id", f"C-{index:03d}")
         _set_issue_value(primary, "cluster_key", key)
         pos = _decode_issue_position(_issue_value(primary, "position", ""))
@@ -3115,11 +3143,10 @@ def _filter_low_value_review_issues(issues):
     return filtered
 
 
-def _collapse_repeated_ai_findings(issues, max_per_signature=2):
+def _collapse_repeated_ai_findings(issues, max_per_signature=1):
     """同一句“问题描述”在全文重复出现时合并，避免一份文档刷出几十条同类。
 
-    只处理已确认的 AI 问题，且保留前 max_per_signature 条原文定位；确定性规则
-    与 HOLD 项不参与，避免影响可追溯性和人工复核。
+    只处理已确认的 AI 问题；确定性规则与 HOLD 项不参与，避免影响可追溯性。
     """
     kept = []
     groups = {}
@@ -3144,8 +3171,9 @@ def _collapse_repeated_ai_findings(issues, max_per_signature=2):
             bucket[0]["duplicate_count"] = len(bucket)
             bucket[0]["description"] = (
                 str(_issue_value(bucket[0], "description", "") or "")
-                + f"（同一问题全文重复 {len(bucket)} 处，此处仅展示前 {max_per_signature} 处）"
+                + f"（同类问题全文共 {len(bucket)} 处，建议全文通查）"
             )
+            bucket[0]["check_scope"] = "全文"
     collapsed = len(issues or []) - len(kept)
     if collapsed:
         print(f"[审核] 同类AI问题合并: 折叠 {collapsed} 条重复描述")
