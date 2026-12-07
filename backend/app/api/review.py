@@ -15166,13 +15166,15 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
         )
         persisted_total = len(persisted_issues)
         severity_values = [str(getattr(i, "severity", "") or "") for i in persisted_issues]
-        summary.update({
+        summary_obj = json.loads(summary)
+        summary_obj.update({
             "total": persisted_total,
             "fatal": severity_values.count("fatal"),
             "serious": severity_values.count("serious"),
             "general": severity_values.count("general"),
             "suggestion": severity_values.count("suggestion"),
         })
+        summary = json.dumps(summary_obj, ensure_ascii=False)
         completion_message = f'审核完成，发现 {persisted_total} 个问题'
         if ai_degraded:
             completion_message += '（AI 未参与，本次为规则审核结果）'
