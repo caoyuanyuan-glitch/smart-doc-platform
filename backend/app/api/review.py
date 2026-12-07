@@ -3115,6 +3115,43 @@ def _filter_low_value_review_issues(issues):
     return filtered
 
 
+def _collapse_repeated_ai_findings(issues, max_per_signature=2):
+    """同一句“问题描述”在全文重复出现时合并，避免一份文档刷出几十条同类。
+
+    只处理已确认的 AI 问题，且保留前 max_per_signature 条原文定位；确定性规则
+    与 HOLD 项不参与，避免影响可追溯性和人工复核。
+    """
+    kept = []
+    groups = {}
+    for issue in issues or []:
+        if str(_issue_value(issue, "source", "") or "").lower() != "ai":
+            kept.append(issue)
+            continue
+        if _review_issue_publish_state(issue) == "hold":
+            kept.append(issue)
+            continue
+        description = re.sub(r"\s+", "", str(_issue_value(issue, "description", "") or "")).lower()
+        category = str(_issue_value(issue, "category", "") or "")
+        if len(description) < 8:
+            kept.append(issue)
+            continue
+        key = (category, description)
+        bucket = groups.setdefault(key, [])
+        bucket.append(issue)
+        if len(bucket) <= max_per_signature:
+            kept.append(issue)
+        else:
+            bucket[0]["duplicate_count"] = len(bucket)
+            bucket[0]["description"] = (
+                str(_issue_value(bucket[0], "description", "") or "")
+                + f"（同一问题全文重复 {len(bucket)} 处，此处仅展示前 {max_per_signature} 处）"
+            )
+    collapsed = len(issues or []) - len(kept)
+    if collapsed:
+        print(f"[审核] 同类AI问题合并: 折叠 {collapsed} 条重复描述")
+    return kept
+
+
 def _apply_preset_false_positive_patterns(issues, document_language=None):
     """按预置误报记忆的结构化指纹标记疑似误报。
 
@@ -3408,6 +3445,11 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     issues = _restore_high_value_rule_issues(issues, pre_pipeline_issues + initial_issues)
     ai_filter_diagnostics["after_pipeline_ai"] = _count_ai_issues(issues)
     print(f"[审核] 统一审核流水线过滤: 过滤 {before_pipeline_count - len(issues)} 个, 剩余 {len(issues)} 个")
+    before_collapse = len(issues)
+    issues = _collapse_repeated_ai_findings(issues)
+    ai_filter_diagnostics["after_repeated_ai_collapse"] = _count_ai_issues(issues)
+    if before_collapse != len(issues):
+        print(f"[审核] 同类AI问题合并后: {before_collapse} -> {len(issues)}")
     before_cluster = len(issues)
     issues = _cluster_merge_issues(issues)
     ai_filter_diagnostics["after_cluster_ai"] = _count_ai_issues(issues)
@@ -3843,7 +3885,14 @@ def _issue_meta(issue):
     return _decode_issue_position(_issue_value(issue, 'position', ''))
 
 
-def _issue_page_number(issue, content):
+def _issue_page_number(issue, content=""):
+    for key in ("page_number", "page", "page_no"):
+        value = _issue_value(issue, key, None)
+        try:
+            if value is not None and int(value) > 0:
+                return int(value)
+        except (TypeError, ValueError):
+            pass
     meta = _issue_meta(issue)
     for key in ('page_number', 'page', 'page_no'):
         value = meta.get(key)
@@ -3920,6 +3969,47 @@ def _should_visual_verify_issue(issue, file_type):
         '图片显示不全', '图片尺寸', '字体不对', '没有居中', '白边',
     )
     return any(marker in blob for marker in visual_markers)
+
+
+def _issue_requires_visual_evidence(issue, file_type):
+    """判断问题是否必须看页面截图才能成立。
+
+    这类问题在没有视觉 provider 时不能保留为“已确认”：PDF 文本层天然会
+    丢失按钮图标、表格线和图片，单凭文本容易把抽取伪影判成文档缺陷。
+    """
+    if str(file_type or '').lower() != 'pdf':
+        return False
+
+    original = str(_issue_value(issue, 'original_text', '') or '')
+    context = str(_issue_value(issue, 'context', '') or '')
+    description = str(_issue_value(issue, 'description', '') or '')
+    suggestion = str(_issue_value(issue, 'suggestion', '') or '')
+    category = str(_issue_value(issue, 'category', '') or '')
+    rule = str(_issue_value(issue, 'rule', '') or '')
+    blob = ' '.join([original, context, description, suggestion, category, rule]).casefold()
+
+    # “点击 ，”“点击、”这类原文锚点通常是 PDF 把按钮/图标吃掉后的空位。
+    if re.search(r'点击\s*[，,、]', original):
+        return True
+    if re.search(r'点击[^。；;\n]{0,12}(?:左右侧|右侧|左侧)?\s*[，,、]\s*(?:或|$)', original):
+        return True
+
+    ui_terms = r'(?:按钮|图标|控件|对象|菜单|页签|标签|输入框|下拉框|复选框|单选框|界面元素)'
+    if re.search(ui_terms + r'.{0,12}(?:缺失|缺少|未显示|不存在|无法定位|不完整)', blob):
+        return True
+    if re.search(r'(?:缺失|缺少|未显示|无法定位).{0,12}' + ui_terms, blob):
+        return True
+    if 'ui对象' in blob.replace(' ', '') or '可点击对象' in blob:
+        return True
+
+    visual_category_markers = ('版式', '格式排版', '图表', '图片', '表格结构', '页面布局')
+    visual_rule_markers = ('PDF-VISUAL', 'LAYOUT', 'VISUAL')
+    if any(marker in category for marker in visual_category_markers):
+        return True
+    if any(marker in rule.upper() for marker in visual_rule_markers):
+        return True
+
+    return False
 
 
 def _match_known_pdf_false_positive(issue):
@@ -4045,6 +4135,34 @@ def _verify_review_issue_visually(png_bytes, issue_payload, page_number, review_
     return last
 
 
+def _hold_unverifiable_visual_issues(issues, reason, file_type):
+    """视觉通道不可用时，把必须看图才能成立的问题转为 HOLD。
+
+    不能只处理前 N 个候选：候选受 limit 限制，未进入候选的视觉类问题
+    同样没有证据，继续作为“已确认”会直接制造误报。
+    """
+    from app.review_engine.visual import build_visual_verification
+
+    held = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, 'source', '') or '').lower() != 'ai':
+            continue
+        if str(_issue_value(issue, 'status', '') or '').lower() in {'ignored', 'false_positive'}:
+            continue
+        if not _issue_requires_visual_evidence(issue, file_type):
+            continue
+        visual = build_visual_verification(
+            status='provider_unavailable',
+            error_code=reason,
+            evidence_page=_issue_page_number(issue),
+        )
+        issue['visual_verification'] = visual
+        issue['status'] = 'blocked'
+        _mark_issue_hold(issue, f'visual:{reason}')
+        held += 1
+    return held
+
+
 def _apply_pdf_visual_verification(review_id: int, document, content: str, issues: list, suspicious_pages: dict | None = None):
     from app.review_engine.visual import map_visual_status, visual_provider_chain
 
@@ -4073,6 +4191,9 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
         for issue in issues:
             apply_visual_verification(issue, build_visual_verification(status='skipped', error_code='disabled'))
             issue['visual_verification'] = build_visual_verification(status='skipped', error_code='disabled')
+        diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
+            issues, 'disabled', getattr(document, 'file_type', '')
+        )
         return issues, diagnostics
     if str(getattr(document, 'file_type', '') or '').lower() != 'pdf':
         diagnostics['reason'] = 'not_pdf'
@@ -4083,6 +4204,9 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
     limit = _review_pdf_visual_verify_limit()
     if limit <= 0:
         diagnostics['reason'] = 'limit_zero'
+        diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
+            issues, 'limit_zero', getattr(document, 'file_type', '')
+        )
         return issues, diagnostics
     page_budget = _review_pdf_visual_verify_page_budget()
     if page_budget > 0:
@@ -4129,8 +4253,12 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
     diagnostics['page_candidate_count'] = len(page_candidates)
     if not candidates and not page_candidates:
         diagnostics['reason'] = 'no_candidates'
+        diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
+            issues, 'no_visual_candidate', getattr(document, 'file_type', '')
+        )
         print(
-            f"[视觉] 无候选 issue/page（limit={limit} page_budget={page_budget}），跳过视觉复核",
+            f"[视觉] 无候选 issue/page（limit={limit} page_budget={page_budget}），"
+            f"无法定位页面的视觉类问题转 HOLD {diagnostics['held_visual_count']} 个",
             flush=True,
         )
         return issues, diagnostics
@@ -4148,13 +4276,19 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
         diagnostics['skipped_count'] = len(candidates) + len(page_candidates)
         print(
             f"[视觉] 全部 provider 不可用: chain={','.join(visual_chain) or '(空)'} "
-            f"候选={len(candidates)}+{len(page_candidates)}，标记 blocked 并跳过视觉复核",
+            f"候选={len(candidates)}+{len(page_candidates)}，视觉类问题转 HOLD；"
+            f"如需启用通用视觉插槽，请配置 VISUAL_API_KEY / VISUAL_BASE_URL / VISUAL_MODEL，"
+            f"并把 visual 加入 REVIEW_VISUAL_PROVIDERS",
             flush=True,
+        )
+        diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
+            issues, 'provider_unavailable', getattr(document, 'file_type', '')
         )
         for issue, page_number in candidates:
             visual = build_visual_verification(status='provider_unavailable', evidence_page=page_number)
             issue['visual_verification'] = visual
             issue['status'] = 'blocked'
+            _mark_issue_hold(issue, 'visual:provider_unavailable')
             _normalize_issue_position_meta(issue, page_number=page_number, visual_verification=visual)
         diagnostics['page_issue_count'] = len(fallback_page_issues)
         diagnostics['items'].extend([
@@ -4174,6 +4308,9 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
     source_path = _get_document_upload_path(document)
     if not source_path or not source_path.exists():
         diagnostics['reason'] = 'source_file_missing'
+        diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
+            issues, 'source_file_missing', getattr(document, 'file_type', '')
+        )
         diagnostics['page_issue_count'] = len(fallback_page_issues)
         return issues + fallback_page_issues, diagnostics
 
@@ -4187,6 +4324,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             visual = build_visual_verification(status='failed', error_code='render_failed', evidence_page=page_number)
             issue['visual_verification'] = visual
             issue['status'] = 'blocked'
+            _mark_issue_hold(issue, 'visual:render_failed')
             _normalize_issue_position_meta(issue, page_number=page_number, visual_verification=visual)
             diagnostics['skipped_count'] += 1
             diagnostics['items'].append({'page_number': page_number, 'decision': 'failed', 'reason': 'render_failed', 'status': 'failed'})

@@ -53,3 +53,38 @@ def test_visual_page_limit_is_dominated_by_layout_and_budget(
     assert diagnostics["page_candidate_count"] == expected
     assert diagnostics["page_issue_count"] == expected
     assert len(visual) == expected
+
+
+def test_visual_dependent_issues_are_held_when_no_provider(monkeypatch):
+    """无视觉 provider 时，必须看图才能成立的 AI 问题不得留成 confirmed。"""
+    document = SimpleNamespace(file_type="pdf", filename="demo.pdf")
+    issues = [
+        {
+            "source": "ai",
+            "category": "操作步骤",
+            "original_text": "点击 ，暂停当前实验流程",
+            "description": "按钮图标在文本层缺失，需确认界面是否真的有该按钮",
+            "page_number": 3,
+        },
+        {
+            "source": "ai",
+            "category": "术语一致性",
+            "original_text": "样本管",
+            "description": "同一术语前后不一致",
+        },
+    ]
+    monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
+    monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
+    monkeypatch.setattr(review_api, "_review_pdf_visual_verify_layout_limit", lambda: 6)
+    monkeypatch.setattr(review_api, "_review_pdf_visual_verify_page_budget", lambda: 0)
+    monkeypatch.setattr(review_api, "_visual_provider_available", lambda name: False)
+    monkeypatch.setattr(review_api, "set_progress", lambda *args, **kwargs: None)
+
+    filtered, diagnostics = review_api._apply_pdf_visual_verification(
+        123, document, "dummy", issues, {}
+    )
+    assert diagnostics["reason"] == "provider_unavailable"
+    assert diagnostics["held_visual_count"] == 1
+    assert filtered[0]["publish_state"] == "hold"
+    assert filtered[0]["hold_reason"] == "visual:provider_unavailable"
+    assert filtered[1].get("publish_state") != "hold"

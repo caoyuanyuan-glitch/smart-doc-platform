@@ -314,8 +314,11 @@ class AIClient:
         # 并在 REVIEW_VISUAL_PROVIDERS 中加入 visual（如 REVIEW_VISUAL_PROVIDERS=visual）。
         # 不配置时该插槽自动不可用，不影响现有 qwen/kimi 视觉链。
         self.visual_api_key = os.getenv("VISUAL_API_KEY")
-        self.visual_base_url = os.getenv("VISUAL_BASE_URL")
+        # 未单独配置视觉端点时，回退到通用 OpenAI 兼容端点；key 仍要求独立配置，
+        # 避免误用文本模型 key 打视觉请求。
+        self.visual_base_url = os.getenv("VISUAL_BASE_URL") or os.getenv("OPENAI_BASE_URL")
         self.visual_model = os.getenv("VISUAL_MODEL", "gpt-4o")
+        self.visual_timeout = _env_float("VISUAL_TIMEOUT", "45")
 
         timeout = _provider_http_timeout()
 
@@ -2019,20 +2022,20 @@ class AIClient:
         try:
             model = self._visual_model_for(provider)
             if provider == "kimi":
-                response = client.with_options(timeout=40, max_retries=0).chat.completions.create(
+                response = client.with_options(timeout=self.visual_timeout, max_retries=0).chat.completions.create(
                     **self._build_kimi_request_kwargs(
                         model=model,
                         messages=[{"role": "user", "content": user_content}],
-                        max_tokens=500,
+                        max_tokens=800,
                         thinking="disabled",
                     )
                 )
             else:
-                response = client.chat.completions.create(
+                response = client.with_options(timeout=self.visual_timeout, max_retries=0).chat.completions.create(
                     **self._build_qwen_request_kwargs(
                         model=model,
                         messages=[{"role": "user", "content": user_content}],
-                        max_tokens=500,
+                        max_tokens=800,
                         temperature=0.3,
                     )
                 )
