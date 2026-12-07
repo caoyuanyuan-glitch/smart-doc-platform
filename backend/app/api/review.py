@@ -4003,9 +4003,18 @@ def _issue_requires_visual_evidence(issue, file_type):
         return True
 
     visual_category_markers = ('版式', '格式排版', '图表', '图片', '表格结构', '页面布局')
+    visual_layout_terms = (
+        r'(?:居中|对齐|缩进|间距|行距|字号|字体|颜色|加粗|斜体|下划线|分栏|分页|跨页|'
+        r'页眉|页脚|页边距|留白|空白页|重叠|遮挡|裁切|溢出|边框|表格线|单元格错位|'
+        r'图片缺失|插图缺失|示意图缺失|截图缺失)'
+    )
     visual_rule_markers = ('PDF-VISUAL', 'LAYOUT', 'VISUAL')
+    # 不能因为 category 是“格式排版”就一律转 HOLD：数字与单位空格、标点、
+    # 单元格名称粘连等用文本层即可核验，必须保留 confirmed。只有问题本身
+    # 依赖页面像素（对齐、缩进、字体、跨页、遮挡等）时才要求视觉证据。
     if any(marker in category for marker in visual_category_markers):
-        return True
+        if re.search(visual_layout_terms, blob):
+            return True
     if any(marker in rule.upper() for marker in visual_rule_markers):
         return True
 

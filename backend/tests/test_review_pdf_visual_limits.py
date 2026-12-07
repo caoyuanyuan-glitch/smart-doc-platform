@@ -55,6 +55,26 @@ def test_visual_page_limit_is_dominated_by_layout_and_budget(
     assert len(visual) == expected
 
 
+def test_visual_gate_does_not_hold_text_verifiable_format_issues():
+    issue = {
+        "category": "格式排版",
+        "original_text": "检测需取用198μL",
+        "description": "数字与单位之间缺少空格",
+        "suggestion": "检测需取用 198 μL",
+    }
+    assert review_api._issue_requires_visual_evidence(issue, "pdf") is False
+
+
+def test_visual_gate_holds_true_layout_issues():
+    issue = {
+        "category": "版式",
+        "original_text": "表3 试剂信息",
+        "description": "表格跨页后表头缺失，列内容错位",
+        "suggestion": "补全跨页表头",
+    }
+    assert review_api._issue_requires_visual_evidence(issue, "pdf") is True
+
+
 def test_visual_dependent_issues_are_held_when_no_provider(monkeypatch):
     """无视觉 provider 时，必须看图才能成立的 AI 问题不得留成 confirmed。"""
     document = SimpleNamespace(file_type="pdf", filename="demo.pdf")
