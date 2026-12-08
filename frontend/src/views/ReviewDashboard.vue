@@ -102,8 +102,8 @@
       <section class="panel">
         <div class="panel-hd">
           <div>
-            <h3>{{ isPersonalView ? '我的问题类别' : '问题类别' }}</h3>
-            <p>按审核引擎给出的分类</p>
+            <h3>{{ isPersonalView ? '我的维度分布' : '审核维度分布' }}</h3>
+            <p>与审核报告一致的 9 维口径</p>
           </div>
         </div>
         <v-chart v-if="categoryRows.length" class="chart chart-tall" :option="categoryPieOption" autoresize />
@@ -120,6 +120,24 @@
         <el-empty v-else description="暂无问题明细" :image-size="64" />
       </section>
     </div>
+
+    <section class="panel issue-samples-panel">
+      <div class="panel-hd">
+        <div>
+          <h3>问题位置明细</h3>
+          <p>去重后的代表性问题，章节名 / PDF 物理页 / 原文片段与审核报告同源</p>
+        </div>
+      </div>
+      <el-table v-if="issueSamples.length" :data="issueSamples" size="small" max-height="420" class="desk-table">
+        <el-table-column prop="dimension" label="维度" width="110" show-overflow-tooltip />
+        <el-table-column prop="severity" label="级别" width="80" />
+        <el-table-column prop="document_name" label="文档" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="location" label="位置（章节·PDF页）" width="200" show-overflow-tooltip />
+        <el-table-column prop="original_text" label="原文片段" min-width="240" show-overflow-tooltip />
+        <el-table-column prop="suggestion" label="修改建议" min-width="240" show-overflow-tooltip />
+      </el-table>
+      <div v-if="!issueSamples.length" class="cluster-empty">当前筛选范围内没有问题明细。</div>
+    </section>
 
     <section v-if="!isPersonalView" class="panel cluster-panel">
       <div class="panel-hd">
@@ -234,6 +252,8 @@ const quality = reactive({
 })
 const issueDistribution = ref([])
 const categoryDistribution = ref([])
+const dimensionDistribution = ref([])
+const issueSamples = ref([])
 const userOptions = ref([])
 const isPersonalView = computed(() => viewMode.value === 'personal' || !isAdmin.value)
 const viewCaption = computed(() => (
@@ -373,8 +393,9 @@ const issueRows = computed(() => {
     .slice(0, 12)
 })
 
+// 与审核报告一致的 9 维口径；0 条维度不进饼图但保留在统计里
 const categoryRows = computed(() => {
-  return categoryDistribution.value
+  return dimensionDistribution.value
     .map(item => ({ ...item, percent: Math.round((Number(item.percentage || 0) * 100) * 10) / 10 }))
     .filter(item => Number(item.count || 0) > 0)
 })
@@ -393,6 +414,15 @@ const CATEGORY_COLORS = {
   图表与版式: '#7d8a6d',
   页码与导航: '#8a7d6d',
   法规合规: '#7a6d8a',
+  // 与审核报告 _DIMENSION_COLORS 一致的 9 维配色
+  内容准确性: '#0ea5e9',
+  完整性: '#f59e0b',
+  可用性: '#14b8a6',
+  安全合规: '#ef4444',
+  逻辑完整性: '#3b82f6',
+  交叉引用: '#ec4899',
+  语言质量: '#22c55e',
+  格式规范: '#64748b',
   其他: '#c5cbd3'
 }
 
@@ -529,6 +559,8 @@ async function loadDashboard() {
     }, data.quality || {})
     issueDistribution.value = data.issue_distribution || []
     categoryDistribution.value = data.category_distribution || []
+    dimensionDistribution.value = data.dimension_distribution || []
+    issueSamples.value = data.issue_samples || []
   } catch (error) {
     ElMessage.error(`加载审核看板失败: ${getAPIErrorMessage(error)}`)
   } finally {

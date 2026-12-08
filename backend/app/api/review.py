@@ -6724,25 +6724,80 @@ def _should_drop_low_value_ai_report_issue(issue):
     return False
 
 
+# HOLD 原因：内部代码 → 读者能懂的中文。报告只展示译文，不暴露内部枚举。
+_HOLD_REASON_LABELS = {
+    'evidence:low_value_english_rewrite': '英文改写建议，价值较低，待人工判断是否采纳',
+    'evidence:aggressive_rewrite': '改写幅度较大，可能改变原意，需人工确认',
+    'evidence:protected_meaning_changed': '建议改动涉及受保护语义，需人工裁定',
+    'evidence:speculative_completion': '疑似补全推断，缺原文依据，待人工核实',
+    'pipeline:deterministic_rule_dropped': '确定性规则已拦截，保留留痕供复核',
+    'visual:provider_unavailable': '需看页面渲染才能判定，视觉通道未配置',
+    'ruled_fp:soft_filter': '命中已知误报特征，降权保留，待人工确认',
+}
+
+
+def _hold_reason_label(issue):
+    raw = str(_issue_value(issue, 'hold_reason', '') or '').strip()
+    if not raw:
+        return '证据不足，待人工复核'
+    if raw in _HOLD_REASON_LABELS:
+        return _HOLD_REASON_LABELS[raw]
+    for prefix, label in (
+        ('evidence:', '证据不足，待人工复核'),
+        ('visual:', '需页面渲染核实，视觉通道未配置'),
+        ('ruled_fp:', '命中已知误报特征，待人工确认'),
+        ('pipeline:', '流水线已拦截，保留留痕供复核'),
+    ):
+        if raw.startswith(prefix):
+            return label
+    return '证据不足，待人工复核'
+
+
+# 报告维度单一数据源：_issue_dimension 的返回值必须都在这里，避免各处列表漏改。
+_REPORT_DIMENSIONS = [
+    '内容准确性', '术语一致性', '语言质量', '格式规范',
+    '完整性', '可用性', '安全合规', '逻辑完整性', '交叉引用',
+]
+# 各维度占比条配色，便于一眼区分（与 _REPORT_DIMENSIONS 一一对应）
+_DIMENSION_COLORS = {
+    '内容准确性': '#0ea5e9', '术语一致性': '#8b5cf6', '语言质量': '#22c55e',
+    '格式规范': '#64748b', '完整性': '#f59e0b', '可用性': '#14b8a6',
+    '安全合规': '#ef4444', '逻辑完整性': '#3b82f6', '交叉引用': '#ec4899',
+}
+
+
 def _issue_dimension(issue):
     rule = str(_issue_value(issue, 'rule', '') or '').upper()
     category = str(_issue_value(issue, 'category', '') or '')
     text = f'{rule} {category}'
+    # 内容准确性：技术参数、配置、功能描述与事实是否一致
+    # （内存/OS 版本、机械臂构型、参数冲突、货号）。只认精确类别词，
+    # 不把"单位空格"这类格式问题吸进来。
+    if any(token in text for token in ['数值与单位写法', '数字与单位格式', '货号写法',
+                                       '参数冲突', '配置不符', '功能描述', '事实不一致']):
+        return '内容准确性'
     if any(token in text for token in ['SPELL', 'GRAMMAR', 'PUNCT', '时态', '标点', '语法', '拼写', '风格']):
         return '语言质量'
-    if any(token in text for token in ['TERM', '术语']):
+    if any(token in text for token in ['TERM', '术语', '英文文档中文混入', 'ENG-CN']):
         return '术语一致性'
-    if any(token in text for token in ['LOGIC', '结构', '长句', '步骤连续性', '逻辑完整性']):
+    if any(token in text for token in ['LOGIC', '结构', '长句', '步骤连续性', '逻辑完整性', '重复内容']):
         return '逻辑完整性'
     if any(token in text for token in ['SAFE', 'WARNING', 'CAUTION', 'DANGER', '安全', '合规']):
         return '安全合规'
     if any(token in text for token in ['REF', '引用', '交叉']):
         return '交叉引用'
+    # 完整性 / 可用性：从原先"格式规范"兜底桶里拆出，避免 45% 全归一类。
+    if any(token in text for token in ['信息不完整', '信息完整性', '信息缺失', '缺项', '完整性']):
+        return '完整性'
+    if any(token in text for token in ['操作步骤', '步骤', '可执行性', '可用性']):
+        return '可用性'
+    if any(token in text for token in ['表述不准确', '句子成分', '可读性']):
+        return '语言质量'
     return '格式规范'
 
 
 def _build_dimension_summary(issues):
-    summary = {name: {'count': 0, 'fatal': 0, 'serious': 0} for name in ['格式规范', '语言质量', '术语一致性', '逻辑完整性', '安全合规', '交叉引用']}
+    summary = {name: {'count': 0, 'fatal': 0, 'serious': 0} for name in _REPORT_DIMENSIONS}
     for issue in issues:
         dimension = _issue_dimension(issue)
         summary[dimension]['count'] += 1
@@ -8098,7 +8153,7 @@ def _build_category_ratio_html(rows, total):
             '<tr>'
             f'<td>{html_lib.escape(str(row.get("category") or "未分类"))}</td>'
             f'<td>{int(row.get("count") or 0)}</td>'
-            f'<td><span class="ratio-track"><span class="ratio-fill" style="width:{width:.1f}%"></span></span>'
+            f'<td><span class="ratio-track"><span class="ratio-fill" style="width:{width:.1f}%;background:#2f76c9"></span></span>'
             f'<span class="ratio-value">{width:.1f}%</span></td>'
             f'<td>{int(row.get("confirmed") or 0)}</td>'
             f'<td>{int(row.get("hold") or 0)}</td>'
@@ -8118,16 +8173,100 @@ def _build_problem_summary_rows(issues):
     severity_keys = ['fatal', 'serious', 'general', 'suggestion']
     labels = {'fatal': '致命', 'serious': '严重', 'general': '一般', 'suggestion': '建议'}
     rows = []
-    for dimension in ['格式规范', '语言质量', '术语一致性', '逻辑完整性', '安全合规', '交叉引用']:
+    for dimension in _REPORT_DIMENSIONS:
         items = [issue for issue in issues if _issue_dimension(issue) == dimension]
-        if not items:
-            continue
         row = {'dimension': dimension, 'total': len(items)}
         for key in severity_keys:
             row[key] = sum(1 for issue in items if _issue_value(issue, 'severity', '') == key)
             row[f'{key}_label'] = labels[key]
         rows.append(row)
     return rows
+
+
+def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, verdict):
+    """第一节总体数据：问题总数 / 分级占比% / 维度占比降序 / 待裁定 / 放行结论。
+
+    统计口径与模板一致：分母为已确认问题（report_issues），HOLD 单列不计入。
+    """
+    total = len(report_issues)
+    # 与 _format_issue_severity / 汇总表保持一致：致命/严重/一般/建议
+    labels = [('fatal', '致命'), ('serious', '严重'), ('general', '一般'), ('suggestion', '建议')]
+    if total:
+        sev_parts = []
+        for key, label in labels:
+            n = sum(1 for i in report_issues if _issue_value(i, 'severity', '') == key)
+            sev_parts.append(f'{label} {n}（{100.0 * n / total:.1f}%）')
+        sev_text = ' / '.join(sev_parts)
+    else:
+        sev_text = '致命 0（0%）/ 严重 0（0%）/ 一般 0（0%）/ 建议 0（0%）'
+
+    verdict_class = {
+        '不通过': 'status-bad', '需复审': 'status-warn',
+        '建议修改': 'status-warn', '通过': 'status-ok',
+    }.get(verdict, 'status-warn')
+    return (
+        '<table class="framework-table">'
+        '<thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>'
+        f'<tr><td>问题总数</td><td>{total} 条</td></tr>'
+        f'<tr><td>分级占比</td><td>{sev_text}</td></tr>'
+        f'<tr><td>放行结论</td><td><span class="{verdict_class}">{html_lib.escape(str(verdict))}</span></td></tr>'
+        '</tbody></table>'
+        '<div class="summary-table-note">分级占比分母为已确认问题，维度分布见第四节汇总表。'
+        '待裁定疑点（HOLD）不进入本报告，在审核详情页逐项复核。</div>'
+    )
+
+
+def _report_location(issue, content):
+    """报告专用位置：章节名 + PDF物理页。
+
+    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
+    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
+      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
+      - 目录（TOC）里真实存在的标题
+    其余一律只显示 PDF 物理页，避免给出错误定位。
+    """
+    loc = str(_format_issue_location(issue, content) or '').strip()
+    page_no = _issue_page_number(issue, content)
+    page_text = f'第{page_no}页' if page_no else ''
+    m = re.match(r'^(.+?)（第\d+页）$', loc)
+    chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
+    toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
+    chapter_ok = bool(
+        chapter
+        and not _is_table_cell_like(chapter)
+        and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
+             or _normalize_toc_title(chapter) in toc
+             or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
+    )
+    if chapter_ok:
+        return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
+    # 原始 chapter 字段若本身是可信多级编号，也可用
+    raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
+    if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
+        return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
+    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
+        heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
+        heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
+        if heading and not _is_table_cell_like(heading) and (
+            re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
+            or _normalize_toc_title(heading) in toc
+        ):
+            return f'{html_lib.escape(heading)}（{page_text}）' if page_text else html_lib.escape(heading)
+    return page_text or '-'
+
+
+def _build_severity_standard_html():
+    """第二节分级标准表，读者视角（不暴露 G1/T1–T8 等内部编号）。"""
+    return (
+        '<table class="framework-table" style="margin-top:12px">'
+        '<thead><tr><th>级别</th><th>判什么</th><th>处置</th></tr></thead><tbody>'
+        '<tr><td>致命</td><td>影响法规符合性、人身安全或核心功能边界</td><td>发布前必须关闭</td></tr>'
+        '<tr><td>严重</td><td>影响一致性、可追溯性或用户正确理解</td><td>发布前修订或 QA 确认接受</td></tr>'
+        '<tr><td>一般</td><td>语言、格式、排版，不影响安全与主要功能</td><td>下版批量修订</td></tr>'
+        '<tr><td>建议</td><td>可读性优化，不影响功能与合规</td><td>可纳入下版修订</td></tr>'
+        '</tbody></table>'
+    )
 
 
 def _group_issues_by_severity(issues):
@@ -8557,9 +8696,10 @@ def _generate_review_html_content(review, doc, issues):
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() != 'hold'
     ]
-    summary_rows = _build_problem_summary_rows(report_issues)
-    category_ratio_rows = _build_category_ratio_rows(all_report_issues)
-    category_ratio_html = _build_category_ratio_html(category_ratio_rows, len(all_report_issues))
+    summary_rows = sorted(
+        _build_problem_summary_rows(report_issues),
+        key=lambda r: (-r['total'], r['dimension']),
+    )
     grouped_issues = _group_issues_by_severity(report_issues)
     issue_index_map = _build_global_issue_index(grouped_issues)
     verdict = _build_report_verdict(report_issues)
@@ -8584,6 +8724,7 @@ def _generate_review_html_content(review, doc, issues):
         .hero {{ padding: 36px 40px 46px; background: linear-gradient(135deg, var(--hero1), var(--hero2)); color: #fff; }}
         .hero h1 {{ margin: 0 0 10px; font-size: 32px; }}
         .hero p {{ margin: 0; max-width: 760px; color: rgba(255,255,255,0.84); line-height: 1.7; }}
+        .hero-meta {{ display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 14px; font-size: 12px; color: rgba(255,255,255,0.72); }}
         .section {{ padding: 0 40px; }}
         h2 {{ color: #143b68; margin: 30px 0 16px; font-size: 22px; }}
         .module-tag {{ display: inline-block; margin-top: 12px; padding: 6px 12px; border-radius: 999px; background: rgba(255,255,255,0.16); font-size: 12px; letter-spacing: 0.08em; }}
@@ -8608,6 +8749,7 @@ def _generate_review_html_content(review, doc, issues):
         .issue.pending {{ border-left: 5px solid var(--serious); }}
         .issue-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
         .issue-title {{ font-weight: bold; color: #303133; }}
+        .badge-dimension {{ display: inline-block; padding: 2px 8px; border-radius: 10px; background: #eef6ff; color: #174e83; font-size: 12px; font-weight: 700; }}
         .badge {{ display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; color: #fff; margin-left: 6px; }}
         .badge-confirmed {{ background: #67c23a; }}
         .badge-false {{ background: #909399; }}
@@ -8649,7 +8791,7 @@ def _generate_review_html_content(review, doc, issues):
         .report-nav {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 18px; }}
         .report-nav a {{ color: #174e83; background: #eef6ff; border: 1px solid #cfe0f5; border-radius: 999px; padding: 7px 12px; text-decoration: none; font-size: 13px; font-weight: 700; }}
         .ratio-track {{ width: 120px; height: 8px; background: #e8eff8; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }}
-        .ratio-fill {{ height: 100%; background: linear-gradient(90deg, #2f76c9, #67c23a); border-radius: 999px; }}
+        .ratio-fill {{ display: block; height: 100%; background: #2f76c9; border-radius: 999px; }}
         .ratio-value {{ color: #174e83; font-weight: 700; }}
         .framework-table td {{ line-height: 1.65; }}
         h3 {{ margin: 22px 0 12px; }}
@@ -8665,75 +8807,65 @@ def _generate_review_html_content(review, doc, issues):
     <div class="container">
         <div class="hero">
             <h1>技术文档审核报告</h1>
-            <p>本报告基于格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用六个维度输出结构化审核结果，供编辑修订与复审使用。</p>
-            <div class="module-tag">REVIEW TASK #{review.id}</div>
+            <p>本报告基于{'、'.join(_REPORT_DIMENSIONS)}共 {len(_REPORT_DIMENSIONS)} 个维度输出结构化审核结果，供编辑修订与复审使用。</p>
+            <div class="hero-meta">
+                <span>{html_lib.escape(str(metadata['name']))}</span>
+                <span>{html_lib.escape(str(metadata['file_type']))} · {metadata['page_count']} 页 · {metadata['section_count']} 章节</span>
+                <span>{_format_report_datetime(getattr(review, 'completed_at', None) or getattr(review, 'created_at', None))}</span>
+                <span>MGI 智能技术文档平台审核</span>
+            </div>
         </div>
         <div class="section">
-        <h2>一、文档信息</h2>
-        <div class="meta" style="margin:12px 0 0">
-            <div class="meta-card"><div class="meta-label">文档名称</div><div class="meta-value">{metadata['name']}</div></div>
-            <div class="meta-card"><div class="meta-label">审核日期</div><div class="meta-value">{_format_report_datetime(getattr(review, 'completed_at', None) or getattr(review, 'created_at', None))}</div></div>
-            <div class="meta-card"><div class="meta-label">审核人</div><div class="meta-value">技术文档审核AI助理</div></div>
-            <div class="meta-card"><div class="meta-label">文档范围</div><div class="meta-value">{metadata['file_type']} · {metadata['page_count']} 页 · {metadata['section_count']} 个章节</div></div>
-        </div>
+        <h2>一、审核维度与问题分布</h2>
+        {_build_overview_stats_html(report_issues, all_report_issues, hold_issues, verdict)}
         </div>
         <div class="section">
-        <h2>二、审核结构化框架</h2>
+        <h2>二、审核口径</h2>
+        {_build_severity_standard_html()}
+        </div>
+        <div class="section">
+        <h2>三、审核结构化框架</h2>
         <div class="callout">
             <div><strong>审核范围：</strong>全文档（{metadata['page_count']} 页 / {metadata['section_count']} 章节）</div>
-            <div><strong>审核路径：</strong>规则/知识库/AI/人工基线命中 → 文档证据核验 → 确认或 HOLD → 报告输出</div>
-            <div><strong>判定前提：</strong>产品分类与目标市场、人工批注、关键页渲染；缺依据的疑点进入 HOLD，不强行定级</div>
-            <div><strong>内容维度：</strong>格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用</div>
         </div>
         <table class="framework-table" style="margin-top:12px">
             <thead><tr><th>审核层级</th><th>核验对象</th><th>判定方式</th><th>输出状态</th></tr></thead>
             <tbody>
-                <tr><td>文档级</td><td>封面、版本、页码、章节结构、全文完整性</td><td>元数据 + 结构规则 + 人工基线</td><td>已确认 / HOLD</td></tr>
-                <tr><td>章节级</td><td>目录、标题、编号、跨章节引用、前后一致性</td><td>结构规则 + 交叉引用核验</td><td>已确认 / HOLD</td></tr>
-                <tr><td>段落级</td><td>术语、语义、流程步骤、对象同一性</td><td>术语库 + AI 语义核验</td><td>已确认 / HOLD</td></tr>
+                <tr><td>文档级</td><td>封面、版本、页码、章节结构、全文完整性</td><td>元数据 + 结构规则 + 人工基线</td><td>已确认 / 人工复核</td></tr>
+                <tr><td>章节级</td><td>目录、标题、编号、跨章节引用、前后一致性</td><td>结构规则 + 交叉引用核验</td><td>已确认 / 人工复核</td></tr>
+                <tr><td>段落级</td><td>术语、语义、流程步骤、对象同一性</td><td>术语库 + AI 语义核验</td><td>已确认 / 人工复核</td></tr>
                 <tr><td>语句级</td><td>语法、拼写、标点、单位、空格、括号、引号</td><td>确定性规则 + 词库</td><td>已确认</td></tr>
-                <tr><td>视觉级</td><td>图表、页脚、版式、图标、渲染后才能确认的疑点</td><td>视觉疑点核验</td><td>HOLD / 人工复核</td></tr>
+                <tr><td>视觉级</td><td>图表、页脚、版式、图标、渲染后才能确认的疑点</td><td>视觉疑点核验</td><td>人工复核</td></tr>
             </tbody>
         </table>
         <div class="callout" style="margin-top:12px">
-            <div><strong>审核说明：</strong>按格式规范、语言质量、术语一致性、逻辑完整性、安全合规、交叉引用六维归类；致命/严重/一般/建议按影响放行、一致性与可读性分级；HOLD 表示证据不足、转人工裁定，单独统计，不计入已确认问题。</div>
             <div><strong>审核依据：</strong>P0 规则库、P1/P2 中英文风格指南、P3 错误清单、P4 公司规范、P5 人工裁定沉淀。</div>
         </div>
         </div>
 
         <div class="section">
-        <h2>三、问题概览</h2>
-        <div class="summary-grid">
-            <div class="summary-card card-fatal"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'fatal')}</div><div class="label">致命</div></div>
-            <div class="summary-card card-serious"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'serious')}</div><div class="label">严重</div></div>
-            <div class="summary-card card-general"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'general')}</div><div class="label">一般</div></div>
-            <div class="summary-card card-suggestion"><div class="num">{sum(1 for issue in report_issues if _issue_value(issue, 'severity', '') == 'suggestion')}</div><div class="label">建议</div></div>
-            <div class="summary-card card-hold"><div class="num">{len(hold_issues)}</div><div class="label">待裁定 HOLD</div></div>
-        </div>
-        <div class="summary-table-note">已确认问题 {len(report_issues)} 条；待裁定疑点 {len(hold_issues)} 条，单独列在下方，不计入已确认问题总数。</div>
-        {category_ratio_html}
-        </div>
-        <div class="section">
         <h2>四、分级问题清单</h2>
         <div class="report-nav">
-            <a href="#summary-table">问题汇总表</a>
+            <a href="#summary-table">维度分布与分级汇总</a>
             {''.join(f'<a href="#group-{severity}">{html_lib.escape(title)}</a>' for severity, title in nav_items)}
         </div>
-        <h3>问题汇总表</h3>
+        <h3>维度分布与分级汇总</h3>
         <table id="summary-table">
-            <thead><tr><th>类型</th><th>致命</th><th>严重</th><th>一般</th><th>建议</th><th>总计</th></tr></thead>
+            <thead><tr><th>审核维度</th><th>致命</th><th>严重</th><th>一般</th><th>建议</th><th>总计</th><th>占比</th></tr></thead>
             <tbody>
 """
 
     for row in summary_rows:
+        ratio_pct = 100.0 * row['total'] / len(report_issues) if report_issues else 0.0
         html += f"""
             <tr>
-                <td>{row['dimension']}</td>
+                <td>{html_lib.escape(row['dimension'])}</td>
                 <td>{row['fatal']}</td>
                 <td>{row['serious']}</td>
                 <td>{row['general']}</td>
                 <td>{row['suggestion']}</td>
                 <td>{row['total']}</td>
+                <td><span class="ratio-track"><span class="ratio-fill" style="width:{ratio_pct:.1f}%;background:{_DIMENSION_COLORS.get(row['dimension'], '#2f76c9')}"></span></span><span class="ratio-value">{ratio_pct:.1f}%</span></td>
             </tr>
 """
 
@@ -8774,13 +8906,13 @@ def _generate_review_html_content(review, doc, issues):
                 html += f"""
         <div id="issue-{display_no:04d}" class="issue {issue_status}">
             <div class="issue-header">
-                <div class="issue-title">{_format_issue_display_id(display_no)} · {_issue_dimension(issue)} · {_issue_value(issue, 'category', '') or '未分类'}</div>
+                <div class="issue-title">{_format_issue_display_id(display_no)} <span class="badge-dimension">{html_lib.escape(_issue_dimension(issue))}</span> {html_lib.escape(_issue_value(issue, 'category', '') or '未分类')}</div>
                 <div>
                     <span class="badge {sev_class}">{_format_issue_severity(_issue_value(issue, 'severity', 'general'))}</span>
                     <span class="badge {status_class}">{status_text}</span>{manual_badge}
                 </div>
             </div>
-            <div class="issue-field"><span class="issue-label">位置:</span> {_format_issue_location(issue, content)}</div>
+            <div class="issue-field"><span class="issue-label">位置:</span> {_report_location(issue, content)}</div>
             <div class="issue-field"><span class="issue-label">原文片段:</span> <span class="context">{_highlight_issue_context(issue)}</span></div>
             <div class="issue-field"><span class="issue-label">问题说明:</span> {html_lib.escape(_format_issue_description(issue))}</div>
             <div class="issue-field"><span class="issue-label">审核依据:</span> {html_lib.escape(_issue_value(issue, 'audit_basis', '-') or '-')}</div>
@@ -8788,43 +8920,10 @@ def _generate_review_html_content(review, doc, issues):
         </div>
 """
 
-    if hold_issues:
-        html += """
-        <h3 id="hold-list">待裁定疑点（HOLD）</h3>
-        <p class="summary-table-note">以下疑点已保留原文、位置与建议，但证据不足或涉及视觉/语义判断，需人工复核（HOLD）；不计入已确认问题。</p>
-        <table id="hold-table">
-            <thead><tr><th>#</th><th>位置</th><th>规则</th><th>原文</th><th>待裁定原因</th><th>建议</th></tr></thead>
-            <tbody>
-"""
-        for index, issue in enumerate(hold_issues, 1):
-            html += f"""
-            <tr>
-                <td>H{index:03d}</td>
-                <td>{html_lib.escape(str(_format_issue_location(issue, content)))}</td>
-                <td>{html_lib.escape(str(_issue_value(issue, 'rule', '') or _issue_value(issue, 'category', '') or '-'))}</td>
-                <td><span class="context">{html_lib.escape(str(_issue_value(issue, 'original_text', '') or '-'))}</span></td>
-                <td>{html_lib.escape(str(_issue_value(issue, 'hold_reason', '') or 'needs_human_review'))}</td>
-                <td>{html_lib.escape(str(_format_issue_suggestion(issue) or '-'))}</td>
-            </tr>
-"""
-        html += """
-            </tbody>
-        </table>
-"""
-
     html += f"""
         </div>
-        <div class="section">
-        <h2>五、审核结论</h2>
-        <div class="callout">
-            <div><strong>判定结果:</strong> {html_lib.escape(verdict)}</div>
-            <div><strong>结论说明:</strong> {html_lib.escape(conclusion)}</div>
-            <div><strong>复审建议:</strong> {html_lib.escape(feedback_advice[0])}</div>
-        </div>
-        </div>
-"""
-    html += f"""
-        <div class="footer">由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
+        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。</div>
+        <div class="footer">审核工具：WorkBuddy（AI 文档审核） | 由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
     </div>
 </body>
 </html>"""
@@ -15903,6 +16002,53 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
             'percentage': _dashboard_pct(count, len(issues)),
         })
 
+    # 与审核报告一致的 9 维口径（单一数据源 _REPORT_DIMENSIONS），便于两处对照。
+    dimension_counts = Counter(_issue_dimension(issue) for issue in issues)
+    dimension_distribution = [
+        {
+            'type': dimension,
+            'count': dimension_counts.get(dimension, 0),
+            'percentage': _dashboard_pct(dimension_counts.get(dimension, 0), len(issues)),
+        }
+        for dimension in _REPORT_DIMENSIONS
+    ]
+
+    # 问题明细样本：位置/页码/原文与审核报告同源，确保三处口径一致。
+    doc_content_map = {review.id: (getattr(doc, 'content', '') or '') for review, doc, _ in rows}
+    doc_name_map = {
+        review.id: str(getattr(doc, 'filename', '') or '') for review, doc, _ in rows
+    }
+    issue_samples = []
+    sample_keys = set()
+    # 有明确章节的问题优先（信息量更大），其余按原排序
+    def _sample_sort_key(item):
+        ch = str(getattr(item, 'chapter', '') or '').strip()
+        has_chapter = bool(re.match(r'^\d+\.\d+', ch) or re.match(r'^(?:Chapter|Section)', ch, re.IGNORECASE))
+        return (0 if has_chapter else 1, _issue_sort_key(item))
+
+    for issue in sorted(issues, key=_sample_sort_key):
+        original = str(getattr(issue, 'original_text', '') or '').strip()
+        # 先用 dimension+原文+原始chapter 去重（不需要昂贵的全文定位），
+        # 只对入选的 30 条计算准确 location，避免 185 次全文扫描。
+        key = (_issue_dimension(issue), original[:80],
+               str(getattr(issue, 'chapter', '') or '')[:40])
+        if key in sample_keys:
+            continue
+        sample_keys.add(key)
+        report_issue = _report_issue_to_dict(issue)
+        location = _report_location(report_issue, doc_content_map.get(issue.review_id, ''))
+        issue_samples.append({
+            'review_id': issue.review_id,
+            'document_name': doc_name_map.get(issue.review_id, ''),
+            'dimension': _issue_dimension(issue),
+            'severity': _format_issue_severity(str(getattr(issue, 'severity', '') or 'general')),
+            'location': location,
+            'original_text': original,
+            'suggestion': str(getattr(issue, 'suggestion', '') or ''),
+        })
+        if len(issue_samples) >= 30:
+            break
+
     source_labels = {
         'rule': '规则',
         'ai': 'AI',
@@ -16003,6 +16149,8 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
         },
         'issue_distribution': issue_distribution,
         'category_distribution': category_distribution,
+        'dimension_distribution': dimension_distribution,
+        'issue_samples': issue_samples,
         'source_distribution': source_distribution,
         'severity_distribution': severity_distribution,
         'doc_type_distribution': list(doc_type_stats.values()),
@@ -17386,6 +17534,12 @@ async def update_issue_status(
     issue = update_issue(db, issue_id=issue_id, issue_update=issue_update)
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
+    # HOLD 疑点一旦人工裁定（确认/误报），移出 HOLD 分组；保持最终报告不含待裁定点。
+    if str(getattr(issue, 'publish_state', '') or '').lower() == 'hold' \
+            and str(issue_update.status or '').lower() in {'confirmed', 'false_positive'}:
+        issue.publish_state = 'confirmed'
+        db.commit()
+        db.refresh(issue)
     _sync_false_positive_memory(db, issue)
     return issue
 
