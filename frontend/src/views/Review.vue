@@ -631,7 +631,8 @@
         <el-select v-model="issueFilter.category" placeholder="分类" clearable style="width:140px;margin-left:8px">
           <el-option v-for="cat in dialogCategories" :key="cat" :label="cat" :value="cat" />
         </el-select>
-          <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:120px;margin-left:8px">
+          <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
+          <el-option label="待裁定 HOLD" value="hold" />
           <el-option label="待确认" value="pending" />
           <el-option label="已确认" value="confirmed" />
           <el-option label="误报" value="false_positive" />
@@ -953,6 +954,22 @@
       </el-card>
 
       <el-alert
+        v-if="holdIssueCount"
+        class="suspected-fp-alert"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom:12px"
+      >
+        <template #title>
+          待裁定疑点 {{ holdIssueCount }} 条不进入最终报告，请在此逐项点击「误报 / 已确认」完成裁定。
+          <el-button size="small" text type="primary" @click="issueFilter.status = issueFilter.status === 'hold' ? '' : 'hold'">
+            {{ issueFilter.status === 'hold' ? '显示全部' : '仅看待裁定' }}
+          </el-button>
+        </template>
+      </el-alert>
+
+      <el-alert
         v-if="suspectedFalsePositiveCount"
         class="suspected-fp-alert"
         type="info"
@@ -989,6 +1006,7 @@
               {{ severityLabel(scope.row.severity) }}
             </el-tag>
             <div class="issue-flag-row">
+              <el-tag v-if="String(scope.row.publish_state || '').toLowerCase() === 'hold'" size="small" type="warning" effect="dark">待裁定 HOLD</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'needs_human_review')" size="small" type="warning" effect="plain">需人工确认</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'possible_false_positive')" size="small" type="info" effect="plain">疑似误报</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'model_disagreement')" size="small" type="warning" effect="dark">模型分歧</el-tag>
@@ -1501,10 +1519,13 @@ const dialogSources = computed(() => {
 const filteredDialogIssues = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
   const showFalsePositives = issueFilter.status === 'false_positive'
+  const showHold = issueFilter.status === 'hold'
   return list.filter(i => {
-    if (issueHiddenByJudgment(i, { showFalsePositives })) return false
+    if (issueHiddenByJudgment(i, { showFalsePositives: showFalsePositives || showHold })) return false
     if (issueFilter.category && i.category !== issueFilter.category) return false
-    if (issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
+    if (showHold) {
+      if (String(i.publish_state || '').toLowerCase() !== 'hold') return false
+    } else if (issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
     if (issueFilter.severity && i.severity !== issueFilter.severity) return false
     if (issueFilter.source && String(i.source || '') !== issueFilter.source) return false
     if (issueFilter.keyword) {
@@ -1532,6 +1553,10 @@ const historyReviews = computed(() => {
 const suspectedFalsePositiveCount = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
   return list.filter(item => !issueHiddenByJudgment(item) && issueHasFlag(item, 'possible_false_positive')).length
+})
+const holdIssueCount = computed(() => {
+  const list = taskIssues[currentTaskId.value] || []
+  return list.filter(item => String(item.publish_state || '').toLowerCase() === 'hold').length
 })
 const pagedReviews = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
@@ -3257,8 +3282,12 @@ function issuePageLabel(issue) {
 function issueChapterLabel(issue) {
   const chapter = String(issue?.chapter || '').trim()
   const pageText = issuePageLabel(issue)
-  if (chapter && pageText && !chapter.includes(pageText)) return `${pageText} ${chapter}`
-  if (chapter) return chapter
+  // 只信任多级编号标题（N.N+）或 Chapter/Section；表格片段（1 EA 1 EA、
+  // 5 M NaCl solution、200 µL/tube×1）不能当章节名。与报告口径一致。
+  const trustworthy = chapter
+    && /^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S/.test(chapter)
+    || /^(?:Chapter|Section)\b/i.test(chapter)
+  if (trustworthy) return pageText ? `${chapter}（${pageText}）` : chapter
   return pageText || '-'
 }
 
@@ -3506,6 +3535,10 @@ async function judgeSingle(issue, status) {
   try {
     await reviewAPI.updateIssue(issue.id, status)
     issue.status = status
+    // HOLD 疑点一旦裁定，就从 HOLD 分组移出（否则点了没反应）
+    if (String(issue.publish_state || '').toLowerCase() === 'hold' && status !== 'pending') {
+      issue.publish_state = 'confirmed'
+    }
     ElMessage.success(`已标记为${statusLabel(status)}`)
   } catch (err) {
     ElMessage.error('判定失败: ' + (err.response?.data?.detail || err.message))
