@@ -474,6 +474,28 @@ def _review_issue_publish_state(issue):
     return "confirmed"
 
 
+def _should_drop_unverified_visual_hold(issue):
+    """视觉通道不可用时，不要用文本层猜出的视觉疑点污染问题清单。
+
+    这些条目仍保留在诊断日志中；一旦配置 VISUAL_API_KEY 并加入
+    REVIEW_VISUAL_PROVIDERS，视觉阶段会给出 confirm/reject，未确认的再丢弃。
+    """
+    reason = str(_issue_value(issue, "hold_reason", "") or "")
+    if not reason.startswith("visual:"):
+        return False
+    visual = _issue_value(issue, "visual_verification", None) or {}
+    if isinstance(visual, str):
+        try:
+            visual = json.loads(visual)
+        except Exception:
+            visual = {}
+    status = str((visual or {}).get("status") or "").strip().lower()
+    return status in {
+        "provider_unavailable", "disabled", "limit_zero", "no_candidates",
+        "no_visual_candidate", "render_failed", "source_file_missing",
+    }
+
+
 def _normalize_cluster_original(text):
     value = str(text or "")
     value = re.sub(r"X{2,}", "[X…]", value, flags=re.IGNORECASE)
@@ -551,7 +573,24 @@ def _cluster_merge_issues(issues):
         description = str(_issue_value(primary, "description", "") or "").strip()
         chapter_hint = "、".join(chapters[:6]) if chapters else "多处"
         count_text = f"全文共 {len(items)} 处同类问题，建议全文通查；代表性位置：{chapter_hint}"
-        _set_issue_value(primary, "description", f"{count_text}。{description}" if description else count_text)
+        # 保留同族各处的原文锚点：合并只折叠"报出的条目数"，不能丢掉已检出的证据。
+        # 实测：1409 的 DOC-SPACE-003 合并 7 处（1L/54min/300bp/200fmol…），
+        # 旧逻辑只留首条 1L，评测器与人工都无法定位其余 6 处，
+        # 4 条人工批注因此被误判为漏检（离线回放：保留原文后 0→4 命中）。
+        originals = []
+        for item in items:
+            text = str(_issue_value(item, "original_text", "") or "").strip()
+            if text and text not in originals:
+                originals.append(text)
+        evidence_text = ""
+        if len(originals) > 1:
+            shown = originals[:20]
+            evidence_text = "；涉及原文：" + "、".join(shown)
+            if len(originals) > len(shown):
+                evidence_text += f" 等 {len(originals)} 处"
+        _set_issue_value(primary, "description",
+                         f"{count_text}{evidence_text}。{description}" if description
+                         else f"{count_text}{evidence_text}")
         _set_issue_value(primary, "count", len(items))
         _set_issue_value(primary, "check_scope", "全文")
         _set_issue_value(primary, "cluster_id", f"C-{index:03d}")
@@ -3143,6 +3182,36 @@ def _filter_low_value_review_issues(issues):
     return filtered
 
 
+def _dedupe_same_original_same_page(issues):
+    """同一页同一句被拆成多条（操作步骤/表述不准确各报一次）时只留一条。
+
+    用户反馈：同类问题不要反复报，一条写“全文通查”即可。这里只合并
+    原文、页码、问题族完全相同的条目，避免把同一句里的不同缺陷合掉。
+    """
+    kept = []
+    seen = {}
+    for issue in issues or []:
+        original = re.sub(r"\s+", "", str(_issue_value(issue, "original_text", "") or ""))
+        page = _issue_value(issue, "page_number", None)
+        if len(original) < 12 or page in (None, "", 0):
+            kept.append(issue)
+            continue
+        key = (str(page), original[:160], _cluster_issue_family(issue))
+        first = seen.get(key)
+        if first is None:
+            seen[key] = issue
+            kept.append(issue)
+            continue
+        first["duplicate_count"] = int(_issue_value(first, "duplicate_count", 1) or 1) + 1
+        merged = str(_issue_value(first, "description", "") or "")
+        second = str(_issue_value(issue, "description", "") or "")
+        if second and second not in merged:
+            first["description"] = f"{merged}；{second}（同页同类问题只报一次）"
+    if len(kept) != len(issues or []):
+        print(f"[审核] 同页同句合并: 折叠 {len(issues or []) - len(kept)} 条")
+    return kept
+
+
 def _collapse_repeated_ai_findings(issues, max_per_signature=1):
     """同一句“问题描述”在全文重复出现时合并，避免一份文档刷出几十条同类。
 
@@ -3169,9 +3238,18 @@ def _collapse_repeated_ai_findings(issues, max_per_signature=1):
             kept.append(issue)
         else:
             bucket[0]["duplicate_count"] = len(bucket)
+            # 与 _cluster_merge_issues 一致：折叠条目数但保留各处原文证据。
+            originals = []
+            for item in bucket:
+                text = str(_issue_value(item, "original_text", "") or "").strip()
+                if text and text not in originals:
+                    originals.append(text)
+            evidence = "；涉及原文：" + "、".join(originals[:20]) if len(originals) > 1 else ""
+            if len(originals) > 20:
+                evidence += f" 等 {len(originals)} 处"
             bucket[0]["description"] = (
                 str(_issue_value(bucket[0], "description", "") or "")
-                + f"（同类问题全文共 {len(bucket)} 处，建议全文通查）"
+                + f"（同类问题全文共 {len(bucket)} 处，建议全文通查{evidence}）"
             )
             bucket[0]["check_scope"] = "全文"
     collapsed = len(issues or []) - len(kept)
@@ -4037,6 +4115,38 @@ def _issue_requires_visual_evidence(issue, file_type):
         r'图片缺失|插图缺失|示意图缺失|截图缺失)'
     )
     visual_rule_markers = ('PDF-VISUAL', 'LAYOUT', 'VISUAL')
+    # 前置守卫：空格 / 标点 / 单位空格 / 粘连是纯文本可核验的确定性缺陷，
+    # 即便描述里顺带提到"表格/表号/交叉引用"也不能转视觉 HOLD。
+    # 实测：无视觉 key 时把这些转 HOLD 会被 _should_drop_unverified_visual_hold
+    # 整条丢弃，导致 1187/1409 的单位空格、交叉引用空格真问题成批漏检（recall 76.5%→63.3%）。
+    # 前置守卫只认确定性规则号：DOC-SPACE/PUNCT/BRACKET/QUOTE/CLI 是文本层
+    # 可自证的空格/标点/括号类规则，不依赖页面像素。AI 产出的模糊描述即便含
+    # "单位空格"也不在此放行（如 well No. 缺对象、步骤号被 PDF 放另一列），
+    # 仍走下方 text_layer_terms 的视觉 HOLD。
+    text_verifiable_rule = re.compile(
+        r'^DOC-(?:SPACE|PUNCT|BRACKET|QUOTE|CLI)', re.IGNORECASE
+    )
+    if text_verifiable_rule.match(rule):
+        return False
+    # 文本层无法自证的“版面/表格/编号/上下标”类：PDF 抽取会把另一列的数字、
+    # 步骤号、括号、上下标压平或丢掉，直接按文本判错会造成成批误报。
+    text_layer_terms = re.compile(
+        r'(?:table\s+(?:cell|column|row)|表格(?:列|行|单元格)|表头|跨页|列宽|行高'
+        r'|另一列|另外一列|未能识别|抽取|步骤编号|step\s+number|编号缺失|编号未同步'
+        r'|上标|下标|superscript|subscript|product\s+model.*(?:casing|hyphen)'
+        r'|产品型号.*(?:大小写|连字符)|well\s+(?:no|number)|孔位|孔号'
+        r'|table\s+(?:reference|title)|表号|图号)',
+        re.IGNORECASE,
+    )
+    if text_layer_terms.search(blob):
+        return True
+    # 括号配对：文本层可能漏掉反括号，必须看渲染页才能定。
+    if (
+        (('(' in original and ')' not in original)
+         or ('（' in original and '）' not in original))
+        and re.search(r'括号|parenthes', blob, re.IGNORECASE)
+    ):
+        return True
     # 不能因为 category 是“格式排版”就一律转 HOLD：数字与单位空格、标点、
     # 单元格名称粘连等用文本层即可核验，必须保留 confirmed。只有问题本身
     # 依赖页面像素（对齐、缩进、字体、跨页、遮挡等）时才要求视觉证据。
@@ -4182,8 +4292,6 @@ def _hold_unverifiable_visual_issues(issues, reason, file_type):
 
     held = 0
     for issue in issues or []:
-        if str(_issue_value(issue, 'source', '') or '').lower() != 'ai':
-            continue
         if str(_issue_value(issue, 'status', '') or '').lower() in {'ignored', 'false_positive'}:
             continue
         if not _issue_requires_visual_evidence(issue, file_type):
@@ -7314,7 +7422,14 @@ def _select_relevant_ai_review_basis(content, basis_sections, document_language=
             return f"{result}\n\n{human_pattern_text}" if human_pattern_text else result
 
     content_tokens = set(_extract_basis_tokens(content, max_tokens=120))
-    min_relevance = 0.08
+    # 审核依据 section 的相关度阈值改为可配置固定值：
+    # 原硬编码 0.08 会让恰好卡在阈值附近的 section 在不同轮次进出候选，
+    # 造成同一份文档 prompt 漂移（实测 1187 连续块 prompt_tokens 序列错位），
+    # 是"同输入不同输出"噪声的来源之一。评测时固定该值即可复现。
+    try:
+        min_relevance = float(os.getenv("REVIEW_BASIS_MIN_RELEVANCE", "0.08"))
+    except (TypeError, ValueError):
+        min_relevance = 0.08
     summary_entry = None
     checklist_entry = None
     human_pattern_entry = None
@@ -15191,7 +15306,21 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             layer_counts = {}
 
         _ensure_review_not_cancelled(review_id)
+        issues = _dedupe_same_original_same_page(issues)
+        unverified_visual_dropped = 0
         for issue in issues:
+            # 视觉 provider 未配置时，文本层猜出的版式/表格疑点默认保留为 HOLD
+            # （不整条丢弃）。实测整条丢弃会连真问题一起砍，全量 recall 77.6%→65.3%。
+            # 仅当明确配置 REVIEW_DROP_UNVERIFIED_VISUAL=1 时才启用整条丢弃。
+            if (os.getenv("REVIEW_DROP_UNVERIFIED_VISUAL", "0").strip() not in {"0", "false", "False"}
+                    and _should_drop_unverified_visual_hold(issue)):
+                unverified_visual_dropped += 1
+                print(
+                    f"[审核] 视觉未配置，暂存视觉疑点: "
+                    f"{issue.get('rule') or issue.get('category', '')} | "
+                    f"{str(issue.get('original_text') or '')[:40]!r}"
+                )
+                continue
             # 已裁定误报在持久化前最后一道关口统一丢弃：覆盖所有来源
             # （规则/学习补丁/页码/AI），避免各生成路径绕过展示层过滤。
             # 注意：这里只调 ruled_false_positives 的 6 类精确判定，
@@ -15201,10 +15330,11 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             try:
                 from app.review_engine.ruled_false_positives import (
                     should_drop_ruled_fp,
+                    should_force_drop_ruled_fp,
                     should_hold_ruled_fp,
                 )
                 if should_drop_ruled_fp(issue, content):
-                    if should_hold_ruled_fp(issue):
+                    if should_hold_ruled_fp(issue) and not should_force_drop_ruled_fp(issue):
                         _mark_issue_hold(issue, "ruled_fp:soft_filter")
                         print(f"[审核] 已裁定软过滤转HOLD: {issue.get('rule') or issue.get('category', '')} | "
                               f"{str(issue.get('original_text') or '')[:40]!r}")
@@ -15215,6 +15345,18 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             except ImportError:
                 pass
             issue = canonicalize_issue_rule(issue)
+            try:
+                from app.review_engine.ruled_false_positives import (
+                    should_drop_ruled_fp as _drop_fp,
+                    should_force_drop_ruled_fp as _force_drop_fp,
+                    should_hold_ruled_fp as _hold_fp,
+                )
+                if _drop_fp(issue, content) and not (_hold_fp(issue) and not _force_drop_fp(issue)):
+                    print(f"[审核] 误报最终拦截: {issue.get('category', '')} | "
+                          f"{str(issue.get('original_text') or '')[:40]!r}")
+                    continue
+            except ImportError:
+                pass
             persisted_position = _decode_issue_position(issue.get("position", ""))
             persisted_position.update({
                 key: issue.get(key)
@@ -15252,6 +15394,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 section_path=str(issue.get("chapter") or issue.get("section_path") or ""),
                 evidence_type=str(issue.get("evidence_type") or issue.get("source") or ""),
             ))
+
+        if unverified_visual_dropped:
+            print(f"[审核] 视觉未配置，暂存视觉疑点合计 {unverified_visual_dropped} 个（不计入问题清单）")
 
         review_ai_usage = {
             "rule_false_positive_filter": ai_client.summarize_usage_events(

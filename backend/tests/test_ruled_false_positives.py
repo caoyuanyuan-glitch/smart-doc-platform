@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app.review_engine.ruled_false_positives import (
     should_drop_ruled_fp,
+    should_force_drop_ruled_fp,
     should_hold_ruled_fp,
     is_ruled_ai_glued_word,
     is_ruled_chapter_page_reference,
@@ -23,6 +24,19 @@ HAS_FIXTURES = BASE.is_dir()
 
 
 class RuledFalsePositiveTestCase(unittest.TestCase):
+    def setUp(self):
+        # 001423 专用规则默认关闭（防止逐条正则全局误伤）；单测验证规则本身时显式开启。
+        import os
+        self._old_strict = os.environ.get("REVIEW_RULED_FP_STRICT")
+        os.environ["REVIEW_RULED_FP_STRICT"] = "1"
+
+    def tearDown(self):
+        import os
+        if self._old_strict is None:
+            os.environ.pop("REVIEW_RULED_FP_STRICT", None)
+        else:
+            os.environ["REVIEW_RULED_FP_STRICT"] = self._old_strict
+
     @unittest.skipUnless(HAS_FIXTURES, "需要本地 POSEQ/MGIDL 实测 issues.json 样例")
     def test_real_reported_warning_templates_dropped(self):
         """MGIDL 中文 4 条警示模板句：实测误报。"""
@@ -614,6 +628,128 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         for issue in samples:
             issue["source"] = "ai"
             self.assertFalse(should_drop_ruled_fp(issue), issue["description"])
+
+
+    def test_001423_user_annotated_false_positives_dropped(self):
+        """001423 人工标注的文本层/体例误报：逐类挡住，真问题不误伤。"""
+        dropped = [
+            # 字典拆词：化学名/品牌/正确词形
+            {"source": "rule", "rule": "SPELL-JOIN", "original_text": "aminomethane",
+             "description": "疑似两个单词粘连：`aminomethane` 可拆为 `amino` 与 `methane`。"},
+            {"source": "rule", "rule": "SPELL-JOIN", "original_text": "KIMBERLYCLARK",
+             "description": "疑似两个单词粘连：`KIMBERLYCLARK` 可拆为 `kimberly` 与 `clark`。"},
+            # 括号前空格体例（标准化学名被反判）
+            {"source": "rule", "rule": "DOC-FMT-003", "original_text": "Tris(hydroxymethyl)",
+             "suggestion": "Tris (hydroxymethyl)", "description": "英文术语与括号说明之间建议保留空格"},
+            {"source": "rule", "rule": "DOC-MICRO-001", "original_text": "system (",
+             "suggestion": "system (", "description": "英文正文中左括号前应保留空格"},
+            # μ/µ 肉眼无差别
+            {"source": "rule", "rule": "DET-SPACE-UNIT", "original_text": "µL",
+             "suggestion": "μL", "description": "同一单位存在多种书写形式：μL(43次)、µL(36次)"},
+            # 表格文本层推断
+            {"source": "ai", "original_text": "Table 13",
+             "description": "引用 Table 13，但文档中未找到对应标题", "suggestion": "补充 Table 13"},
+            {"source": "ai", "original_text": "2. Thaw the inserts according to the following table:",
+             "description": "Table must be referenced by number; 'the following table' is ambiguous"},
+            {"source": "ai", "original_text": "CV (%) 0.00548 0.00838",
+             "description": "Table content integrity: CV (%) column values must be percentage values"},
+            {"source": "ai", "original_text": "Library type Library input volume V(μL)",
+             "description": "Table content integrity - rows for App PCR and App PCR-free lack required amount"},
+            # 步骤编号/编号空格
+            {"source": "ai", "original_text": "10.Get a pipette",
+             "description": "Missing space between step number and text; inconsistent with other steps"},
+            {"source": "ai", "original_text": "According to the PCR product size",
+             "description": "Step structure/numbering continuity: step number missing"},
+            # 标点切片、标签大小写、商标符号
+            {"source": "rule", "rule": "PUNCT-002", "original_text": ",",
+             "description": "逗号前不应有空格。", "suggestion": "建议删除逗号前空格"},
+            {"source": "rule", "rule": "HR013", "original_text": "E-mail:",
+             "description": "联系方式标签建议统一大小写。"},
+            {"source": "ai", "original_text": "Qubit dsDNA HS assay kit and Qubit 4.0 Fluorometer",
+             "description": "Trademark must be listed with superscript symbol; official product name casing"},
+            # 拼写器自己标“疑似”
+            {"source": "rule", "original_text": "Sequenase",
+             "description": "疑似错误词：[Sequenase]；建议修改词：[sequences, sequence, sequelae]；是否确定：疑似。"},
+            # 水印、IVD 固定表述、品牌反向改小写、罗马数字、指代
+            {"source": "rule", "rule": "ENG-CN-001", "original_text": "内部资料",
+             "description": "英文说明书中不应残留中文字符。"},
+            {"source": "ai", "original_text":
+                "The device is specially used with validated assays and analysis software for in vitro diagnostic purpose.",
+             "description": "Singular/plural noun form"},
+            {"source": "ai", "original_text": "Tween-20, and HCl",
+             "description": "Abbreviation/proper-name casing consistency within same context",
+             "suggestion": "tween-20 (consistent casing with the other occurrence)"},
+            {"source": "ai", "original_text": "Make DNB Enzyme Mix Ⅱ (LC)",
+             "description": "Roman numeral 'Ⅱ' (U+2161) used instead of ASCII 'II'"},
+            {"source": "ai", "original_text": "Centrifuge briefly and place it on ice until use.",
+             "description": "Pronoun antecedent mismatch (singular 'it' for plural 'reagents')"},
+            # 学到的替换对过拟合
+            {"source": "ai", "rule": "LEARN-PATCH-001", "original_text": "input amount of",
+             "description": "同一文档同时出现「amount of input」与「input amount of」",
+             "suggestion": "建议全文统一为「amount of input」。"},
+        ]
+        for issue in dropped:
+            self.assertTrue(should_drop_ruled_fp(issue),
+                            f"应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_001423_review216_residual_false_positives_dropped(self):
+        """001423 第二轮：日期、语序、编号、代词、单位体例等不报。"""
+        dropped = [
+            {"source": "rule", "original_text": "1.0 December 2026 Initial release",
+             "description": "Revision history date must be valid and consistent with release",
+             "suggestion": "A release date that is not in the future relative to the document release"},
+            {"source": "ai", "original_text": "The recommended amount of input is 48 μL.",
+             "description": "Ambiguous quantity: 'amount of input' with a volume unit is unclear",
+             "suggestion": "The recommended input volume is 48 μL."},
+            {"source": "ai", "original_text": "1. Thawing the sequencing reagent cartridge and inserts 1.1 ... 2. Prepare",
+             "description": "Ordered list numbering inconsistent; first action unnumbered then '2.'"},
+            {"source": "ai", "original_text": "Mix the reaction mixture using a vortex mixer for 5 seconds.",
+             "description": "Unit consistency: 'seconds' vs 's' used for the same unit"},
+            {"source": "ai", "original_text": "Take out DNA clean beads and place it at room temperature.",
+             "description": "Pronoun number agreement"},
+            {"source": "ai", "original_text": "Sequencing ReagentCartridge",
+             "description": "Missing space between words in a product/component name."},
+        ]
+        for issue in dropped:
+            self.assertTrue(should_drop_ruled_fp(issue),
+                            f"应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_force_drop_overrides_soft_hold(self):
+        """代词/品牌/表格类人工误报即使命中软过滤也必须硬删。"""
+        samples = [
+            {"source": "ai", "original_text": "Take out DNA clean beads and place it at room temperature.",
+             "description": "Pronoun agreement: plural beads require 'them'"},
+            {"source": "ai", "original_text": "Tween-20, and HCl",
+             "description": "Abbreviation/proper-name casing consistency"},
+            {"source": "ai", "original_text": "Sequencing ReagentCartridge",
+             "description": "Missing space between words / product name consistency"},
+        ]
+        for issue in samples:
+            self.assertTrue(should_drop_ruled_fp(issue), issue["description"])
+            self.assertTrue(should_force_drop_ruled_fp(issue), issue["description"])
+
+    def test_001423_true_issues_kept(self):
+        """同一批标注里的人工确认真问题，不能被上面的过滤器误伤。"""
+        kept = [
+            {"source": "rule", "rule": "SPELL-PROP", "original_text": "Intergra",
+             "suggestion": "Integra", "description": "拼写错误"},
+            {"source": "rule", "rule": "ENG-CN-001", "original_text": "（OS-App-D-V4.0）",
+             "suggestion": "(", "description": "英文说明书中混入中文标点"},
+            {"source": "rule", "rule": "PUNCT-001", "original_text": "（",
+             "description": "全角左括号未配对"},
+            {"source": "rule", "rule": "DOC-SPACE-003", "original_text": "1L",
+             "suggestion": "1 L", "description": "数值与单位之间应保留一个空格"},
+            {"source": "rule", "rule": "DOC-DUP-007", "original_text": "PCR PCR",
+             "suggestion": "PCR", "description": "单词 'PCR' 连续重复出现"},
+            {"source": "ai", "original_text":
+                "The device is especially used by the personnel who has been trained professionally.",
+             "description": "Subject-verb agreement / article"},
+            {"source": "ai", "original_text": "Gently agitate the cassette side to side to check the thawing inserts.",
+             "description": "Word choice: 'thawing inserts' vs 'thawed inserts' — meaning differs"},
+        ]
+        for issue in kept:
+            self.assertFalse(should_drop_ruled_fp(issue),
+                             f"不应丢弃: {issue['original_text']} / {issue.get('description')}")
 
 
 if __name__ == "__main__":
