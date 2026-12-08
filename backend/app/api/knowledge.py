@@ -493,7 +493,19 @@ async def upload_file_to_folder(
         file_type=file_type,
         created_by=current_user.id
     )
-    
+
+    # 正文快照入库：runtime 知识目录文件级 ACL 可能拒绝读取，
+    # 审核依据统一取数层优先读 DB 正文，物理文件只作回退。
+    try:
+        from app.review_engine.knowledge_content import extract_text_from_bytes
+        snapshot = extract_text_from_bytes(content, file.filename or "")
+        if snapshot:
+            db_file.content = snapshot
+            db.commit()
+            db.refresh(db_file)
+    except Exception as exc:
+        print(f"[知识库] 正文快照抽取失败 {file.filename}: {exc}")
+
     db_file.folder = folder
     persist_memory_library_seed_if_needed(db_file)
 
@@ -744,6 +756,25 @@ async def update_file_content(
     new_size = os.path.getsize(file.file_path) if os.path.exists(file.file_path) else 0
     db.query(KnowledgeFile).filter(KnowledgeFile.id == file_id).update({"file_size": new_size})
     db.commit()
+
+    # 正文快照同步：编辑后审核依据要立刻反映新内容。
+    # 物理文件写入可能因 ACL 失败（写入可、读取不可），此时以请求内容为准。
+    try:
+        from app.review_engine.knowledge_content import extract_text_from_bytes
+        snapshot = ""
+        if ext == '.md':
+            snapshot = req.content
+        else:
+            try:
+                with open(file.file_path, 'rb') as raw_file:
+                    snapshot = extract_text_from_bytes(raw_file.read(), file.name or "")
+            except Exception:
+                snapshot = ""
+        if snapshot:
+            db.query(KnowledgeFile).filter(KnowledgeFile.id == file_id).update({"content": snapshot})
+            db.commit()
+    except Exception as exc:
+        print(f"[知识库] 正文快照同步失败 file_id={file_id}: {exc}")
 
     persist_memory_library_seed_if_needed(file)
     return {"message": "保存成功", "file_size": new_size}

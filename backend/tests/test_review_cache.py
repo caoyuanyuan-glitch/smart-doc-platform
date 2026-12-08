@@ -2633,6 +2633,73 @@ def test_run_manual_engineering_audit_detects_missing_space_before_units():
     assert any(issue["rule"] == "DOC-UNIT-001" and issue["original_text"] == "24VDC" for issue in issues)
 
 
+def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
+    issues = review_api._run_manual_engineering_audit(
+        "Add 1 μL~2 μL, then 3 μL ~4 μL; the valid form is 5 μL ~ 6 μL.",
+        file_type="pdf",
+    )
+
+    range_issues = [issue for issue in issues if issue["rule"] == "DOC-SPACE-007"]
+    originals = {issue["original_text"] for issue in range_issues}
+    assert "1 μL~2 μL" in originals
+    assert "3 μL ~4 μL" in originals
+    assert "5 μL ~ 6 μL" not in originals
+    suggestions = {issue["original_text"]: issue["suggestion"] for issue in range_issues}
+    assert suggestions["1 μL~2 μL"] == "1 μL ~ 2 μL"
+    assert suggestions["3 μL ~4 μL"] == "3 μL ~ 4 μL"
+
+
+def test_run_manual_engineering_audit_detects_undeclared_v_option_c_fragment():
+    issues = review_api._run_manual_engineering_audit(
+        "After executing the zarc -v command, the official version is available.\n",
+        file_type="pdf",
+    )
+
+    cli_issues = [issue for issue in issues if issue["rule"] == "DOC-CLI-001"]
+    assert any(issue["original_text"] == "c -v" for issue in cli_issues)
+    assert any("-v" in issue["suggestion"] for issue in cli_issues)
+
+
+def test_category_ratio_rows_counts_confirmed_and_hold():
+    issues = [
+        {'category': '标点符号', 'publish_state': 'confirmed'},
+        {'category': '标点符号', 'publish_state': 'hold'},
+        {'category': '术语一致性', 'publish_state': 'confirmed'},
+    ]
+
+    rows = review_api._build_category_ratio_rows(issues)
+    by_category = {row['category']: row for row in rows}
+
+    assert by_category['标点符号']['count'] == 2
+    assert by_category['标点符号']['confirmed'] == 1
+    assert by_category['标点符号']['hold'] == 1
+    assert by_category['标点符号']['percent'] == 66.7
+    html = review_api._build_category_ratio_html(rows, len(issues))
+    assert '问题分类比例（含 HOLD）' in html
+    assert '标点符号' in html
+
+
+def test_ai_evidence_soft_failure_is_held_not_dropped():
+    issues = [{
+        "source": "ai",
+        "rule": "AI-VISUAL",
+        "category": "版面",
+        "severity": "suggestion",
+        "original_text": "Figure 1",
+        "context": "Figure 1 shows the workflow.",
+        "suggestion": "",
+        "description": "",
+    }]
+
+    kept, dropped = review_api._filter_ai_evidence_keep_diagnostic(issues, "Figure 1 shows the workflow.")
+
+    assert len(kept) == 1
+    assert dropped == {}
+    assert kept[0]["publish_state"] == "hold"
+    assert kept[0]["hold_reason"] == "evidence:missing_suggestion_and_description"
+    assert kept[0]["needs_human_review"] is True
+
+
 def test_run_chinese_human_baseline_rules_detects_revision_table_column_layout():
     issues = review_api._run_chinese_human_baseline_rules(
         "修订记录 修订版本 发布日期 版本 2.0 1.0 2024-01-01 2023-01-01",
@@ -3399,7 +3466,7 @@ def test_detect_page_number_sequence_issues_is_language_neutral():
     assert issues[0]["category"] == "页码异常"
 
 
-def test_run_chinese_human_baseline_rules_detects_wrong_step_page_reference():
+def test_run_chinese_human_baseline_rules_does_not_report_chapter_step_page_reference():
     content = (
         "具体操作，参考第2页“加载DNB”步骤5。\n01\f"
         "加载DNB\n1. 打开加载仪的翻盖。\n02\f"
@@ -3407,9 +3474,8 @@ def test_run_chinese_human_baseline_rules_detects_wrong_step_page_reference():
     )
     issues = review_api._run_chinese_human_baseline_rules(content)
 
-    issue = next(item for item in issues if item["rule"] == "CYY-CN-REF-005")
-    assert "步骤5" in issue["original_text"]
-    assert "第 3 页" in issue["suggestion"]
+    # 用户裁定：第2页是章节起始页，不是步骤5的精确页；文本层无法稳定反推，不再上报。
+    assert not any(issue["rule"] == "CYY-CN-REF-005" for issue in issues)
 
 
 def test_run_chinese_human_baseline_rules_keeps_matching_step_page_reference():
@@ -3787,6 +3853,14 @@ def test_chinese_human_baseline_rules_cover_format_mixed_language_and_redundancy
     }.issubset(rules)
 
 
+def test_chinese_human_baseline_rules_skip_sample_ui_identifier():
+    issues = review_api._run_chinese_human_baseline_rules(
+        "【sample_dt】 采样日期\n【SampleID】 样本编号\n"
+    )
+
+    assert not any(issue["rule"] == "CYY-CN-MIXED-002" for issue in issues)
+
+
 def test_chinese_human_baseline_rules_cover_consistency_logic_and_product_cases():
     content = (
         "本文档详细介绍了单细胞 RNA 文库制备试剂盒套装。"
@@ -3802,8 +3876,6 @@ def test_chinese_human_baseline_rules_cover_consistency_logic_and_product_cases(
     rules = {issue["rule"] for issue in issues}
 
     assert {
-        "套装",
-        "示意图",
         "Catalog Number",
         "Cat. No.",
         "外周血单个核细胞",
@@ -3815,7 +3887,6 @@ def test_chinese_human_baseline_rules_cover_consistency_logic_and_product_cases(
         "RXN",
     }.issubset(originals)
     assert {
-        "CYY-CN-CONSIST-003",
         "CYY-CN-CONSIST-004",
         "CYY-CN-CONSIST-005",
         "CYY-CN-CONSIST-006",
@@ -3823,10 +3894,11 @@ def test_chinese_human_baseline_rules_cover_consistency_logic_and_product_cases(
         "CYY-CN-LOGIC-002",
         "CYY-CN-LOGIC-003",
         "CYY-CN-LOGIC-004",
-        "CYY-CN-PRODUCT-001",
         "CYY-CN-PRODUCT-002",
         "CYY-CN-PRODUCT-003",
     }.issubset(rules)
+    # 用户裁定：示意图与流程图是不同图类，试剂盒套装是正式产品名，均不再上报。
+    assert not any(issue["rule"] in {"CYY-CN-CONSIST-003", "CYY-CN-PRODUCT-001"} for issue in issues)
 
 
 def test_chinese_human_baseline_rules_cover_storage_login_and_power_unit_format_cases():
@@ -4709,3 +4781,10 @@ def test_run_manual_engineering_audit_skips_continuous_table_numbers():
     ])
     issues = review_api._run_manual_engineering_audit(content, file_type="pdf")
     assert not any(item["rule"] == "DOC-FIGTAB-001" for item in issues)
+
+
+def test_should_skip_rule_match_r025_single_lowercase_variable():
+    rule = SimpleNamespace(rule_no="R025")
+    for text in ("为a", "为b", "第i", "有m"):
+        match = next(re.finditer(re.escape(text), text))
+        assert review_api._should_skip_rule_match(rule, match, text, "cn", file_type="pdf") is True

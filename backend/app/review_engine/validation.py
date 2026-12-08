@@ -537,6 +537,82 @@ def ai_issue_is_visual_control_ambiguity(issue: dict[str, Any], original: str, s
     return True
 
 
+def ai_issue_is_objective_english_grammar_fix(issue: dict[str, Any], original: str, suggestion: str, description: str) -> bool:
+    """识别“客观语法错误”类英文问题，避免被低价值改写启发式误杀。
+
+    仅覆盖有明确语法判定标准、且人工基线反复命中的类型：
+    主谓一致、缺介词、冠词重复/冗余、动词形式、时态。
+    风格偏好（同义替换、语气、句式重排）不在此列。
+    """
+    if not original or not suggestion:
+        return False
+    blob = " ".join([
+        normalize_report_text(issue_value(issue, "rule", "")),
+        normalize_report_text(issue_value(issue, "category", "")),
+        description or "",
+        suggestion or "",
+    ]).casefold()
+    objective_patterns = (
+        r"subject[- ]verb agreement",
+        r"plural subject",
+        r"singular verb",
+        r"missing preposition",
+        r"preposition .{0,20}(?:missing|required)",
+        r"article (?:redundancy|repetition|duplicate)",
+        r"duplicate article",
+        r"verb form",
+        r"tense(?: inconsistency)?",
+        r"主谓一致",
+        r"缺少介词",
+        r"冠词(?:重复|冗余|多余)",
+        r"动词形式",
+        r"时态不一致",
+    )
+    return any(re.search(pattern, blob, re.IGNORECASE) for pattern in objective_patterns)
+
+
+def ai_issue_claim_contradicts_original(original: str, description: str, category: str) -> bool:
+    """用原文直接反驳问题描述，拦截“原文明明有空格却说缺空格”类误报。
+
+    PDF 文本层会把表格列、按钮、换行压平，AI 经常据此报告“缺空格/括号未配对”。
+    如果它给出的 original 片段本身已经满足其声称的格式，则该问题不成立。
+    """
+    if not original or not description:
+        return False
+    text = f"{category} {description}"
+    blob = normalize_report_text(text)
+    original_text = normalize_report_text(original)
+
+    unit = r"(?:μL|mL|uL|L|s|min|h|℃|°C|%|g|mg|ng|kg|fmol|pmol|nm|mm|cm|kb|Gb|MB|GB|V|A|W)"
+    number_unit_claim = re.search(r"数字与单位.{0,12}(?:缺(?:少)?|应保留|必须保留)\s*空格|数字与单位之间必须保留空格", blob)
+    if number_unit_claim and re.search(r"\d\s+" + unit, original_text):
+        return True
+
+    cjk_en_claim = re.search(r"(?:中文与英文|中英文|英文缩写与中文|中文与英文缩写).{0,12}(?:缺(?:少)?|应保留|必须保留)\s*空格", blob)
+    if cjk_en_claim:
+        if re.search(r"[\u4e00-\u9fff]\s+[A-Za-z]", original_text) or re.search(r"[A-Za-z]\s+[\u4e00-\u9fff]", original_text):
+            return True
+
+    cjk_space_claim = re.search(r"(?:中文文字间|中文文字之间).{0,12}(?:多余|不应有)\s*空格", blob)
+    if cjk_space_claim and not re.search(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]", original_text):
+        return True
+
+    bracket_pair_claim = re.search(r"(?:全角括号|括号).{0,12}(?:必须配对|未配对|缺少.{0,4}(?:右|左)?括号|补齐)", blob)
+    if bracket_pair_claim:
+        if original_text.count("（") == original_text.count("）") and original_text.count("(") == original_text.count(")"):
+            return True
+
+    bracket_space_claim = re.search(r"(?:全角括号|括号)内.{0,12}(?:多余|不应有)\s*空格", blob)
+    if bracket_space_claim and not re.search(r"\s+）", original_text) and not re.search(r"\s+\)", original_text):
+        return True
+
+    sentence_space_claim = re.search(r"(?:句末标点|标点符号)前.{0,12}(?:多余|不应有)\s*空格", blob)
+    if sentence_space_claim and not re.search(r"\s+[。！？.!?]", original_text):
+        return True
+
+    return False
+
+
 def validate_ai_issue_candidate(issue: dict[str, Any], content: str) -> ValidationResult:
     original = normalize_report_text(issue_value(issue, "original_text", ""))
     suggestion = normalize_report_text(issue_value(issue, "suggestion", ""))
@@ -568,6 +644,8 @@ def validate_ai_issue_candidate(issue: dict[str, Any], content: str) -> Validati
         return ValidationResult(False, "truncated_word_fragment")
     if original[-1:].isalpha() and end < len(content_norm) and content_norm[end:end + 1].isalpha():
         return ValidationResult(False, "truncated_word_fragment")
+    if ai_issue_claim_contradicts_original(original, description, issue_value(issue, "category", "")):
+        return ValidationResult(False, "claim_contradicts_original")
     if suggestion and not has_substantive_suggestion(original, suggestion):
         return ValidationResult(False, "noop_suggestion")
     if suggestion and ai_suggestion_violates_number_unit_spacing(original, suggestion):
@@ -576,7 +654,10 @@ def validate_ai_issue_candidate(issue: dict[str, Any], content: str) -> Validati
         return ValidationResult(False, "protected_meaning_changed")
     if original == "reagent" and suggestion == "reagents" and "equipment, reagent, and consumbles" in content_norm:
         return ValidationResult(False, "protected_meaning_changed")
-    if suggestion and ai_suggestion_is_aggressive_rewrite(original, suggestion):
+    objective_grammar_fix = ai_issue_is_objective_english_grammar_fix(
+        issue, original, suggestion, description
+    )
+    if suggestion and ai_suggestion_is_aggressive_rewrite(original, suggestion) and not objective_grammar_fix:
         return ValidationResult(False, "aggressive_rewrite")
     if suggestion and ai_suggestion_is_speculative_completion(original, suggestion):
         return ValidationResult(False, "speculative_completion")
@@ -586,7 +667,7 @@ def validate_ai_issue_candidate(issue: dict[str, Any], content: str) -> Validati
         return ValidationResult(False, "visual_control_ambiguity")
     if suggestion and ai_suggestion_is_low_value_cn_term_swap(original, suggestion):
         return ValidationResult(False, "low_value_cn_term_swap")
-    if suggestion and ai_suggestion_is_low_value_english_rewrite(original, suggestion):
+    if suggestion and ai_suggestion_is_low_value_english_rewrite(original, suggestion) and not objective_grammar_fix:
         return ValidationResult(False, "low_value_english_rewrite")
     return ValidationResult(True, "accepted")
 

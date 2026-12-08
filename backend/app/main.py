@@ -46,7 +46,14 @@ def _ensure_bootstrap_admin(db, username: str, password: str):
         db.refresh(admin_user)
         print(f"[startup] 已校正管理员引导账号: {username}")
 
-app = FastAPI(title="智能技术文档平台", version="1.0.0")
+app = FastAPI(
+    title="智能技术文档平台",
+    version="1.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    swagger_ui_oauth2_redirect_url=None,
+)
 
 app.add_middleware(
     CORSMiddleware,

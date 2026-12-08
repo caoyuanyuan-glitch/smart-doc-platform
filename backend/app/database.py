@@ -104,6 +104,20 @@ def _ensure_legacy_sqlite_columns():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE issues ADD COLUMN providers TEXT"))
 
+    issue_extra = {
+        'publish_state': "ALTER TABLE issues ADD COLUMN publish_state VARCHAR DEFAULT 'confirmed'",
+        'hold_reason': "ALTER TABLE issues ADD COLUMN hold_reason VARCHAR",
+        'page_number': "ALTER TABLE issues ADD COLUMN page_number INTEGER",
+        'anchor_text': "ALTER TABLE issues ADD COLUMN anchor_text TEXT",
+        'anchor_bbox': "ALTER TABLE issues ADD COLUMN anchor_bbox TEXT",
+        'section_path': "ALTER TABLE issues ADD COLUMN section_path VARCHAR",
+        'evidence_type': "ALTER TABLE issues ADD COLUMN evidence_type VARCHAR",
+    }
+    for column_name, stmt in issue_extra.items():
+        if issue_columns and column_name not in issue_columns:
+            with engine.begin() as conn:
+                conn.execute(text(stmt))
+
     try:
         compare_columns = {col['name'] for col in inspector.get_columns('compare_tasks')}
     except Exception:
@@ -148,6 +162,17 @@ def _ensure_legacy_sqlite_columns():
     if translation_doc_columns and 'batch_id' not in translation_doc_columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE translation_docs ADD COLUMN batch_id VARCHAR DEFAULT ''"))
+
+    # 知识文件正文快照：runtime 知识目录文件级 ACL 可能拒绝读取，
+    # 正文入库后审核模块不依赖物理文件即可取到依据。
+    try:
+        knowledge_file_columns = {col['name'] for col in inspector.get_columns('knowledge_files')}
+    except Exception:
+        knowledge_file_columns = set()
+
+    if knowledge_file_columns and 'content' not in knowledge_file_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE knowledge_files ADD COLUMN content TEXT"))
 
     if translation_doc_columns and 'source_word_count' not in translation_doc_columns:
         with engine.begin() as conn:

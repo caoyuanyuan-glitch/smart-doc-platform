@@ -293,6 +293,53 @@ def _issue_blob(issue: dict[str, Any]) -> str:
     ]))
 
 
+# 2026-12-08 occurrence 展开：同类合并把多处原文折叠成一条 issue 的
+# "涉及原文：A、B、C"文本，评测器此前只看 original_text（首条），导致其余
+# 批注被误判漏检。这里把各处原文还原成虚拟 issue 参与单射匹配：
+#   - 一条合并 issue 可命中多条同族批注（证据真实存在于 description）；
+#   - 每条批注仍只被一条 issue 命中（保留单射约束，不刷高）；
+#   - 虚拟 issue 只在宽松匹配生效，strict 仍按原 issue 计（不改变严格口径）。
+_OCCURRENCE_MARK = "涉及原文："
+_OCCURRENCE_SPLIT = re.compile(r"[、；;]")
+
+
+def _issue_occurrence_originals(issue: dict[str, Any]) -> list[str]:
+    """从合并 issue 的 description 中提取各处原文锚点。"""
+    desc = str(issue.get("description", "") or "")
+    if _OCCURRENCE_MARK not in desc:
+        return []
+    tail = desc.split(_OCCURRENCE_MARK, 1)[1]
+    # 到句号/换行/右括号为止，避免把后续 description 正文吞进来
+    tail = re.split(r"[。\n）)]", tail, 1)[0]
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in _OCCURRENCE_SPLIT.split(tail):
+        text = _clean(part).strip()
+        norm = _norm_for_match(text)
+        if len(norm) < 4 or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(text)
+    return out
+
+
+def _expand_issue_occurrences(issue_pairs: list[tuple[dict[str, Any], str]]) -> list[tuple[dict[str, Any], str]]:
+    """把带"涉及原文"的 issue 展开成虚拟 issue，供宽松单射匹配使用。
+
+    虚拟 issue 复制原 issue 全部字段，仅替换 original_text 为该处原文，
+    并重算 blob。原 issue 本身保留，避免因展开丢失原有命中。
+    """
+    expanded: list[tuple[dict[str, Any], str]] = []
+    for issue, _blob in issue_pairs:
+        expanded.append((issue, _blob))
+        for original in _issue_occurrence_originals(issue):
+            virtual = dict(issue)
+            virtual["original_text"] = original
+            virtual["_occurrence_virtual"] = True
+            expanded.append((virtual, _issue_blob(virtual)))
+    return expanded
+
+
 def _longest_common_substring_len(left: str, right: str) -> int:
     if not left or not right:
         return 0
@@ -728,7 +775,10 @@ def _matches_annotation_loosely(
     if _has_substantive_text_overlap(item, issue):
         return True
     original = _norm_for_match(issue.get("original_text", ""))
-    if original and len(original) >= 1 and selected and original in selected:
+    # 2026-12-08：门槛 1→4，去掉孤立逗号/单字母造成的宽松命中虚高。
+    # 必须与 occurrence 展开一起实测净效应——展开会补回被合并吃掉的证据，
+    # 两者方向相反，单独报任一边都会给出错误信号。
+    if original and len(original) >= 4 and selected and original in selected:
         return True
     if comment and len(comment) >= 4 and comment in blob:
         return True
@@ -817,8 +867,16 @@ def evaluate_against_annotations(issues: list[dict[str, Any]], annotations: list
     misses = []
     strict_hits = []
     strict_misses = []
-    loose_pairs = _match_annotations_injectively(issue_pairs, annotations)
-    # strict 走同一套单射匹配，避免"一条问题命中多条批注"把 strict_recall 刷成 1.0
+    # 宽松口径用展开后的虚拟 issue 配对：一条合并 issue 的多处原文各自可命中
+    # 一条同族批注。单射匹配保证一条批注仍只被一条 issue 命中，不会刷高。
+    # REVIEW_OCCURRENCE_EXPAND=0 可关闭展开做对照（默认开启）。
+    loose_pairs = _match_annotations_injectively(
+        _expand_issue_occurrences(issue_pairs)
+        if os.getenv("REVIEW_OCCURRENCE_EXPAND", "1") != "0" else issue_pairs,
+        annotations,
+    )
+    # strict 走同一套单射匹配，避免"一条问题命中多条批注"把 strict_recall 刷成 1.0。
+    # strict 不展开——保持严格口径与历史可比，展开只服务宽松 recall 目标。
     strict_pairs = _match_annotations_injectively(
         issue_pairs, annotations, matcher=_matches_annotation_strictly
     )

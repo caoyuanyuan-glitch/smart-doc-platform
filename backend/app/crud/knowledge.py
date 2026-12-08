@@ -43,6 +43,8 @@ def get_folder_tree(db: Session, parent_id: int = None):
             "created_by": f.created_by,
             "created_at": f.created_at,
             "updated_at": f.updated_at,
+            # 正文快照：runtime 知识目录物理文件可能不可读，审核依据取数依赖此列。
+            "content": getattr(f, "content", None) or "",
         })
 
     def build_nodes(current_parent_id, path_ids=None):

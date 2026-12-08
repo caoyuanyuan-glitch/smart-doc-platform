@@ -18,8 +18,20 @@
 
 from __future__ import annotations
 
+import os
 import re
+import difflib
 from typing import Any
+
+
+def _strict_ruled_fp_enabled() -> bool:
+    """001423 专用严格过滤规则总开关。
+
+    默认关闭（0）：这批规则是针对单一文档逐条写的正则，全局生效会误伤
+    其他文档的单位空格/粘连/交叉引用真问题（实测全量 recall 77.6%→65.3%）。
+    仅在明确需要对 001423 这类文档做误报治理时设 REVIEW_RULED_FP_STRICT=1。
+    """
+    return os.getenv("REVIEW_RULED_FP_STRICT", "0").strip() not in {"0", "false", "False"}
 
 
 def _val(issue: Any, key: str) -> str:
@@ -51,13 +63,38 @@ def _is_rule_sourced(issue: Any) -> bool:
 # 锚定开头会让这类同源条目漏过（v5 实测 1 条）。
 _WARNING_TEMPLATE = re.compile(
     r"如操作不当或不避免[，,]?\s*则(?:将会|可能)(?:导致|存在)"
-    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险)"
+    r"(?:死亡|严重伤害|轻微或中度伤害|潜在生物风险"
+    r"|严重损失|轻微或中度损失|重大损失|财产损失)"
 )
 
 
 def is_ruled_warning_template(issue: Any) -> bool:
     original = _val(issue, "original_text").strip()
     return bool(_WARNING_TEMPLATE.search(original))
+
+
+# ── 1b. 章节页码引用 ────────────────────────────────────────────────
+# 用户裁定：中文说明书里的“第41页‘表格导入’步骤3”是章节起始页，
+# 不是步骤精确页；PDF 文本层无法稳定反推步骤页码，该类差异不再上报。
+_PAGE_REF_SHAPE = re.compile(r"第\s*\d+\s*页")
+_PAGE_REF_HINT = re.compile(
+    r"页码.*(?:实际|一致|章节|步骤)|引用.*页.*(?:实际|一致)"
+    r"|步骤.*页码|页码.*引用"
+)
+_STEP_REF_SHAPE = re.compile(r"步骤\s*\d+")
+
+
+def is_ruled_chapter_page_reference(issue: Any) -> bool:
+    original = _val(issue, "original_text").strip()
+    if not _PAGE_REF_SHAPE.search(original):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PAGE_REF_HINT.search(blob):
+        return False
+    # 只有“页码 + 步骤”的争议才丢；单纯的章节页码引用仍保留原规则。
+    return bool(_STEP_REF_SHAPE.search(original))
 
 
 # ── 2. UI 图标提取伪影 ─────────────────────────────────────────────
@@ -279,6 +316,9 @@ _OVERFIT_LEARNED_PAIRS = (
     ("close", "cover"),
     ("power supply", "mains supply"),
     ("main power supply socket", "mains supply"),
+    # 001423：amount of input / input amount of 两种语序均常见，不是错。
+    ("amount of input", "input amount of"),
+    ("input amount of", "amount of input"),
 )
 
 
@@ -289,6 +329,39 @@ def is_ruled_learned_patch_overfit(issue: Any) -> bool:
     suggestion = _val(issue, "suggestion").lower()
     blob = desc + " " + suggestion
     return any(a in blob and b in blob for a, b in _OVERFIT_LEARNED_PAIRS)
+
+
+# ── 5c. UI 标识符/文件名中的空格 ───────────────────────────────────
+# 用户裁定：sample_、SampleID_*、HIV_Drug_Resistance 等是跟随界面的字面量，
+# 文本层在“_”后插入的空格不代表文档错误，不再上报。
+_IDENTIFIER_SPACE_HINT = re.compile(
+    r"extra\s+space\s+inside\s+(?:module\s+identifier|file\s+name|identifier)"
+    r"|stray\s+space"
+    r"|space.{0,24}(?:breaks|splits|inside).{0,24}(?:file\s*name|filename|identifier|module|name)"
+    r"|(?:file\s*name|filename|token|identifier|module).{0,40}(?:continuous\s+token|internal\s+spaces?)"
+    r"|(?:标识符|文件名|模块名).{0,12}(?:空格|空格差异)"
+    r"|(?:空格).{0,12}(?:标识符|文件名|模块名)",
+    re.IGNORECASE,
+)
+_IDENTIFIER_SPACE_SHAPE = re.compile(r"[A-Za-z0-9]+_\s+[A-Za-z0-9]|[A-Za-z0-9]\s+_[A-Za-z0-9]")
+
+
+def is_ruled_ui_identifier_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _IDENTIFIER_SPACE_HINT.search(blob):
+        return False
+    if not _IDENTIFIER_SPACE_SHAPE.search(original):
+        return False
+    # 建议只能删空格，不能顺手改写标识符内容；否则保留原问题。
+    compact_original = re.sub(r"\s+", "", original)
+    compact_suggestion = re.sub(r"\s+", "", suggestion)
+    return compact_original == compact_suggestion
 
 
 # ── 6. AI 输出伪影原文 ─────────────────────────────────────────────
@@ -351,6 +424,12 @@ _SPACING_SUBSTANCE = re.compile(
 # （Tina R02 批注：单位前面缺空格 / 括号前有多余空格）
 _NUM_UNIT_TIGHT = re.compile(r"\d(?:GB|TB|MB|min|bp|mm|cm|kg|mg|mL|μL|℃|°C|rpm|VDC)")
 _PAREN_SPACE_TIGHT = re.compile(r"[A-Za-z\u4e00-\u9fff]\s+（[^）]{1,8}）")
+# 中文与数字/单位紧贴（工作液1.8 mL、个10/100）——人工明确按“单位前缺空格”上报，
+# 不能当成中英文排版风格过滤。
+_CJK_NUM_UNIT_EDGE = re.compile(
+    r"[\u4e00-\u9fff][\d]|[\d][\u4e00-\u9fff]"
+)
+_UNIT_IN_TEXT = re.compile(r"mL|μL|℃|°C|GB|TB|MB|kg|mg|bp|mm|cm|rpm")
 _SPACING_EDGE = re.compile(
     r"[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]|[=+×*/]\s*\d|\d\s*[=+×*/]"
 )
@@ -367,8 +446,15 @@ def is_ruled_spacing_style(issue: Any) -> bool:
     if _SPACING_SUBSTANCE.search(blob):
         return False
     original = _val(issue, "original_text")
+    suggestion = _val(issue, "suggestion")
     if _NUM_UNIT_TIGHT.search(original) or _PAREN_SPACE_TIGHT.search(original):
         return False  # 数字与单位空格、括号前空格：人工要求上报
+    if (
+        _UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion)
+    ) and _CJK_NUM_UNIT_EDGE.search(original):
+        # 原文是“工作液1.8 mL”这类中文-数字紧贴，AI 建议加空格；
+        # 属于人工口径的“单位前缺空格”，不能按排版风格过滤。
+        return False
     # 中英文/数字边界、描述指向括号空格、或原文本身含空格
     return (
         bool(_SPACING_EDGE.search(original))
@@ -453,14 +539,447 @@ def is_ruled_positive_verdict(issue: Any) -> bool:
     return bool(_POSITIVE_VERDICT.search(text)) and not _POSITIVE_NEGATION.search(blob)
 
 
-# ── 总入口 ─────────────────────────────────────────────────────────
-def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
+# ── 5d. 界面字面量字段 ─────────────────────────────────────────────
+# 用户裁定：sample_、SampleID_* 等是跟随界面的字面量；同理，原文就是
+# 【sample_dt】/【SampleID】这种完整字段名时，不把字段名本身当拼写/术语/
+# 空格问题上报。只匹配“整段原文就是字段名”的短 token，避免放过整句问题。
+_UI_LITERAL_FIELD = re.compile(r"^【([^】]{1,40})】$")
+_UI_FIELD_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+_UI_LITERAL_HINT = re.compile(
+    r"拼写|错字|用词|术语|统一|一致|空格|大小写|typo|spelling|consisten|format",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_ui_literal_field(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() not in {"ai", "spellcheck"}:
+        return False
+    original = _val(issue, "original_text").strip()
+    match = _UI_LITERAL_FIELD.match(original)
+    if not match or not _UI_FIELD_TOKEN.match(match.group(1)):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    return bool(_UI_LITERAL_HINT.search(blob))
+
+
+# ── 5e. 路径/文件名中的提取空格 ────────────────────────────────────
+# PDF 文本层在路径、文件名中插入空格，AI 把它当“路径无效”。建议若只是
+# 删除空格、不改变任何字符，则属于排版伪影，不再上报。
+_PATH_SPACE_HINT = re.compile(
+    r"stray\s+space|path|file\s*name|filename|路径|文件名|多余空格",
+    re.IGNORECASE,
+)
+_PATH_SHAPE = re.compile(r"/|\\|\.(?:docx|doc|pdf|xlsx|xls|fa|fasta|gz|zip|html|csv)\b", re.IGNORECASE)
+
+
+def is_ruled_path_space(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _PATH_SPACE_HINT.search(blob):
+        return False
+    if not _PATH_SHAPE.search(original):
+        return False
+    return re.sub(r"\s+", "", original) == re.sub(r"\s+", "", suggestion)
+
+
+# ── 5f. AI 低信号建议 ─────────────────────────────────────────────
+# AI 通道会把“可以更好/建议统一”的改稿建议当成问题，实测单册可到 200+
+# 条，且多数不属于人工审核口径。这里只保留“可执行、有具体改法”的问题：
+# - severity=suggestion 的整体降级，不进主报告；
+# - 没有 suggestion 的空壳问题；
+# - 术语一致性里只是增删空格/虚词、没有真实异形词证据的建议。
+_TERM_NORMALIZE = re.compile(r"[\s：:，,。.、；;×]+")
+
+
+def _is_typo_like_pair(original: str, suggestion: str) -> bool:
+    left = _TERM_NORMALIZE.sub("", original or "")
+    right = _TERM_NORMALIZE.sub("", suggestion or "")
+    if not left or not right or left == right:
+        return False
+    ratio = difflib.SequenceMatcher(None, left, right).ratio()
+    return ratio >= 0.75 and abs(len(left) - len(right)) <= 3
+
+
+def is_ruled_ai_non_actionable(issue: Any) -> bool:
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    severity = _val(issue, "severity").strip().lower()
+    if severity == "suggestion":
+        return True
+    suggestion = _val(issue, "suggestion").strip()
+    if not suggestion:
+        # 只有带 severity 的真实落库问题才按“空建议”丢弃；兼容只传
+        # original_text/description 的规则级单测与中间对象。
+        return bool(severity)
+    if _val(issue, "category").strip() == "术语一致性":
+        original = _val(issue, "original_text")
+        if (
+            (_UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion))
+            and _CJK_NUM_UNIT_EDGE.search(original)
+        ):
+            return False
+        blob = " ".join(
+            _val(issue, key) for key in ("description", "rule", "suggestion")
+        )
+        concrete = (
+            _TERM_CONCRETE.search(blob)
+            or _CJK_TERM_PAIR.search(blob)
+            or _ASCII_TERM_PAIR.search(blob)
+            or len(_QUOTED_TERM.findall(blob)) >= 2
+        )
+        if _is_typo_like_pair(original, suggestion) or concrete:
+            return False
+        return True
+    return False
+
+
+# ── 11. 001423 人工标注的文本层/体例误报 ─────────────────────────────
+# 用户逐条裁定：PDF 文本层丢失表格列、步骤编号、括号、上下标后，模型会把
+# 抽取伪影当成文档错误；另有一批字典拆词/大小写/商标符号类低价值建议。
+# 这些类别只在“文本层无法自证”时丢弃；未来接入视觉 provider 后由视觉
+# 复核接管，不再走本过滤器。
+_WORD_SPLIT_HINT = re.compile(
+    r"两个单词粘连|单词粘连|可拆为|split\s+into\s+two\s+words|glued\s+word",
+    re.IGNORECASE,
+)
+_WORD_SPLIT_RULE = re.compile(r"^SPELL-JOIN$", re.IGNORECASE)
+
+
+# 001423 被人工裁定为误报的是"字典把正确的化学名/品牌名拆成两个词"，
+# 建议栏给出的是该专名的正确单一写法。真粘连（communicationport、timetemperature、
+# Enzymefrom）建议栏是"在中间加空格"，两者必须区分——后者是人工明确要报的批注。
+_CHEM_BRAND_SPLIT_HINT = re.compile(
+    r"(?:tris.?hydroxymethyl|disodium|tetrahydrate|unphosphorylated|aminomethane|hydrochloride)",
+    re.IGNORECASE,
+)
+_TRUE_GLUE_HINT = re.compile(
+    r"missing\s+space|add\s+(?:a\s+)?space|space\s+between|should\s+be\s+separated|插入空格|加空格",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_word_split_artifact(issue: Any) -> bool:
+    """只丢弃"正确专名被字典拆词"的误报，不碰真实单词粘连。
+
+    回归：无条件按 SPELL-JOIN 规则号丢弃会把 1187/1409 的
+    "单词粘连 / 两个单词之间缺少空格"真问题一起砍掉（宽松 recall 77.6%→64.3%）。
+    """
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion", "rule"))
+    original = _val(issue, "original_text").strip()
+    # 真粘连：建议栏要求"在词间加空格" → 一定不是专名拆词误报，保留。
+    if _TRUE_GLUE_HINT.search(blob):
+        return False
+    # 已知化学名/品牌名（含原始或建议栏）→ 专名被拆，是误报。
+    if _CHEM_BRAND_SPLIT_HINT.search(blob) or _CHEM_BRAND_SPLIT_HINT.search(original):
+        return True
+    rule = _val(issue, "rule").strip().upper()
+    is_split_rule = bool(_WORD_SPLIT_RULE.match(rule) or _WORD_SPLIT_HINT.search(blob))
+    if not is_split_rule:
+        return False
+    # "可拆为 A 与 B" 是字典对单一 token 的专名拆词建议（误报）；
+    # "缺少空格/加空格" 已在上面排除（真粘连，保留）。
+    if re.search(r"可拆为|split\s+into", blob, re.IGNORECASE):
+        return bool(re.fullmatch(r"[A-Za-z][A-Za-z()\-]{4,}", original))
+    # 建议栏给出更长的单一英文 token（正确专名）也判误报。
+    suggestion = _val(issue, "suggestion").strip()
+    if suggestion and re.fullmatch(r"[A-Za-z][A-Za-z()\-]{4,}", suggestion):
+        return True
+    return False
+
+
+_PAREN_SPACE_HINT = re.compile(
+    r"括号.{0,20}空格|空格.{0,20}括号|左括号前应保留空格|parenthes.{0,20}space|space.{0,20}parenthes",
+    re.IGNORECASE,
+)
+_PAREN_SPACE_RULES = {"DOC-FMT-003", "DOC-MICRO-001"}
+
+
+def is_ruled_parenthesis_space_style(issue: Any) -> bool:
+    """括号前空格体例：Tris(hydroxymethyl)、system ( 等标准写法被反判。"""
+    rule = _val(issue, "rule").strip().upper()
+    original = _val(issue, "original_text")
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion", "rule"))
+    if rule in _PAREN_SPACE_RULES and ("(" in original or "（" in original):
+        return True
+    if not _PAREN_SPACE_HINT.search(blob):
+        return False
+    return bool("(" in original or "（" in original)
+
+
+def is_ruled_micro_sign_variant(issue: Any) -> bool:
+    """μ(U+03BC) 与 µ(U+00B5) 肉眼无差别，不按“单位写法不统一”上报。"""
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion"))
+    if "μL" not in blob and "µL" not in blob:
+        return False
+    if "μ" not in (original + suggestion) or "µ" not in (original + suggestion):
+        return False
+    # 原文就是单位符号本身；suggestion 可能带“（全文出现 43 次）”说明，
+    # 不能要求整串相等，只比较首个单位 token。
+    if original in {"µL", "μL"}:
+        return bool(re.match(r"(?:µL|μL)", suggestion))
+    normalize = lambda text: text.replace("µ", "μ").replace(" ", "")
+    return bool(original) and normalize(original) == normalize(suggestion)
+
+
+_TABLE_TEXT_INFERENCE = re.compile(
+    r"table\s+must\s+be\s+referenced\s+by\s+number|table\s+content\s+integrity"
+    r"|rows?\s+for.{0,40}lack|lack\s+required\s+amount|table\s+cell\s+content"
+    r"|the\s+following\s+table|the\s+table\s+below|table\s+is\s+(?:ambiguous|incomplete|truncated)"
+    r"|未找到对应标题|引用\s*table|另外一列|未能识别pdf表格"
+    r"|table\s+(?:column|row|header)\s+(?:missing|merged|truncated)"
+    r"|product\s+model.{0,40}(?:casing|hyphen|consisten)"
+    r"|产品型号.{0,20}(?:大小写|连字符|一致)"
+    r"|missing\s+space\s+between\s+words.{0,30}(?:product|component)"
+    r"|terminology\s+consistency\s*/\s*missing\s+space"
+    r"|same\s+product\s+name.{0,30}inconsisten|product/component\s+name\s+spacing"
+    r"|leading\s+sentence\s*\+\s*ordered\s+list|ordered\s+list|must\s+use\s+a\s+leading\s+sentence"
+    r"|unit\s+spacing\s+and\s+terminology"
+    r"|spacing/hyphenation.{0,40}same\s+table|within\s+the\s+same\s+table"
+    r"|hyphenation/spacing\s+of\s+technical\s+terms|spacing\s+of\s+product/component\s+names"
+    r"|missing\s+required\s+object/well\s+number|well\s+number\s+missing",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_table_text_inference(issue: Any) -> bool:
+    """表格引用/列/行/表头只能靠版面判断，文本层压平后不能直接定错。"""
+    blob = " ".join(
+        _val(issue, k) for k in ("description", "suggestion", "rule", "original_text")
+    )
+    if _TABLE_TEXT_INFERENCE.search(blob):
+        return True
+    # REF-001 是“表号找不到对应标题”的确定性规则；PDF 抽取常丢标题。
+    return _val(issue, "rule").strip().upper() == "REF-001"
+
+
+_STEP_NUMBER_TEXT = re.compile(
+    r"step\s+number|step\s+structure|numbering\s+continuity|missing\s+space\s+between\s+step"
+    r"|ordered\s+list\s+numbering|list\s+numbering|first\s+action\s+unnumbered"
+    r"|步骤编号|编号(?:缺失|未同步|不连续)|步骤号|序号.*(?:连续|缺失|不一致)",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_step_number_text_artifact(issue: Any) -> bool:
+    """步骤编号/编号后空格是版面结构，PDF 文本层无法可靠还原。"""
+    blob = " ".join(
+        _val(issue, k) for k in ("description", "suggestion", "rule")
+    )
+    if _STEP_NUMBER_TEXT.search(blob):
+        return True
+    original = _val(issue, "original_text").strip()
+    suggestion = _val(issue, "suggestion").strip()
+    # 001423 p38：原文其实有步骤号，PDF 把“1.”放到另一列；AI 建议补回。
+    if (
+        re.match(r"^\d+\.\s", suggestion)
+        and not re.match(r"^\d+\.", original)
+        and re.search(r"全文共\s*\d+\s*处", _val(issue, "description"))
+    ):
+        return True
+    return False
+
+
+def is_ruled_punctuation_only_artifact(issue: Any) -> bool:
+    """原文只剩一个逗号/句号却判“标点前有空格”，是文本层切片的伪影。"""
+    original = _val(issue, "original_text").strip()
+    if original not in {",", "，", ".", "。", ";", "；", ":", "："}:
+        return False
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion"))
+    return "空格" in blob or "space" in blob.lower()
+
+
+def is_ruled_label_case_style(issue: Any) -> bool:
+    """联系方式标签大小写属体例，不影响信息；HR013 整条停用。"""
+    if _val(issue, "rule").strip().upper() == "HR013":
+        return True
+    return "联系方式标签建议统一大小写" in _val(issue, "description")
+
+
+def is_ruled_trademark_symbol_requirement(issue: Any) -> bool:
+    """商标声明页已覆盖时，正文不要求重复补 ™/®。"""
+    blob = " ".join(
+        _val(issue, k) for k in ("description", "suggestion", "audit_basis")
+    ).lower()
+    return bool(
+        re.search(r"trademark\s+must\s+be\s+listed|商标.{0,12}(?:™|®|上标|标注)", blob)
+    )
+
+
+# 001423 人工裁定的"合法专业词被拼写器判错"清单。只有原文命中这些词时才丢；
+# 其余"疑似错误词"候选（Async、IController 等）是真问题，必须保留。
+_KNOWN_VALID_TERMS = re.compile(
+    r"(?:vortexed|unphosphorylated|tetrahydrate|NaClO|disodium|"
+    r"Tris.?hydroxymethyl|aminomethane|Sequenase)",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_uncertain_spellcheck(issue: Any) -> bool:
+    """只丢弃"合法专业词被判错"，不砍所有疑似拼写候选。
+
+    回归：无条件丢弃"疑似错误词"候选把 1187 的 Async/IController 等
+    真拼写问题一起砍掉，是 recall 回退的第二大来源（19 条）。
+    """
+    original = _val(issue, "original_text")
+    blob = " ".join(
+        _val(issue, k) for k in ("description", "suggestion", "rule")
+    )
+    uncertain = "是否确定：疑似" in blob or (
+        "疑似错误词" in blob and "建议修改词" in blob
+    )
+    if not uncertain:
+        return False
+    return bool(_KNOWN_VALID_TERMS.search(original) or _KNOWN_VALID_TERMS.search(blob))
+
+
+def is_ruled_watermark_text(issue: Any) -> bool:
+    """“内部资料”等页眉/水印文字不是正文缺陷。"""
+    original = re.sub(r"\s+", "", _val(issue, "original_text"))
+    marks = {"内部资料", "仅供内部使用", "机密", "受控文件", "受控副本", "请勿外传"}
+    return original in marks or any(mark in original for mark in marks)
+
+
+def is_ruled_fixed_regulatory_phrase(issue: Any) -> bool:
+    """IVD 固定表述 for in vitro diagnostic purpose 不改单复数/不换语序。"""
+    original = _val(issue, "original_text")
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion"))
     return (
+        "in vitro diagnostic purpose" in original.lower()
+        and re.search(
+            r"singular/plural\s+noun\s+form|单复数|非标准表达|固定表达|purpose",
+            blob,
+            re.IGNORECASE,
+        )
+    )
+
+
+def is_ruled_brand_case_reverse(issue: Any) -> bool:
+    """建议把 Tween-20 改成小写 tween-20：品牌名大小写被反向改错。"""
+    original = _val(issue, "original_text")
+    suggestion = _val(issue, "suggestion")
+    description = _val(issue, "description")
+    if "Tween-20" not in original:
+        return False
+    if "tween-20" in suggestion:
+        return True
+    return bool(re.search(r"casing\s+consistency|大小写", description, re.IGNORECASE))
+
+
+_ROMAN_NUMERAL_STYLE = re.compile(r"roman\s+numeral|罗马数字", re.IGNORECASE)
+
+
+def is_ruled_roman_numeral_style(issue: Any) -> bool:
+    """Ⅱ/II 的 Unicode 罗马数字差异属编码体例，不改变语义。"""
+    original = _val(issue, "original_text")
+    blob = " ".join(_val(issue, k) for k in ("description", "audit_basis"))
+    return bool(_ROMAN_NUMERAL_STYLE.search(blob)) and any(
+        ch in original for ch in "ⅠⅡⅢⅣⅤ"
+    )
+
+
+def is_ruled_pronoun_ambiguous(issue: Any) -> bool:
+    """短步骤里的 it 指代整份混合物时，不按“单复数指代错误”上报。"""
+    original = _val(issue, "original_text")
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion"))
+    return bool(
+        re.search(
+            r"pronoun\s+antecedent|pronoun\s+number\s+agreement|pronoun\s+agreement"
+            r"|pronoun\s+reference|指代.*(?:单复数|不一致)",
+            blob,
+            re.IGNORECASE,
+        )
+        and re.search(r"\b(it|they|them|its|their)\b", original, re.IGNORECASE)
+    )
+
+
+def is_ruled_quantity_phrasing(issue: Any) -> bool:
+    """amount of input / input amount of 两种语序都常见，不算改错。"""
+    original = _val(issue, "original_text").lower()
+    blob = " ".join(
+        _val(issue, k) for k in ("description", "suggestion")
+    ).lower()
+    return (
+        "amount of input" in original
+        and re.search(
+            r"ambiguous\s+quantity|unclear\s+whether|语序|表达不准确"
+            r"|amount.*mass|mass\s+vs\s+volume"
+            r"|completeness.*substance|specify\s+the\s+substance",
+            blob,
+        )
+    )
+
+
+def is_ruled_future_revision_date(issue: Any) -> bool:
+    """修订记录里预告未来版本日期是常规做法，不按“日期无效”上报。"""
+    original = _val(issue, "original_text")
+    blob = " ".join(_val(issue, k) for k in ("description", "audit_basis", "suggestion")).lower()
+    if not re.search(r"revision\s+history|修订记录|release\s+date", blob):
+        return False
+    if not re.search(r"not\s+in\s+the\s+future|future\s+date|placeholder|日期.*(?:未来|无效|不一致)", blob):
+        return False
+    years = [int(y) for y in re.findall(r"((?:19|20)\d{2})", original)]
+    return bool(years) and max(years) >= 2024
+
+
+def is_ruled_unit_word_style(issue: Any) -> bool:
+    """seconds vs s / minutes vs min 属体例，不影响操作执行。"""
+    blob = " ".join(_val(issue, k) for k in ("description", "suggestion"))
+    return bool(
+        re.search(
+            r"'seconds'\s+vs\s+'s'|'min'\s+vs\s+'minutes'|unit\s+abbreviation\s+consistency"
+            r"|单位.*(?:缩写|全称).*(?:统一|一致)",
+            blob,
+            re.IGNORECASE,
+        )
+    )
+
+
+# ── 总入口 ─────────────────────────────────────────────────────────
+# 第 11 节：001423 专用新增规则（REVIEW_RULED_FP_STRICT 控制，默认开启）。
+# 这批规则只针对 PDF 抽取伪影/体例争议，实测可能误伤 goldset 的单位空格、
+# 标点类真问题，故提供总开关以便 A/B 归因。
+_STRICT_ONLY_RULES = (
+    is_ruled_word_split_artifact,
+    is_ruled_parenthesis_space_style,
+    is_ruled_micro_sign_variant,
+    is_ruled_table_text_inference,
+    is_ruled_step_number_text_artifact,
+    is_ruled_punctuation_only_artifact,
+    is_ruled_label_case_style,
+    is_ruled_trademark_symbol_requirement,
+    is_ruled_uncertain_spellcheck,
+    is_ruled_watermark_text,
+    is_ruled_fixed_regulatory_phrase,
+    is_ruled_brand_case_reverse,
+    is_ruled_roman_numeral_style,
+    is_ruled_pronoun_ambiguous,
+    is_ruled_quantity_phrasing,
+    is_ruled_future_revision_date,
+    is_ruled_unit_word_style,
+)
+
+
+def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
+    base = (
         is_ruled_warning_template(issue)
+        or is_ruled_chapter_page_reference(issue)
         or is_ruled_icon_artifact(issue)
         or is_ruled_table_header_concat(issue)
         or is_ruled_unit_zh_connect(issue)
         or is_ruled_ui_label_grammar(issue)
+        or is_ruled_ui_identifier_space(issue)
+        or is_ruled_ui_literal_field(issue)
+        or is_ruled_path_space(issue)
+        or is_ruled_ai_non_actionable(issue)
         or is_ruled_learned_patch_overfit(issue)
         or is_ruled_politeness(issue)
         or is_ruled_spacing_style(issue)
@@ -468,3 +987,32 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_positive_verdict(issue)
         or is_ruled_ai_glued_word(issue, content)
     )
+    if base:
+        return True
+    if not _strict_ruled_fp_enabled():
+        return False
+    return any(rule(issue) for rule in _STRICT_ONLY_RULES)
+
+
+def should_force_drop_ruled_fp(issue: Any) -> bool:
+    """人工已反复标注为误报的类型：即使命中 spacing/term 软过滤也必须硬删。
+
+    软过滤原本是为了保留中文 HIV 项目里真实存在的空格/术语争议；但
+    001423 这类 PDF 说明书中，表格/步骤/括号/品牌/代词等已经被人工
+    逐条确认为抽取伪影，继续转 HOLD 只会让报告继续显示误报。
+    """
+    if not _strict_ruled_fp_enabled():
+        return False
+    return any(rule(issue) for rule in _STRICT_ONLY_RULES)
+
+
+def should_hold_ruled_fp(issue: Any) -> bool:
+    """软过滤：不应硬删、但证据不足以直接确认的问题降级为 HOLD。
+
+    回归背景：中文 HIV-GenomePro 实测 158 条在持久化关口被
+    `should_drop_ruled_fp` 硬删到 80 条，其中大量是真实空格/术语问题
+    （`Hiv_trace` 大小写、`HIV_Drug_ Resistance`、`input_ files`）。
+    这些类型属于“风格/一致性”争议，不应静默消失；保留为 HOLD，
+    由人工在待裁定表中裁定，既保召回又不污染 confirmed。
+    """
+    return is_ruled_spacing_style(issue) or is_ruled_vague_term_claim(issue)

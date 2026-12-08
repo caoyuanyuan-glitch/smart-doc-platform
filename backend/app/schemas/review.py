@@ -62,6 +62,14 @@ class IssueCreate(BaseModel):
     position: str = "{}"
     status: str = "pending"
     providers: Optional[str] = None  # JSON array string: '["qwen","deepseek"]'
+    # HOLD 一等状态：AI/规则疑点不再被硬删，统一进入待裁定池。
+    publish_state: str = "confirmed"
+    hold_reason: str = ""
+    page_number: Optional[int] = None
+    anchor_text: str = ""
+    anchor_bbox: str = ""
+    section_path: str = ""
+    evidence_type: str = ""
 
 class Issue(BaseModel):
     id: int
@@ -80,6 +88,13 @@ class Issue(BaseModel):
     status: str
     position: str
     providers: Optional[str] = None  # JSON array: ["qwen","deepseek"]
+    publish_state: str = "confirmed"
+    hold_reason: Optional[str] = None
+    page_number: Optional[int] = None
+    anchor_text: Optional[str] = None
+    anchor_bbox: Optional[str] = None
+    section_path: Optional[str] = None
+    evidence_type: Optional[str] = None
 
     class Config:
         orm_mode = True

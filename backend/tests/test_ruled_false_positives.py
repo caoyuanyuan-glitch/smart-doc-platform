@@ -5,11 +5,15 @@ from pathlib import Path
 
 from app.review_engine.ruled_false_positives import (
     should_drop_ruled_fp,
+    should_force_drop_ruled_fp,
+    should_hold_ruled_fp,
     is_ruled_ai_glued_word,
+    is_ruled_chapter_page_reference,
     is_ruled_icon_artifact,
     is_ruled_learned_patch_overfit,
     is_ruled_politeness,
     is_ruled_spacing_style,
+    is_ruled_ui_identifier_space,
     is_ruled_unit_zh_connect,
     is_ruled_warning_template,
 )
@@ -20,6 +24,19 @@ HAS_FIXTURES = BASE.is_dir()
 
 
 class RuledFalsePositiveTestCase(unittest.TestCase):
+    def setUp(self):
+        # 001423 专用规则默认关闭（防止逐条正则全局误伤）；单测验证规则本身时显式开启。
+        import os
+        self._old_strict = os.environ.get("REVIEW_RULED_FP_STRICT")
+        os.environ["REVIEW_RULED_FP_STRICT"] = "1"
+
+    def tearDown(self):
+        import os
+        if self._old_strict is None:
+            os.environ.pop("REVIEW_RULED_FP_STRICT", None)
+        else:
+            os.environ["REVIEW_RULED_FP_STRICT"] = self._old_strict
+
     @unittest.skipUnless(HAS_FIXTURES, "需要本地 POSEQ/MGIDL 实测 issues.json 样例")
     def test_real_reported_warning_templates_dropped(self):
         """MGIDL 中文 4 条警示模板句：实测误报。"""
@@ -40,6 +57,77 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         # 不含模板句的真语法问题不能被误丢
         other = {"source": "ai", "original_text": "如操作不当，可能导致设备损坏。"}
         self.assertFalse(is_ruled_warning_template(other))
+
+    def test_warning_template_loss_variants_dropped(self):
+        """用户裁定：警示模板中的“严重损失/轻微或中度损失”同样不报。"""
+        for text in (
+            "如操作不当或不避免，则可能导致严重损失",
+            "如操作不当或不避免，则可能导致轻微或中度损失",
+        ):
+            issue = {"source": "ai", "original_text": text}
+            self.assertTrue(is_ruled_warning_template(issue), text)
+            self.assertTrue(should_drop_ruled_fp(issue), text)
+
+    def test_chapter_step_page_reference_dropped(self):
+        """用户裁定：章节起始页无法反推步骤精确页，该类差异不报。"""
+        issue = {
+            "source": "ai",
+            "original_text": "第41 页“表格导入”步骤3",
+            "description": "引用“步骤3”指向第 41 页，该步骤实际出现在第 42 页。",
+            "suggestion": "请将页码改为第 42 页",
+        }
+        self.assertTrue(is_ruled_chapter_page_reference(issue))
+        self.assertTrue(should_drop_ruled_fp(issue))
+        other = {
+            "source": "ai",
+            "original_text": "第41 页",
+            "description": "页脚页码缺失",
+        }
+        self.assertFalse(is_ruled_chapter_page_reference(other))
+
+    def test_ui_identifier_space_dropped(self):
+        """用户裁定：sample_ / SampleID_* / 模块名跟随界面，空格差异不报。"""
+        for issue in (
+            {
+                "source": "ai",
+                "original_text": "HIV_ Drug_Resistance",
+                "description": "Extra space inside module identifier breaks the name",
+                "suggestion": "HIV_Drug_Resistance",
+            },
+            {
+                "source": "ai",
+                "original_text": "SampleID_HIV-1_Drug_Resistance_Genotype_Test_ Report_*.docx",
+                "description": "Extra space inside file name breaks the literal file name",
+                "suggestion": "SampleID_HIV-1_Drug_Resistance_Genotype_Test_Report_*.docx",
+            },
+            {
+                "source": "ai",
+                "original_text": "SampleID_HXB2ref_ genome.fa",
+                "description": "File name must be reproduced exactly; stray space breaks the literal file name",
+                "suggestion": "SampleID_HXB2ref_genome.fa",
+            },
+            {
+                "source": "ai",
+                "original_text": "SampleID_HXB2ref_ genome.fa",
+                "description": "File name must be rendered as a continuous token without internal spaces",
+                "suggestion": "SampleID_HXB2ref_genome.fa",
+            },
+            {
+                "source": "ai",
+                "original_text": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_ Report_*.docx",
+                "description": "File name must be reproduced exactly; stray space breaks the literal file name",
+                "suggestion": "Click SampleID > SampleID_HIV-1_Drug_Resistance_Genotype_Test_Report_*.docx",
+            },
+        ):
+            self.assertTrue(is_ruled_ui_identifier_space(issue), issue["original_text"])
+            self.assertTrue(should_drop_ruled_fp(issue), issue["original_text"])
+        other = {
+            "source": "ai",
+            "original_text": "HIV_ Drug_Resistance",
+            "description": "Extra space inside module identifier breaks the name",
+            "suggestion": "HIV_Drug_Resistance_V2",
+        }
+        self.assertFalse(is_ruled_ui_identifier_space(other))
 
     @unittest.skipUnless(HAS_FIXTURES, "需要本地 POSEQ/MGIDL 实测 issues.json 样例")
     def test_real_reported_icon_artifacts_dropped(self):
@@ -342,6 +430,36 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         self.assertTrue(is_ruled_spacing_style(issue))
         self.assertTrue(should_drop_ruled_fp(issue))
 
+    def test_soft_filters_hold_instead_of_hard_drop(self):
+        """空格/模糊术语类软过滤必须可转 HOLD，不能静默消失。
+
+        回归背景：HIV-GenomePro 中文 158 条在持久化关口被硬删到 80 条，
+        丢失了 `Hiv_trace` 大小写、`HIV_Drug_ Resistance`、`input_ files`
+        等真实问题。硬伪影（警示模板/图标/黏连词）仍应直接丢。
+        """
+        soft = {
+            "source": "ai",
+            "original_text": "通过内置的 write_fastq 分析流程将其转换成FASTQ 文件。",
+            "description": "英文缩写与中文之间应保留空格，全文统一",
+        }
+        self.assertTrue(should_drop_ruled_fp(soft))
+        self.assertTrue(should_hold_ruled_fp(soft))
+
+        vague_term = {
+            "source": "ai",
+            "original_text": "Hiv_trace 流程输出HIV-TRACE 分子网络图。",
+            "description": "同一术语大小写全文必须一致",
+        }
+        self.assertTrue(should_drop_ruled_fp(vague_term))
+        self.assertTrue(should_hold_ruled_fp(vague_term))
+
+        hard_artifact = {
+            "source": "ai",
+            "original_text": "提示操作者按照说明进行操作，如操作不当或不避免，则将会导致死亡或严重伤害",
+        }
+        self.assertTrue(should_drop_ruled_fp(hard_artifact))
+        self.assertFalse(should_hold_ruled_fp(hard_artifact))
+
     def test_table_header_concat_reads_rule_before_canonicalize(self):
         """表头粘连判定同样要在 description 为空时读 rule 字段。"""
         issue = {
@@ -510,6 +628,128 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         for issue in samples:
             issue["source"] = "ai"
             self.assertFalse(should_drop_ruled_fp(issue), issue["description"])
+
+
+    def test_001423_user_annotated_false_positives_dropped(self):
+        """001423 人工标注的文本层/体例误报：逐类挡住，真问题不误伤。"""
+        dropped = [
+            # 字典拆词：化学名/品牌/正确词形
+            {"source": "rule", "rule": "SPELL-JOIN", "original_text": "aminomethane",
+             "description": "疑似两个单词粘连：`aminomethane` 可拆为 `amino` 与 `methane`。"},
+            {"source": "rule", "rule": "SPELL-JOIN", "original_text": "KIMBERLYCLARK",
+             "description": "疑似两个单词粘连：`KIMBERLYCLARK` 可拆为 `kimberly` 与 `clark`。"},
+            # 括号前空格体例（标准化学名被反判）
+            {"source": "rule", "rule": "DOC-FMT-003", "original_text": "Tris(hydroxymethyl)",
+             "suggestion": "Tris (hydroxymethyl)", "description": "英文术语与括号说明之间建议保留空格"},
+            {"source": "rule", "rule": "DOC-MICRO-001", "original_text": "system (",
+             "suggestion": "system (", "description": "英文正文中左括号前应保留空格"},
+            # μ/µ 肉眼无差别
+            {"source": "rule", "rule": "DET-SPACE-UNIT", "original_text": "µL",
+             "suggestion": "μL", "description": "同一单位存在多种书写形式：μL(43次)、µL(36次)"},
+            # 表格文本层推断
+            {"source": "ai", "original_text": "Table 13",
+             "description": "引用 Table 13，但文档中未找到对应标题", "suggestion": "补充 Table 13"},
+            {"source": "ai", "original_text": "2. Thaw the inserts according to the following table:",
+             "description": "Table must be referenced by number; 'the following table' is ambiguous"},
+            {"source": "ai", "original_text": "CV (%) 0.00548 0.00838",
+             "description": "Table content integrity: CV (%) column values must be percentage values"},
+            {"source": "ai", "original_text": "Library type Library input volume V(μL)",
+             "description": "Table content integrity - rows for App PCR and App PCR-free lack required amount"},
+            # 步骤编号/编号空格
+            {"source": "ai", "original_text": "10.Get a pipette",
+             "description": "Missing space between step number and text; inconsistent with other steps"},
+            {"source": "ai", "original_text": "According to the PCR product size",
+             "description": "Step structure/numbering continuity: step number missing"},
+            # 标点切片、标签大小写、商标符号
+            {"source": "rule", "rule": "PUNCT-002", "original_text": ",",
+             "description": "逗号前不应有空格。", "suggestion": "建议删除逗号前空格"},
+            {"source": "rule", "rule": "HR013", "original_text": "E-mail:",
+             "description": "联系方式标签建议统一大小写。"},
+            {"source": "ai", "original_text": "Qubit dsDNA HS assay kit and Qubit 4.0 Fluorometer",
+             "description": "Trademark must be listed with superscript symbol; official product name casing"},
+            # 拼写器自己标“疑似”
+            {"source": "rule", "original_text": "Sequenase",
+             "description": "疑似错误词：[Sequenase]；建议修改词：[sequences, sequence, sequelae]；是否确定：疑似。"},
+            # 水印、IVD 固定表述、品牌反向改小写、罗马数字、指代
+            {"source": "rule", "rule": "ENG-CN-001", "original_text": "内部资料",
+             "description": "英文说明书中不应残留中文字符。"},
+            {"source": "ai", "original_text":
+                "The device is specially used with validated assays and analysis software for in vitro diagnostic purpose.",
+             "description": "Singular/plural noun form"},
+            {"source": "ai", "original_text": "Tween-20, and HCl",
+             "description": "Abbreviation/proper-name casing consistency within same context",
+             "suggestion": "tween-20 (consistent casing with the other occurrence)"},
+            {"source": "ai", "original_text": "Make DNB Enzyme Mix Ⅱ (LC)",
+             "description": "Roman numeral 'Ⅱ' (U+2161) used instead of ASCII 'II'"},
+            {"source": "ai", "original_text": "Centrifuge briefly and place it on ice until use.",
+             "description": "Pronoun antecedent mismatch (singular 'it' for plural 'reagents')"},
+            # 学到的替换对过拟合
+            {"source": "ai", "rule": "LEARN-PATCH-001", "original_text": "input amount of",
+             "description": "同一文档同时出现「amount of input」与「input amount of」",
+             "suggestion": "建议全文统一为「amount of input」。"},
+        ]
+        for issue in dropped:
+            self.assertTrue(should_drop_ruled_fp(issue),
+                            f"应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_001423_review216_residual_false_positives_dropped(self):
+        """001423 第二轮：日期、语序、编号、代词、单位体例等不报。"""
+        dropped = [
+            {"source": "rule", "original_text": "1.0 December 2026 Initial release",
+             "description": "Revision history date must be valid and consistent with release",
+             "suggestion": "A release date that is not in the future relative to the document release"},
+            {"source": "ai", "original_text": "The recommended amount of input is 48 μL.",
+             "description": "Ambiguous quantity: 'amount of input' with a volume unit is unclear",
+             "suggestion": "The recommended input volume is 48 μL."},
+            {"source": "ai", "original_text": "1. Thawing the sequencing reagent cartridge and inserts 1.1 ... 2. Prepare",
+             "description": "Ordered list numbering inconsistent; first action unnumbered then '2.'"},
+            {"source": "ai", "original_text": "Mix the reaction mixture using a vortex mixer for 5 seconds.",
+             "description": "Unit consistency: 'seconds' vs 's' used for the same unit"},
+            {"source": "ai", "original_text": "Take out DNA clean beads and place it at room temperature.",
+             "description": "Pronoun number agreement"},
+            {"source": "ai", "original_text": "Sequencing ReagentCartridge",
+             "description": "Missing space between words in a product/component name."},
+        ]
+        for issue in dropped:
+            self.assertTrue(should_drop_ruled_fp(issue),
+                            f"应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_force_drop_overrides_soft_hold(self):
+        """代词/品牌/表格类人工误报即使命中软过滤也必须硬删。"""
+        samples = [
+            {"source": "ai", "original_text": "Take out DNA clean beads and place it at room temperature.",
+             "description": "Pronoun agreement: plural beads require 'them'"},
+            {"source": "ai", "original_text": "Tween-20, and HCl",
+             "description": "Abbreviation/proper-name casing consistency"},
+            {"source": "ai", "original_text": "Sequencing ReagentCartridge",
+             "description": "Missing space between words / product name consistency"},
+        ]
+        for issue in samples:
+            self.assertTrue(should_drop_ruled_fp(issue), issue["description"])
+            self.assertTrue(should_force_drop_ruled_fp(issue), issue["description"])
+
+    def test_001423_true_issues_kept(self):
+        """同一批标注里的人工确认真问题，不能被上面的过滤器误伤。"""
+        kept = [
+            {"source": "rule", "rule": "SPELL-PROP", "original_text": "Intergra",
+             "suggestion": "Integra", "description": "拼写错误"},
+            {"source": "rule", "rule": "ENG-CN-001", "original_text": "（OS-App-D-V4.0）",
+             "suggestion": "(", "description": "英文说明书中混入中文标点"},
+            {"source": "rule", "rule": "PUNCT-001", "original_text": "（",
+             "description": "全角左括号未配对"},
+            {"source": "rule", "rule": "DOC-SPACE-003", "original_text": "1L",
+             "suggestion": "1 L", "description": "数值与单位之间应保留一个空格"},
+            {"source": "rule", "rule": "DOC-DUP-007", "original_text": "PCR PCR",
+             "suggestion": "PCR", "description": "单词 'PCR' 连续重复出现"},
+            {"source": "ai", "original_text":
+                "The device is especially used by the personnel who has been trained professionally.",
+             "description": "Subject-verb agreement / article"},
+            {"source": "ai", "original_text": "Gently agitate the cassette side to side to check the thawing inserts.",
+             "description": "Word choice: 'thawing inserts' vs 'thawed inserts' — meaning differs"},
+        ]
+        for issue in kept:
+            self.assertFalse(should_drop_ruled_fp(issue),
+                             f"不应丢弃: {issue['original_text']} / {issue.get('description')}")
 
 
 if __name__ == "__main__":
