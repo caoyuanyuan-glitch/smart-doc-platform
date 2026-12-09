@@ -247,12 +247,168 @@ def check_safe_tight_unit_gap(text: str, *, parsed: bool = True) -> list[dict]:
     return issues
 
 
+# ---------------------------------------------------------------------------
+# 英文标点前后空格（DET-PUNCT-SPACE，2026-12-09 新增）
+#
+# 为什么单独成函数：
+# 现有 unit_spacing 只覆盖「数值-单位」，英文行里「句号/分号/冒号 前后缺或多
+# 空格」完全没有规则命中。人工批注里这类问题占确定性层漏检的相当比例
+# （实测 15 条标点类漏检中 12 条所在页已有其它 issue，说明页被读过、只是没报）。
+#
+# 范围收敛（避免与既有/并行规则重复）：
+#   1) 只报 `.` `;` `:`，逗号留给全文标点规则，避免同一缺陷两处同时上报；
+#   2) 只在 ASCII 占比 >= 70% 的行上生效，中文行不参与（中文用全角标点）；
+#   3) 跳过缩写（`U.S.`、`e.g.`）、版本号、路径/网址、小数；
+#   4) 每篇最多 8 条，防止整篇刷屏。
+# ---------------------------------------------------------------------------
+
+_PUNCT_AFTER_RE = re.compile(r"[A-Za-z]{2,}([.;:])(?=[A-Za-z]{2,})")
+# 前置词至少 3 个字母：实测单字母（`n .`、`r .`）几乎都是 PDF 文本层的
+# 拆分伪影而不是真实的多空格；并要求标点后紧跟空格+大写词，确保是句读位置。
+_PUNCT_BEFORE_RE = re.compile(r"[A-Za-z]{3,}([ \t]{1,3})([.;:])(?= [A-Z(]|\s*\n|\s*$)")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x7f]")
+_ABBREV_TAIL_RE = re.compile(r"\b[A-Za-z]\.[A-Za-z]\.")
+_ABBREV_HEAD_RE = re.compile(r"[A-Za-z]\.[A-Za-z]\.")
+_PATH_HINT_RE = re.compile(r"[/\\~%#]|www\.|@")
+# 文件名/扩展名伪影：`test.fq.gz`、`test.arc`、`<arch>.tar.gz` 这类点号后
+# 紧跟扩展名的位置不是句读，必须排除（实测 001396 一份文档里漏进来 20+ 条）。
+_FILE_EXT_RE = re.compile(
+    r"[A-Za-z0-9_\-]{1,12}\.(?:gz|tgz|tar|zip|7z|rar|arc|fa|fq|fastq|bam|sam|log|csv|tsv|"
+    r"json|jsonl|txt|xml|xlf|xlsx|xls|docx|doc|pdf|pptx|ppt|dll|exe|py|sh|bat|ps1|"
+    r"ini|conf|cfg|yml|yaml|md|html|htm)\b",
+    re.IGNORECASE,
+)
+
+_PUNCT_MAX_ISSUES = 8
+_ASCII_LINE_MIN_RATIO = 0.70
+_ASCII_LINE_MIN_LEN = 20
+# 占位模板行：日期/时间输入框的截图占位文本
+_TEMPLATE_LINE_RE = re.compile(r"(?i)xxxx|xx/xx|xx\.xx")
+# 文件名词占位符（`XX.fq.gz`）
+_PLACEHOLDER_TOKEN_RE = re.compile(r"(?<![A-Za-z])[Xx]{2,}(?:[.;:])")
+# 「标点前多空格」通道默认关闭：实测 1090 页里 `Idle :`、`tar.`、`xx:` 这类
+# 命中绝大多数来自 PDF 文本层拆分伪影（列表标签、文件扩展名、时间戳），
+# 误报率过高。保留实现待后续用「行内词数 + 位置框」二次校验再启用。
+_PUNCT_INCLUDE_BEFORE_SPACE = False
+
+
+def _is_ascii_dominant_line(line: str) -> bool:
+    """英文行判定：整行按字符统计 ASCII 占比，中文行一律排除。"""
+    stripped = line.strip()
+    if len(stripped) < _ASCII_LINE_MIN_LEN:
+        return False
+    # 界面截图式的占位模板行（`XX/XX/XXXX XX:XX:XX`、`Idle xx/xx/xxxx`）不是正文，
+    # 其中的 `xx:`、`XX.` 会被当成缺空格，实测 001408/001409 一份就刷出十几条。
+    if _TEMPLATE_LINE_RE.search(stripped):
+        return False
+    visible = [c for c in stripped if not c.isspace()]
+    if not visible:
+        return False
+    ascii_count = len(_ASCII_CTRL_RE.findall("".join(visible)))
+    return ascii_count / len(visible) >= _ASCII_LINE_MIN_RATIO
+
+
+def _looks_like_abbrev_or_path(line: str, start: int, end: int) -> bool:
+    """缩写/路径/网址等不属于「缺空格」的情形。"""
+    window = line[max(0, start - 8): min(len(line), end + 8)]
+    if _PATH_HINT_RE.search(window):
+        return True
+    if _FILE_EXT_RE.search(window):
+        return True
+    # `XX.fq.gz`、`XX.summaryReport.html` 这类文件名占位模板
+    if _PLACEHOLDER_TOKEN_RE.match(line, start):
+        return True
+    # `U.S.` / `e.g.` 这类连续单字母缩写
+    if _ABBREV_TAIL_RE.match(line, start) or _ABBREV_HEAD_RE.match(line, start):
+        return True
+    # 前后是单个大写字母且紧邻点号（如 `U.S` 截断形态）
+    if line[start].isupper() and start + 2 < len(line) and line[start + 2].isupper():
+        return True
+    return False
+
+
+def _punct_issue(text: str, start: int, end: int, original: str, description: str, suggestion: str) -> dict:
+    return {
+        "severity": "general",
+        "category": "标点符号",
+        "rule": "DET-PUNCT-SPACE",
+        "chapter": "",
+        "original_text": original,
+        "context": _context(text, start, end),
+        "suggestion": suggestion,
+        "description": description,
+        "audit_basis": "英文标点前后空格规范",
+        "confidence": 78,
+        "source": "rule",
+        "status": "pending",
+        "position": _encode_position(start, end, page=_page_at(text, start), area="正文"),
+    }
+
+
+def check_english_punct_spacing(text: str, *, parsed: bool = True) -> list[dict]:
+    """英文行内标点前后空格缺失或多余（DET-PUNCT-SPACE）。
+
+    只报 `.` `;` `:` 两类确定性事实：
+      1) 标点后缺空格：`slides.The`  -> `slides. The`
+      2) 标点前多空格：`pipette  .`  -> `pipette.`
+    """
+    source = str(text or "")
+    if not parsed or not source.strip():
+        return []
+
+    issues: list[dict] = []
+    offset = 0
+    for raw_line in source.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        if not _is_ascii_dominant_line(line):
+            offset += len(raw_line)
+            continue
+
+        for match in _PUNCT_AFTER_RE.finditer(line):
+            punct_at = match.start(1)
+            if _looks_like_abbrev_or_path(line, match.start(), match.end()):
+                continue
+            end_at = match.end()
+            snippet = line[match.start():end_at]
+            issues.append(_punct_issue(
+                source, offset + match.start(), offset + end_at, snippet,
+                f"英文标点 `{match.group(1)}` 后缺少空格，句子与下一词粘连。",
+                f"建议改为 `{line[match.start():punct_at + 1]} {line[punct_at + 1:end_at]}`。",
+            ))
+            if len(issues) >= _PUNCT_MAX_ISSUES:
+                return issues
+
+        if _PUNCT_INCLUDE_BEFORE_SPACE:
+            for match in _PUNCT_BEFORE_RE.finditer(line):
+                if _looks_like_abbrev_or_path(line, match.start(), match.end()):
+                    continue
+                snippet = line[match.start():match.end()]
+                issues.append(_punct_issue(
+                    source, offset + match.start(), offset + match.end(), snippet,
+                    f"英文标点 `{match.group(2)}` 与前一单词之间多了空格。",
+                    f"建议改为 `{line[match.start()]}{match.group(2)}`（去掉中间的空格）。",
+                ))
+                if len(issues) >= _PUNCT_MAX_ISSUES:
+                    return issues
+
+        offset += len(raw_line)
+
+    return issues
+
+
 def check_units_and_spacing(text: str, *, parsed: bool = True) -> list[dict]:
     """数值-单位写法与间距检查入口。"""
     issues = check_unit_consistency(text, parsed=parsed)
     issues.extend(check_number_unit_spacing(text, parsed=parsed))
     seen = {(item.get("rule"), item.get("original_text"), item.get("position")) for item in issues}
     for item in check_safe_tight_unit_gap(text, parsed=parsed):
+        key = (item.get("rule"), item.get("original_text"), item.get("position"))
+        if key in seen:
+            continue
+        issues.append(item)
+        seen.add(key)
+    for item in check_english_punct_spacing(text, parsed=parsed):
         key = (item.get("rule"), item.get("original_text"), item.get("position"))
         if key in seen:
             continue
