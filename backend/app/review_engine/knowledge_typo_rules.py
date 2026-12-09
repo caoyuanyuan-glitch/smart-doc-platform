@@ -596,7 +596,7 @@ def _check_cn_typos(source: str, assets, doc_id: str = "") -> list[dict]:
                     f"（{entry.source or '知识库划词证据'}），"
                     + (f"本文档中正确写法为「{correct}」（全文出现 {correct_count} 次）。"
                        if correct_count else
-                       "该错词本身不构成中文词，正确写法为「{correct}」。")
+                       f"该错词本身不构成中文词，正确写法为「{correct}」。")
                     + f"建议修改为：「{correct}」。"
                 ),
                 "audit_basis": "知识库替换对照词库（带划词证据）",
