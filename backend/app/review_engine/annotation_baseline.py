@@ -772,6 +772,26 @@ def _matches_annotation_loosely(
         for part in re.split(r"[-,，;；\s]+", selected):
             if part and len(part) >= 2 and part in blob:
                 return True
+    # 2026-12-09 修复：上面那段在**归一化后**的串上按分隔符切分，而
+    # `_norm_for_match` 早已把 `,` `;` `-` 与空白全部删掉，`re.split` 只能
+    # 切出 1 段——长选区于是只能整串比对，`~2 µL; 1~5 µL; 50 µL` 这类多值
+    # 选区一律漏检。这里改为在**原始 selected_text** 上切分，再逐片段归一。
+    # 门槛取 6 字并要求页码不冲突（差 <=1，容忍 PDF 页码与印刷页码的偏移），
+    # 避免用 2~3 字的通用片段在跨页问题上刷出假阳性。
+    raw_selected = str(item.selected_text or "")
+    if raw_selected:
+        expected_page = str(item.page or "").strip()
+        issue_page = _issue_page_from_position(issue)
+        page_conflict = (
+            expected_page.isdigit()
+            and issue_page.isdigit()
+            and abs(int(expected_page) - int(issue_page)) > 1
+        )
+        if not page_conflict:
+            for part in re.split(r"[-,，;；\s]+", raw_selected):
+                normalized_part = _norm_for_match(part)
+                if normalized_part and len(normalized_part) >= 6 and normalized_part in blob:
+                    return True
     if _has_substantive_text_overlap(item, issue):
         return True
     original = _norm_for_match(issue.get("original_text", ""))
