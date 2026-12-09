@@ -15285,6 +15285,17 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                     issue["severity"] = "general"
             issues.extend(ai_issues)
 
+            # 能力2转正（opt-in）：全文术语写法并存候选直接产 issue，
+            # 不依赖分块 AI 恰好看到跨章节的写法差异。零 token，确定性规则。
+            try:
+                from app.review_engine.accuracy_upgrades import fulltext_consistency_issues
+                _ft_issues = fulltext_consistency_issues(content)
+                if _ft_issues:
+                    issues.extend(_ft_issues)
+                    print(f"[审核] 全文一致性候选转 issue {len(_ft_issues)} 条")
+            except Exception as e:
+                print(f"[审核] 全文一致性候选转 issue 失败(非致命): {e}")
+
             ai_new_issues = len(issues) - pre_ai_count
             _end_stage("ai_deep_review", output_count=len(issues), dropped_count=0)
 

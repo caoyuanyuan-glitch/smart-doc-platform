@@ -144,6 +144,45 @@ def build_fulltext_consistency_basis(content: str, max_terms: int = 60) -> str:
     return "\n".join(lines)
 
 
+def fulltext_consistency_issues(content: str, max_issues: int = 6) -> list[dict]:
+    """把全文术语写法并存的确定候选直接转成 issue（DET-TERM-FULLTEXT）。
+
+    与 build_fulltext_consistency_basis 的区别：那个只注入 prompt 供 AI 参考，
+    本函数**直接产 issue**，让跨章节术语不一致不再依赖分块 AI 恰好看到。
+    门槛：同一术语的两种写法都在全文出现（build_fulltext_index 已判），
+    且各自出现次数 ≥2，避免偶发一次差异造成误报。
+    """
+    if not fulltext_consistency_enabled() or not content:
+        return []
+    index = build_fulltext_index(content)
+    candidates = index.get("inconsistent_candidates") or {}
+    issues: list[dict] = []
+    for key, variants in candidates.items():
+        # 只接受「两种写法各出现 ≥2 次」的稳健候选。
+        counts = [v for v in variants.values() if isinstance(v, int)]
+        if len(counts) < 2 or min(counts) < 2:
+            continue
+        forms = " / ".join(f"{k}({v})" for k, v in variants.items())
+        first = next(iter(variants))
+        issues.append({
+            "severity": "general",
+            "category": "术语一致性",
+            "rule": "DET-TERM-FULLTEXT",
+            "chapter": "",
+            "original_text": first,
+            "context": "",
+            "suggestion": f"建议全文统一为同一种写法：{forms}。",
+            "description": f"全文检索发现同一术语存在多种写法并存：{forms}。请确认是否应统一。",
+            "audit_basis": "全文术语写法索引（跨章节确定性统计）",
+            "confidence": 76,
+            "source": "rule",
+            "status": "pending",
+        })
+        if len(issues) >= max_issues:
+            break
+    return issues
+
+
 # ── 能力 3：一刀切过滤器降权保留 ───────────────────────────────────────
 
 def downgrade_instead_of_drop(issue: Any, drop_reason: str) -> Any:
