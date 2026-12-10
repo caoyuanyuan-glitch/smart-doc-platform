@@ -69,6 +69,19 @@ def _sheet_rows(payload):
     return [[cell for cell in row] for row in sheet.iter_rows(values_only=True)]
 
 
+def test_create_rule_rejects_invalid_regex(client):
+    test_client, _session_local = client
+    response = test_client.post("/api/rules/", json={
+        "rule_no": "TEST-BAD-REGEX",
+        "category": "字词",
+        "description": "非法正则应被拒绝",
+        "regex": "[unclosed",
+        "example": "",
+    })
+    assert response.status_code == 400
+    assert "正则表达式不合法" in response.json()["detail"]
+
+
 def test_static_rule_routes_are_registered_before_dynamic_rule_id():
     paths = [route.path for route in app.routes if getattr(route, "path", "").startswith("/api/rules")]
     dynamic = paths.index("/api/rules/{rule_id}")

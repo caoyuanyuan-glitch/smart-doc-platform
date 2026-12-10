@@ -17598,6 +17598,16 @@ async def create_manual_review_issue(
     return created
 
 
+def _migrate_hold_publish_state(issue, status):
+    """HOLD 疑点一旦人工裁定（确认/误报），移出 HOLD 分组并进入详细报告。"""
+    if str(getattr(issue, "publish_state", "") or "").lower() != "hold":
+        return False
+    if str(status or "").lower() not in {"confirmed", "false_positive"}:
+        return False
+    issue.publish_state = "confirmed"
+    return True
+
+
 @router.put("/issues/{issue_id}", response_model=Issue)
 async def update_issue_status(
     issue_id: int,
@@ -17610,9 +17620,7 @@ async def update_issue_status(
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
     # HOLD 疑点一旦人工裁定（确认/误报），移出 HOLD 分组；保持最终报告不含待裁定点。
-    if str(getattr(issue, 'publish_state', '') or '').lower() == 'hold' \
-            and str(issue_update.status or '').lower() in {'confirmed', 'false_positive'}:
-        issue.publish_state = 'confirmed'
+    if _migrate_hold_publish_state(issue, issue_update.status):
         db.commit()
         db.refresh(issue)
     _sync_false_positive_memory(db, issue)
@@ -17641,6 +17649,9 @@ async def batch_judge_issues(
         from app.schemas.review import IssueUpdate
         issue = update_issue(db, issue_id=issue_id, issue_update=IssueUpdate(status=status))
         if issue:
+            if _migrate_hold_publish_state(issue, status):
+                db.commit()
+                db.refresh(issue)
             _sync_false_positive_memory(db, issue)
             updated += 1
     return {"updated": updated, "total": len(judgments)}

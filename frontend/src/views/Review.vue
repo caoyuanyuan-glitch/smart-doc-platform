@@ -69,7 +69,10 @@
                 clearable
               />
             </div>
-            <el-table :data="filteredDocuments" border>
+            <el-table :data="filteredDocuments" border v-loading="documentsLoading">
+              <template #empty>
+                <el-empty v-if="!documentsLoading" description="还没有文档。上传文档后即可开始审核。" />
+              </template>
               <el-table-column prop="id" label="ID" width="80" />
               <el-table-column prop="filename" label="文件名" />
               <el-table-column prop="file_type" label="类型" width="100" />
@@ -98,14 +101,14 @@
                   <span v-else style="color:#999">未审核</span>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="340">
+              <el-table-column label="操作" min-width="460">
                 <template #default="scope">
                   <el-button
                     size="small"
                     :disabled="!canStartReview(scope.row)"
                     @click="startReview(scope.row.id)"
                   >
-                    {{ docReviewStatus[scope.row.id]?.status === 'running' ? '审核中...' : '开始审核' }}
+                    {{ docReviewStatus[scope.row.id]?.status === 'running' ? '审核中...' : (docReviewStatus[scope.row.id]?.status === 'completed' ? '重新审核' : '开始审核') }}
                   </el-button>
                   <el-button
                     v-if="docReviewStatus[scope.row.id]?.status === 'running'"
@@ -124,6 +127,19 @@
                   >
                     去历史任务处理
                   </el-button>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :disabled="!docReviewStatus[scope.row.id]?.review_id || docReviewStatus[scope.row.id]?.status !== 'completed'"
+                    @click="openIssueDialogByDoc(scope.row.id)"
+                  >查看问题</el-button>
+                  <el-button
+                    size="small"
+                    plain
+                    :disabled="!docReviewStatus[scope.row.id]?.review_id || docReviewStatus[scope.row.id]?.status !== 'completed'"
+                    @click="downloadReviewResultByDoc(scope.row)"
+                  >下载结果</el-button>
                   <el-button size="small" type="danger" @click="deleteDocument(scope.row.id)">删除</el-button>
                 </template>
               </el-table-column>
@@ -523,9 +539,9 @@
             </el-select>
             <span class="history-toolbar-hint">全部审核任务都会保留。失败任务若已产出问题，仍可打开查看。</span>
           </div>
-          <el-table :data="pagedReviews" border>
+          <el-table :data="pagedReviews" border v-loading="reviewsLoading">
           <template #empty>
-            <el-empty description="还没有审核任务。上传文档并开始审核后，任务会保存在此，刷新页面后仍可查看。" />
+            <el-empty v-if="!reviewsLoading" description="还没有审核任务。上传文档并开始审核后，任务会保存在此，刷新页面后仍可查看。" />
           </template>
           <!-- 问题详情已迁移到下方弹窗 (openIssueDialog) -->
           <el-table-column prop="id" label="任务ID" width="80" />
@@ -656,6 +672,8 @@
           <el-badge v-if="auditTraces.length > 0 && !showAuditTraces" :value="auditTraces.length" class="trace-badge" />
         </el-button>
         <span style="margin-left:auto">
+          <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="openParsedTextDialog">查看解析文本</el-button>
+          <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="compareGoldAnswer">对比标准答案</el-button>
           <el-button size="small" type="warning" plain @click="openManualIssueDialog">补充上报</el-button>
           <el-button size="small" type="success" plain :disabled="!currentTaskId" @click="batchConfirmAll(currentTaskId)">确认全部待审</el-button>
           <el-button size="small" @click="batchSetStatus('confirmed')">批量确认</el-button>
@@ -1088,6 +1106,7 @@
           :total="filteredDialogIssues.length"
           layout="sizes, prev, pager, next"
         />
+        <el-button type="primary" plain @click="exportFilteredIssuesCsv">导出当前筛选</el-button>
         <el-button @click="issueDialogVisible = false">关闭</el-button>
       </div>
     </el-dialog>
@@ -1455,6 +1474,8 @@ const router = useRouter()
 const documents = ref([])
 const reviews = ref([])
 const documentReviews = ref([])
+const documentsLoading = ref(false)
+const reviewsLoading = ref(false)
 const issues = ref([])
 const rules = ref([])
 const showReport = ref(false)
@@ -2123,6 +2144,7 @@ async function loadProviders() {
 }
 
 async function loadDocuments() {
+  documentsLoading.value = true
   try {
     const [docResp, reviewResp] = await Promise.all([
       documentAPI.list(),
@@ -2137,10 +2159,13 @@ async function loadDocuments() {
     syncReviewsPolling()
   } catch (e) {
     ElMessage.error(`加载文档列表失败: ${getAPIErrorMessage(e)}`)
+  } finally {
+    documentsLoading.value = false
   }
 }
 
 async function loadReviews() {
+  reviewsLoading.value = true
   try {
     const resp = await reviewAPI.list({ limit: 500 })
     reviews.value = resp.data || []
@@ -2151,6 +2176,8 @@ async function loadReviews() {
     syncReviewsPolling()
   } catch (e) {
     ElMessage.error(`加载任务列表失败: ${getAPIErrorMessage(e)}`)
+  } finally {
+    reviewsLoading.value = false
   }
 }
 
@@ -2814,6 +2841,15 @@ function findPairedVisualDocumentId(documentId) {
 }
 
 async function startReview(documentId) {
+  if (docReviewStatus[documentId]?.status === 'completed') {
+    try {
+      await ElMessageBox.confirm(
+        '重新审核将新建一条审核任务并重新消耗模型调用，是否继续?',
+        '重新审核',
+        { confirmButtonText: '继续', cancelButtonText: '取消', type: 'warning' }
+      )
+    } catch { return }
+  }
   if (isTemporaryDocumentId(documentId)) {
     ElMessage.warning('文档仍在上传处理中，请等待上传完成后再开始审核')
     return
@@ -2940,6 +2976,11 @@ async function startSnippetReview() {
 }
 
 async function stopSnippetReview() {
+  try {
+    await ElMessageBox.confirm('停止后本次结果作废，需重新开始。是否继续?', '停止审核', {
+      confirmButtonText: '停止', cancelButtonText: '取消', type: 'warning'
+    })
+  } catch { return }
   const reviewId = snippetReviewState.value?.review_id
   if (!reviewId) {
     ElMessage.warning('没有正在进行的审核任务')
@@ -2987,6 +3028,11 @@ function openSnippetIssues() {
 }
 
 async function stopReview(documentId) {
+  try {
+    await ElMessageBox.confirm('停止后本次结果作废，需重新开始。是否继续?', '停止审核', {
+      confirmButtonText: '停止', cancelButtonText: '取消', type: 'warning'
+    })
+  } catch { return }
   const reviewId = docReviewStatus[documentId]?.review_id
   if (!reviewId) {
     ElMessage.warning('没有正在进行的审核任务')
@@ -3530,15 +3576,21 @@ async function downloadReviewResultByDoc(document) {
   })
 }
 
+// 统一的本地判定状态同步：与后端 update_issue_status / batch_judge_issues 口径一致
+function applyLocalJudgment(issue, status) {
+  if (!issue) return
+  issue.status = status
+  if (String(issue.publish_state || '').toLowerCase() === 'hold'
+      && ['confirmed', 'false_positive'].includes(String(status || '').toLowerCase())) {
+    issue.publish_state = 'confirmed'
+  }
+}
+
 // 单个问题判定
 async function judgeSingle(issue, status) {
   try {
     await reviewAPI.updateIssue(issue.id, status)
-    issue.status = status
-    // HOLD 疑点一旦裁定，就从 HOLD 分组移出（否则点了没反应）
-    if (String(issue.publish_state || '').toLowerCase() === 'hold' && status !== 'pending') {
-      issue.publish_state = 'confirmed'
-    }
+    applyLocalJudgment(issue, status)
     ElMessage.success(`已标记为${statusLabel(status)}`)
   } catch (err) {
     ElMessage.error('判定失败: ' + (err.response?.data?.detail || err.message))
@@ -3548,10 +3600,10 @@ async function judgeSingle(issue, status) {
 function applyLocalIssueStatus(taskId, issueIds, status) {
   const targetIds = new Set(issueIds)
   for (const issue of taskIssues[taskId] || []) {
-    if (targetIds.has(issue.id)) issue.status = status
+    if (targetIds.has(issue.id)) applyLocalJudgment(issue, status)
   }
   for (const issue of issues.value || []) {
-    if (targetIds.has(issue.id)) issue.status = status
+    if (targetIds.has(issue.id)) applyLocalJudgment(issue, status)
   }
 }
 
@@ -3705,11 +3757,35 @@ async function batchConfirmAll(taskId) {
   try {
     const judgments = pending.map(i => ({ issue_id: i.id, status: 'confirmed' }))
     const res = await reviewAPI.batchJudge(taskId, judgments)
-    for (const i of pending) i.status = 'confirmed'
+    applyLocalIssueStatus(taskId, pending.map(i => i.id), 'confirmed')
     ElMessage.success(`已确认 ${res.data.updated} 条问题`)
   } catch (err) {
     ElMessage.error('批量确认失败: ' + (err.response?.data?.detail || err.message))
   }
+}
+
+function csvCell(value) {
+  let text = value == null ? '' : String(value)
+  if (/^[=+\-@]/.test(text)) text = "'" + text
+  return '"' + text.replace(/"/g, '""') + '"'
+}
+
+function exportFilteredIssuesCsv() {
+  const headers = ['ID', '级别', '分类', '规则', '章节', '页码', '原文', '建议', '状态', 'publish_state']
+  const rows = (filteredDialogIssues.value || []).map(i => [
+    i.id, i.severity, i.category, i.rule, i.chapter, i.page_number,
+    i.original_text, i.suggestion, i.status, i.publish_state
+  ].map(csvCell).join(','))
+  const csv = '\ufeff' + [headers.map(csvCell).join(','), ...rows].join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `问题清单_任务${currentTaskId.value}_${new Date().toISOString().slice(0, 10)}.csv`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
 }
 
 // 导出 HTML 报告 (调用后端接口)
@@ -3837,6 +3913,13 @@ async function viewDocument(id) {
 }
 
 async function deleteDocument(id) {
+  try {
+    await ElMessageBox.confirm(
+      '该文档将从文档列表移除。若已有审核任务，任务与报告会保留；若还没有审核任务，文档内容将被彻底删除且不可恢复。',
+      '删除文档',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch { return }
   try {
     await documentAPI.delete(id)
     loadDocuments()
