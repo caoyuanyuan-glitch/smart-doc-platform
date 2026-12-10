@@ -9,8 +9,28 @@ bootstrap_runtime_env()
 
 SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ensure_runtime_db_path()}")
 
+_IS_SQLITE = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
+_IS_MEMORY_DB = ":memory:" in SQLALCHEMY_DATABASE_URL
+
+# 审核任务并发时会同时占用多个连接。默认 pool_size=5 / max_overflow=10 /
+# pool_timeout=30 太小，队列打满后会抛
+# "QueuePool limit of size 5 overflow 10 reached, connection timed out"，
+# 并让所有接口一起排队挂住。这里改为可配置，默认放大到 20 / 40 / 60s。
+_CONNECT_ARGS = {"check_same_thread": False} if _IS_SQLITE else {}
+if _IS_SQLITE:
+    # 文件库写入天然串行，给足等待时间，避免直接抛 database is locked
+    _CONNECT_ARGS["timeout"] = int(os.getenv("SQLITE_BUSY_TIMEOUT", "30"))
+
+_POOL_KWARGS = {} if _IS_MEMORY_DB else {
+    "pool_size": int(os.getenv("DB_POOL_SIZE", "20")),
+    "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "40")),
+    "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "60")),
+    "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
+    "pool_pre_ping": True,
+}
+
 engine = create_engine(
-    SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
+    SQLALCHEMY_DATABASE_URL, connect_args=_CONNECT_ARGS, **_POOL_KWARGS
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -37,6 +57,14 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
     if SQLALCHEMY_DATABASE_URL.startswith("sqlite"):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # WAL 允许读操作与写操作并行，长审核任务落库时不再阻塞列表接口；
+        # busy_timeout 让写锁等待而不是立刻报 database is locked。
+        try:
+            if not _IS_MEMORY_DB:
+                cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute(f"PRAGMA busy_timeout={int(os.getenv('SQLITE_BUSY_TIMEOUT', '30')) * 1000}")
+        except Exception:
+            pass
         cursor.close()
 
 
