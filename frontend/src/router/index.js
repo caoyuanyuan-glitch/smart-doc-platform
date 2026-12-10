@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { SHOW_COMPETITOR_MODULE } from '@/constants/features'
 
 const Login = () => import('@/views/Login.vue')
 const Home = () => import('@/views/Home.vue')
@@ -251,17 +252,20 @@ const routes = [
   {
     path: '/competitor',
     name: 'Competitor',
-    component: Competitor
+    component: Competitor,
+    meta: { hiddenModule: 'competitor' }
   },
   {
     path: '/competitor/compare',
     name: 'CompetitorCompare',
-    component: CompetitorCompare
+    component: CompetitorCompare,
+    meta: { hiddenModule: 'competitor' }
   },
   {
     path: '/competitor/tasks',
     name: 'CompetitorTasks',
-    component: Competitor
+    component: Competitor,
+    meta: { hiddenModule: 'competitor' }
   },
   {
     path: '/convert',
@@ -344,6 +348,10 @@ router.beforeEach((to, from, next) => {
   }
   if (!token) {
     next('/login')
+    return
+  }
+  if (to.meta.hiddenModule === 'competitor' && !SHOW_COMPETITOR_MODULE) {
+    next('/')
     return
   }
   if (to.meta.adminOnly) {

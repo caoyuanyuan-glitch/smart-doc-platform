@@ -157,7 +157,7 @@
               <template #title>首页</template>
             </el-menu-item>
 
-            <el-sub-menu index="competitor-sub">
+            <el-sub-menu v-if="SHOW_COMPETITOR_MODULE" index="competitor-sub">
               <template #title>
                 <el-icon><DataAnalysis /></el-icon>
                 <span>竞品分析</span>
@@ -296,6 +296,7 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { useUserStore } from '@/store/user'
 import { qaAPI, systemAPI } from '@/api'
 import AgentDock from '@/components/AgentDock.vue'
+import { SHOW_COMPETITOR_MODULE } from '@/constants/features'
 import {
   House, DocumentChecked, MagicStick, ChatDotRound, DocumentAdd,
   Files, DataAnalysis, Refresh, CollectionTag, Fold, Expand, Switch, User, FolderOpened,
