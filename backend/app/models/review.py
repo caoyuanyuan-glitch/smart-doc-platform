@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
 from app.database import Base
 from datetime import datetime
 
@@ -23,3 +23,8 @@ class Review(Base):
     worker_id = Column(String, nullable=True)
     started_at = Column(DateTime, nullable=True)
     filter_mode = Column(String, default="pipeline")
+    # 持久化任务队列所需参数：worker 还原执行现场 + 通知接收人
+    visual_document_id = Column(Integer, nullable=True)
+    pairing_confirmed = Column(Boolean, default=False)
+    providers_json = Column(Text, nullable=True)
+    requested_by = Column(Integer, nullable=True)

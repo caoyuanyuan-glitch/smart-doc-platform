@@ -553,8 +553,8 @@ async function startReview(file, idx, msg) {
     const reviewId = created.data?.review_id
     if (!reviewId) throw new Error('启动审核未返回 review id')
     msg.task.reviewId = reviewId
-    msg.task.status = 'running'
-    msg.task.step = '审核进行中'
+    msg.task.status = created.data?.status || 'running'
+    msg.task.step = created.data?.message || '审核进行中'
     scrollToBottom()
 
     let failCount = 0

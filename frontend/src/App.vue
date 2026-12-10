@@ -8,6 +8,7 @@
           <span class="logo">智能技术文档平台</span>
         </div>
         <div class="header-right">
+          <NotificationCenter v-if="userStore.isLoggedIn" />
           <el-popover
             placement="bottom-end"
             trigger="click"
@@ -296,6 +297,7 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { useUserStore } from '@/store/user'
 import { qaAPI, systemAPI } from '@/api'
 import AgentDock from '@/components/AgentDock.vue'
+import NotificationCenter from '@/components/NotificationCenter.vue'
 import { SHOW_COMPETITOR_MODULE } from '@/constants/features'
 import {
   House, DocumentChecked, MagicStick, ChatDotRound, DocumentAdd,

@@ -27,7 +27,6 @@ import difflib
 import concurrent.futures
 from copy import deepcopy
 import asyncio
-import queue
 import threading
 import time
 from collections import Counter, defaultdict
@@ -132,106 +131,119 @@ REVIEW_PROMPT_VERSION = "review-prompt-v3"
 REVIEW_FILTER_POLICY_VERSION = "review-filter-v2"
 _AI_REVIEW_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("REVIEW_AI_MAX_CONCURRENCY", "4") or 4)))
 
-# ── 审核任务队列 ───────────────────────────────────────────────────────────
-# 审核是长任务（单份 10~60 分钟），执行期间一直占着一个数据库会话。
-# 早先同时提交 7 份审核时，连接池被这些会话占满，接口层全部排队超时
-# （QueuePool limit of size 5 overflow 10 reached）。
-# 这里改为进程内 FIFO 队列 + 单工作线程：同一时刻只跑 1 个审核任务，
-# 其余排队等待，保证审核永远不会把 Web 进程的连接池和 SQLite 写锁打满。
-_REVIEW_QUEUE: "queue.Queue" = queue.Queue()
-_REVIEW_QUEUE_LOCK = threading.Lock()
-_REVIEW_QUEUE_WORKER = None
-_REVIEW_QUEUE_RUNNING_ID = None
-_REVIEW_QUEUE_PENDING_IDS: list = []
-_REVIEW_KEEPALIVE_STARTED = False
+# ── 持久化审核任务队列（reviews 表即队列表）────────────────────────────────
+# 提交只落一行 status=queued 的 Review，worker 用条件 UPDATE 原子抢占。
+# 进程重启不丢任务，多 worker 也不会重复处理；queued 不参与心跳回收。
+_DB_QUEUE_LOCK = threading.Lock()
+_DB_QUEUE_WORKER = None
 
 
 def review_queue_status():
-    """返回当前队列状态，供接口/前端展示。"""
-    return {
-        "queued": _REVIEW_QUEUE.qsize(),
-        "running_review_id": _REVIEW_QUEUE_RUNNING_ID,
-        "pending_review_ids": list(_REVIEW_QUEUE_PENDING_IDS),
-    }
+    """返回当前队列状态（DB 口径），供接口/监控使用。"""
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        queued = db.query(func.count(ReviewModel.id)).filter(ReviewModel.status == "queued").scalar() or 0
+        running = db.query(ReviewModel).filter(ReviewModel.status == "running").order_by(ReviewModel.started_at.desc()).first()
+        return {"queued": int(queued), "running_review_id": running.id if running else None}
+    except Exception as exc:
+        logging.getLogger(__name__).warning("[review][queue] 读取队列状态失败: %s", exc)
+        return {"queued": 0, "running_review_id": None}
+    finally:
+        db.close()
 
 
-def _review_queue_keepalive_loop():
-    """排队任务的心跳保持。
+def _claim_next_queued_review():
+    """原子抢占最早的一条 queued 任务；rowcount==1 才真正执行。"""
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        row = db.query(ReviewModel).filter(ReviewModel.status == "queued").order_by(ReviewModel.id).first()
+        if not row:
+            return None
+        now = datetime.utcnow()
+        claimed = db.query(ReviewModel).filter(
+            ReviewModel.id == row.id, ReviewModel.status == "queued"
+        ).update(
+            {"status": "running", "started_at": now, "heartbeat_at": now, "worker_id": str(os.getpid())},
+            synchronize_session=False,
+        )
+        db.commit()
+        if not claimed:
+            return None
+        providers = None
+        if getattr(row, "providers_json", None):
+            try:
+                providers = json.loads(row.providers_json)
+            except Exception:
+                providers = None
+        return (
+            row.id, row.document_id, row.mode, row.provider, providers,
+            getattr(row, "visual_document_id", None), bool(getattr(row, "pairing_confirmed", False)),
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).exception("[review][queue] 抢占任务失败: %s", exc)
+        return None
+    finally:
+        db.close()
 
-    排队中的任务在库里仍是 running 状态，若不刷新 heartbeat_at，
-    会被 reclaim_stale_running_reviews 当成卡死任务回收掉。
 
-    已被取消的排队任务必须跳过：set_progress 对已取消任务会抛
-    ReviewCancelled（review.py:284），继续刷新既无意义也会刷日志。
-    """
+def _reclaim_stale_reviews_once():
+    """定时回收僵死 running 任务，不能只在创建接口被调用。"""
+    from app.database import SessionLocal
+    from app.crud.review import reclaim_stale_running_reviews
+    db = SessionLocal()
+    try:
+        timeout = max(30, _review_env_int('REVIEW_TASK_HEARTBEAT_TIMEOUT', '900'))
+        reclaimed = reclaim_stale_running_reviews(db, timeout_seconds=timeout)
+        if reclaimed:
+            logging.getLogger(__name__).warning("[review][queue] 回收僵死任务 %s 条", reclaimed)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("[review][queue] 回收僵死任务失败: %s", exc)
+    finally:
+        db.close()
+
+
+def _review_db_worker_loop():
+    last_reclaim = 0.0
     while True:
-        time.sleep(120)
         try:
-            with _REVIEW_QUEUE_LOCK:
-                ids = list(_REVIEW_QUEUE_PENDING_IDS)
-            # 正在执行的那一份也算"前面还有几个"，否则排队位次会整体差 1
-            running_ahead = 1 if _REVIEW_QUEUE_RUNNING_ID is not None else 0
-            for idx, rid in enumerate(ids):
-                if _is_review_cancelled(rid):
-                    continue
+            now = time.time()
+            if now - last_reclaim >= 60:
+                _reclaim_stale_reviews_once()
+                last_reclaim = now
+            task = _claim_next_queued_review()
+            if task:
                 try:
-                    set_progress(
-                        rid, 'running', '排队中', 0,
-                        f"排队中，前面还有 {idx + running_ahead} 个审核任务",
-                    )
-                except ReviewCancelled:
-                    continue
+                    _run_review_background(*task)
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("[review][queue] 任务执行异常: %s", exc)
+            else:
+                time.sleep(1)
         except Exception as exc:
-            logging.getLogger(__name__).warning("[review][queue] 排队心跳刷新失败: %s", exc)
+            logging.getLogger(__name__).exception("[review][queue] worker 异常: %s", exc)
+            time.sleep(2)
 
 
-def _review_queue_worker_loop():
-    global _REVIEW_QUEUE_RUNNING_ID
-    while True:
-        task = _REVIEW_QUEUE.get()
-        if task is None:  # 退出哨兵
-            _REVIEW_QUEUE.task_done()
-            return
-        review_id = task[0] if task else None
-        # 排队期间被用户取消的任务不再执行，避免白烧一轮 AI Token
-        if review_id is not None and _is_review_cancelled(review_id):
-            if review_id in _REVIEW_QUEUE_PENDING_IDS:
-                _REVIEW_QUEUE_PENDING_IDS.remove(review_id)
-            _REVIEW_QUEUE.task_done()
-            continue
-        _REVIEW_QUEUE_RUNNING_ID = review_id
-        try:
-            if review_id in _REVIEW_QUEUE_PENDING_IDS:
-                _REVIEW_QUEUE_PENDING_IDS.remove(review_id)
-            _run_review_background(*task)
-        except Exception as exc:  # 单个任务失败不能拖垮整个工作线程
-            logging.getLogger(__name__).exception("[review][queue] 任务执行异常: %s", exc)
-        finally:
-            _REVIEW_QUEUE_RUNNING_ID = None
-            _REVIEW_QUEUE.task_done()
-
-
-def enqueue_review_task(*task):
-    """把审核任务放进串行队列，返回排队位置（1 表示马上执行）。"""
-    global _REVIEW_QUEUE_WORKER, _REVIEW_KEEPALIVE_STARTED
-    with _REVIEW_QUEUE_LOCK:
-        if _REVIEW_QUEUE_WORKER is None or not _REVIEW_QUEUE_WORKER.is_alive():
-            _REVIEW_QUEUE_WORKER = threading.Thread(
-                target=_review_queue_worker_loop, name="review-serial-worker", daemon=True
+def _ensure_review_worker_started():
+    global _DB_QUEUE_WORKER
+    with _DB_QUEUE_LOCK:
+        if _DB_QUEUE_WORKER is None or not _DB_QUEUE_WORKER.is_alive():
+            _DB_QUEUE_WORKER = threading.Thread(
+                target=_review_db_worker_loop, name="review-db-worker", daemon=True
             )
-            _REVIEW_QUEUE_WORKER.start()
-        if not _REVIEW_KEEPALIVE_STARTED:
-            threading.Thread(
-                target=_review_queue_keepalive_loop, name="review-queue-keepalive", daemon=True
-            ).start()
-            _REVIEW_KEEPALIVE_STARTED = True
-        # 位次在锁内计算，否则并发提交会拿到重复的排队号
-        running_ahead = 1 if _REVIEW_QUEUE_RUNNING_ID is not None else 0
-        position = _REVIEW_QUEUE.qsize() + 1 + running_ahead
-        if task and task[0] not in _REVIEW_QUEUE_PENDING_IDS:
-            _REVIEW_QUEUE_PENDING_IDS.append(task[0])
-        _REVIEW_QUEUE.put(task)
-    return position
+            _DB_QUEUE_WORKER.start()
+
+
+def _queue_position(db, review_id: int) -> int:
+    """按 id 顺序数 queued 行；id 单调递增，天然无竞态。"""
+    try:
+        count = db.query(func.count(ReviewModel.id)).filter(
+            ReviewModel.status == "queued", ReviewModel.id <= review_id
+        ).scalar()
+        return max(1, int(count or 1))
+    except Exception:
+        return 1
 
 
 def get_progress(review_id: int):
@@ -363,7 +375,7 @@ def _reconcile_review_runtime_state(db: Session, review):
 def _get_active_review_for_document(db: Session, document_id: int):
     for review in get_reviews(db, document_id=document_id, limit=20):
         review = _reconcile_review_runtime_state(db, review)
-        if review and review.status == 'running':
+        if review and review.status in ('running', 'queued'):
             return review
     return None
 
@@ -14141,7 +14153,7 @@ async def cancel_review_task(
 ):
     review, _ = _require_review_access(db, review_id, current_user)
     review = _reconcile_review_runtime_state(db, review)
-    if not review or review.status != "running":
+    if not review or review.status not in ("running", "queued"):
         raise HTTPException(status_code=400, detail="当前审核不在进行中")
 
     request_review_cancel(review.id)
@@ -14164,6 +14176,13 @@ async def get_review_progress(
     review = _reconcile_review_runtime_state(db, review)
     if review.status == 'running':
         return get_progress(review_id)
+    if review.status == 'queued':
+        return {
+            'status': 'queued',
+            'step': '排队中',
+            'progress': 0,
+            'message': review.message or '已进入审核队列',
+        }
 
     return {
         'status': review.status,
@@ -15911,20 +15930,20 @@ async def create_snippet_review_task(
     set_progress(review.id, "running", "初始化", 0, "文本片段审核已启动")
     if payload.force:
         _review_force_rerun_ids.add(int(review.id))
-    position = enqueue_review_task(
-        review.id,
-        document.id,
-        mode,
-        payload.provider,
-        provider_list,
-    )
-    if position > 1:
-        set_progress(review.id, "running", "排队中", 0, f"排队中，前面还有 {position - 1} 个审核任务")
+    review.providers_json = json.dumps(provider_list) if provider_list else None
+    review.requested_by = current_user.id
+    db.commit()
+    db.refresh(review)
+    update_review_status(db, review.id, "queued", 0, "已进入审核队列")
+    set_progress(review.id, "queued", "排队中", 0, "已进入审核队列")
+    position = _queue_position(db, review.id)
+    _ensure_review_worker_started()
     return {
         "review_id": review.id,
         "document_id": document.id,
-        "status": "running",
-        "message": "正在审核，请稍候",
+        "status": "queued",
+        "queue_position": position,
+        "message": f"已进入审核队列，前面还有 {max(0, position - 1)} 个审核任务",
     }
 
 
@@ -15981,13 +16000,24 @@ async def create_review_task(document_id: int, mode: str = "hybrid",
     set_progress(review.id, 'running', '初始化', 0, '审核任务已创建')
     if force:
         _review_force_rerun_ids.add(int(review.id))
-    
-    # 启动后台审核任务（传递 provider_list）—— 进入串行队列，同一时刻只跑 1 个
-    position = enqueue_review_task(review.id, document_id, mode, provider, provider_list, visual_document_id, pairing_confirmed)
-    if position > 1:
-        set_progress(review.id, 'running', '排队中', 0, f"排队中，前面还有 {position - 1} 个审核任务")
-    
-    return {"review_id": review.id, "status": "running", "message": "审核已开始，请稍候"}
+
+    # 落为持久化队列任务；执行参数写入 Review，由 DB worker 还原后执行
+    review.providers_json = json.dumps(provider_list) if provider_list else None
+    review.visual_document_id = visual_document_id
+    review.pairing_confirmed = bool(pairing_confirmed)
+    review.requested_by = current_user.id
+    db.commit()
+    db.refresh(review)
+    update_review_status(db, review.id, "queued", 0, "已进入审核队列")
+    set_progress(review.id, 'queued', '排队中', 0, '已进入审核队列')
+    position = _queue_position(db, review.id)
+    _ensure_review_worker_started()
+    return {
+        "review_id": review.id,
+        "status": "queued",
+        "queue_position": position,
+        "message": f"已进入审核队列，前面还有 {max(0, position - 1)} 个审核任务",
+    }
 
 
 def _dashboard_date_range(time_range='7d', start_date=None, end_date=None):
