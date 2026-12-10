@@ -10,7 +10,7 @@
     <section class="home-main">
       <h2 class="section-title">应用功能</h2>
       <div class="features-grid">
-          <div class="feature-card card-competitor" @click="$router.push('/competitor')">
+          <div v-if="SHOW_COMPETITOR_MODULE" class="feature-card card-competitor" @click="$router.push('/competitor')">
             <div class="feature-icon">
               <el-icon><DataAnalysis /></el-icon>
             </div>
@@ -130,6 +130,7 @@
 
 <script setup>
 import { ArrowRight, DataAnalysis } from '@element-plus/icons-vue'
+import { SHOW_COMPETITOR_MODULE } from '@/constants/features'
 </script>
 
 <style>
