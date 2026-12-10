@@ -33,6 +33,8 @@ from app.api.convert import (  # noqa: E402
     _section_dita_type,
     _generated_topic_code,
     _copy_docx_media_to_output,
+    _prepare_docx_pipeline_source,
+    _figure_number_from_asset_name,
     _download_images_for_output,
     _extract_images_md,
     _prune_unreferenced_output_images,
@@ -95,6 +97,7 @@ from app.api.convert import (  # noqa: E402
     _unwrap_italic_punct_after_xref,
     _idml_paint_hex,
     _markup_docx_cross_refs,
+    _source_format_for_extension,
     )
 
 TOOLS_ROOT = BACKEND_ROOT / "tools"
@@ -121,6 +124,22 @@ class GeneratedTopicCodeTest(unittest.TestCase):
         kind = _topic_kind_for_section({"level": 2, "dita_type": "concept"}, "Parameter description")
         self.assertEqual(kind, "task")
         self.assertTrue(_generated_topic_code(10, kind).startswith("DTO"))
+
+
+class SourceFormatRoutingTest(unittest.TestCase):
+    def test_docx_and_wps_both_use_docx_pipeline(self):
+        self.assertEqual(_source_format_for_extension(".docx"), "docx")
+        self.assertEqual(_source_format_for_extension(".WPS"), "docx")
+
+    def test_legacy_doc_is_rejected(self):
+        self.assertIsNone(_source_format_for_extension(".doc"))
+
+    def test_other_sources_keep_their_pipeline(self):
+        self.assertEqual(_source_format_for_extension(".md"), "md")
+        self.assertEqual(_source_format_for_extension(".markdown"), "md")
+        self.assertEqual(_source_format_for_extension(".csv"), "csv")
+        self.assertEqual(_source_format_for_extension(".idml"), "idml")
+        self.assertEqual(_source_format_for_extension(".zip"), "idml")
 
 
 class TopicPlaceholderTest(unittest.TestCase):
@@ -1453,6 +1472,40 @@ class DocxHeadingDetectionTest(unittest.TestCase):
         ]
         self.assertEqual(_merge_docx_wrapped_paragraphs(lines), lines)
 
+    def test_layout_breaks_merge_across_comma_and_split_words(self):
+        from app.api.convert import _merge_docx_wrapped_paragraphs
+
+        lines = [
+            '本说明书及其包含的信息为公司专有保密信息，',
+            '',
+            '未经书面许可，任何个人或组织不得复制或传播。',
+            '',
+            '公司对遗漏不承担责任，并保留任何对',
+            '',
+            '本说明书和产品进行改进的权利。',
+            '',
+            '公司已采取措施确保准确性，包括商业性和合理性的隐含保',
+            '',
+            '证。公司保留对产品进行改进的权利。',
+        ]
+        merged = _merge_docx_wrapped_paragraphs(lines)
+        paragraphs = [line for line in merged if line.strip()]
+
+        self.assertEqual(len(paragraphs), 3)
+        self.assertIn('专有保密信息，未经书面许可', paragraphs[0])
+        self.assertIn('任何对本说明书和产品进行改进的权利。', paragraphs[1])
+        self.assertIn('隐含保证。公司保留对产品进行改进的权利。', paragraphs[2])
+
+    def test_layout_break_merge_is_idempotent_for_complete_paragraphs(self):
+        from app.api.convert import _merge_docx_wrapped_paragraphs
+
+        lines = [
+            '第一段已经完整。',
+            '',
+            '第二段也已经完整。',
+        ]
+        self.assertEqual(_merge_docx_wrapped_paragraphs(lines), lines)
+
 
 class SectionPostprocessTest(unittest.TestCase):
     def test_same_named_bold_table_section_copies_content_to_parent(self):
@@ -1957,6 +2010,25 @@ class CoverFieldPatchTest(unittest.TestCase):
         self.assertNotIn("H-020-000897-00", patched)
         self.assertNotIn("DNBelab C Series", patched)
 
+    def test_patches_all_chinese_company_names(self):
+        fields = _extract_cover_fields(
+            "H-940-001530-00 说明书.docx",
+            "本说明书及其包含的信息为深圳华大智造科技股份有限公司"
+            "（以下简称华大智造）的专有保密信息。",
+            "zh-CN",
+        )
+        self.assertEqual(fields["company"], "深圳华大智造科技股份有限公司")
+        xml = (
+            '<concept cms:imesofttype="sCoverTopic"><body>'
+            '<p outputclass="company">青岛华大智造科技有限责任公司</p>'
+            '<p>武汉华大智造科技有限公司</p>'
+            '</body></concept>'
+        )
+        patched = _patch_template_cover_fields(xml, {"company": fields["company"]})
+        self.assertNotIn("青岛华大智造", patched)
+        self.assertNotIn("武汉华大智造", patched)
+        self.assertEqual(patched.count("深圳华大智造科技股份有限公司"), 2)
+
     def test_fills_empty_self_closing_cover_value(self):
         xml = (
             '<concept cms:imesofttype="sCoverTopic">'
@@ -2400,6 +2472,89 @@ class DocxTableMarkdownTest(unittest.TestCase):
         lines = _docx_table_to_markdown(table)
         self.assertEqual(lines[0], "[[THEAD:1]]")
 
+    def test_all_rows_marked_header_keeps_two_real_header_rows(self):
+        table = self._real_table(
+            4,
+            5,
+            {
+                (0, 0): "试剂盒种类",
+                (0, 1): "组分信息",
+                (0, 2): "管盖颜色",
+                (0, 3): "规格及数量",
+                (1, 0): "试剂盒种类",
+                (1, 1): "组分信息",
+                (1, 2): "管盖颜色",
+                (1, 3): "16RXN",
+                (1, 4): "4RXN",
+                (2, 0): "盒1",
+                (2, 1): "Breakage Reagent",
+                (2, 2): "棕色",
+                (2, 3): "800 μL/管*2管",
+                (2, 4): "400 μL/管*1管",
+                (3, 0): "盒1",
+                (3, 1): "DNA Clean Beads",
+                (3, 2): "本色",
+                (3, 3): "8.352 mL/瓶*2瓶",
+                (3, 4): "4.175 mL/瓶*1瓶",
+            },
+            merges=[((0, 3), (0, 4))],
+            header_rows=4,
+        )
+
+        lines = _docx_table_to_markdown(table)
+        self.assertEqual(lines[0], "[[THEAD:2]]")
+        xml = _content_to_dita_xml(
+            "本章需要用到的试剂",
+            "\n".join(lines),
+            "concept",
+            "DTO041029",
+            "zh-CN",
+            topic_kind="concept",
+        )
+        thead = xml.split("<thead>", 1)[1].split("</thead>", 1)[0]
+        self.assertIn("16RXN", thead)
+        self.assertIn("4RXN", thead)
+        self.assertNotIn("Breakage Reagent", thead)
+
+    def test_light_header_fill_is_omitted_from_thead(self):
+        lines = [
+            "[[THEAD:1]]",
+            "| [[BG:#F1F1F1]]试剂盒种类 | [[BG:#F2F2F2]]组分信息 |",
+            "| :--- | :--- |",
+            "| [[BG:#F1F1F1]]盒1 | Cell Beads-FL |",
+        ]
+        xml = _content_to_dita_xml(
+            "试剂盒组分",
+            "\n".join(lines),
+            "concept",
+            "DTO041007",
+            "zh-CN",
+            topic_kind="concept",
+        )
+        thead = xml.split("<thead>", 1)[1].split("</thead>", 1)[0]
+        self.assertNotIn("vf:bgcolor", thead)
+        tbody = xml.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('vf:bgcolor="#F1F1F1"', tbody)
+
+    def test_light_stub_column_fill_is_omitted(self):
+        lines = [
+            "[[THEAD:0]]",
+            "[[ROWHEADER:firstcol]]",
+            "| [[BG:#F1F1F1]]仪器 | 单细胞液滴生成仪 |",
+            "| :--- | :--- |",
+            "| [[BG:#F1F1F1]]试剂 | DNA-OFF SOLUTION |",
+        ]
+        xml = _content_to_dita_xml(
+            "客户自备物料清单",
+            "\n".join(lines),
+            "concept",
+            "DTO041009",
+            "zh-CN",
+            topic_kind="concept",
+        )
+        self.assertIn('rowheader="firstcol"', xml)
+        self.assertNotIn("vf:bgcolor", xml)
+
     def test_two_column_key_value_table_has_no_thead(self):
         table = self._real_table(
             4,
@@ -2468,7 +2623,7 @@ class DocxTableMarkdownTest(unittest.TestCase):
         )
         self.assertIn('rowheader="firstcol"', xml)
 
-    def test_rowheader_first_column_keeps_header_row_fill(self):
+    def test_rowheader_first_column_header_cells_stay_unshaded(self):
         table = self._real_table(
             2,
             3,
@@ -2494,9 +2649,7 @@ class DocxTableMarkdownTest(unittest.TestCase):
             topic_kind="concept",
         )
         self.assertIn('rowheader="firstcol"', xml)
-        self.assertIn('vf:bgcolor="#A7A9AC"><p>Hardware Configuration</p>', xml)
-        self.assertIn('vf:bgcolor="#A7A9AC"><p>Atlas 32G Standard</p>', xml)
-        self.assertNotIn('vf:bgcolor="#C0C0C0"', xml)
+        self.assertNotIn("vf:bgcolor", xml)
 
     def test_data_colored_first_column_does_not_emit_rowheader(self):
         table = self._real_table(
@@ -2565,7 +2718,7 @@ class DocxTableMarkdownTest(unittest.TestCase):
         self.assertIn("Experiment", xml)
         self.assertIn("Accuracy rate", xml)
         self.assertIn('morerows="2"', xml)
-        self.assertIn('vf:bgcolor="#C0C0C0"', xml)
+        self.assertNotIn("vf:bgcolor", xml)
 
     def test_two_column_label_header_row_becomes_thead(self):
         table = self._real_table(
@@ -2779,6 +2932,249 @@ class DocxMediaCopyTest(unittest.TestCase):
             self.assertEqual(copied, {"image/docx_media_001.png", "image/docx_media_002.jpg"})
             self.assertTrue((output_base / "image" / "docx_media_001.png").exists())
             self.assertTrue((output_base / "image" / "docx_media_002.jpg").exists())
+
+
+class DocxExternalFigurePackTest(unittest.TestCase):
+    def test_figure_number_from_asset_name(self):
+        self.assertEqual(_figure_number_from_asset_name("图10  cDNA产物.jpg"), 10)
+        self.assertEqual(_figure_number_from_asset_name("pics/图2 液滴生成仪.png"), 2)
+        self.assertIsNone(_figure_number_from_asset_name("logo.png"))
+
+    def test_prepare_docx_replaces_figures_and_keeps_source_names(self):
+        import io
+        import json
+        import tempfile
+        import zipfile
+        from unittest import mock
+        from PIL import Image
+
+        def image_bytes(size, color):
+            buffer = io.BytesIO()
+            Image.new("RGB", size, color).save(buffer, format="PNG")
+            return buffer.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            docx_path = tmp / "source.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr("word/media/image1.png", image_bytes((100, 100), "white"))
+                zf.writestr("word/media/image2.png", image_bytes((600, 200), "red"))
+                zf.writestr("word/media/image3.png", image_bytes((600, 200), "blue"))
+
+            asset_path = tmp / "figures.zip"
+            with zipfile.ZipFile(asset_path, "w") as zf:
+                zf.writestr("pics/图1 载片.jpg", b"figure-one")
+                zf.writestr("pics/图2 液滴.jpg", b"figure-two")
+
+            with mock.patch("app.api.convert.UPLOAD_DIR", str(tmp / "uploads")):
+                prepared = _prepare_docx_pipeline_source(str(docx_path), [str(asset_path)])
+
+            self.assertNotEqual(prepared, str(docx_path))
+            with zipfile.ZipFile(prepared) as zf:
+                self.assertEqual(zf.read("word/media/image2.png"), b"figure-one")
+                self.assertEqual(zf.read("word/media/image3.png"), b"figure-two")
+                self.assertEqual(
+                    zf.read("word/media/image1.png"),
+                    image_bytes((100, 100), "white"),
+                )
+
+            sidecar = Path(prepared[:-5] + "_image_names.json")
+            with open(sidecar, encoding="utf-8") as handle:
+                names = json.load(handle)
+            self.assertEqual(names["/word/media/image2.png"], "图1 载片.jpg")
+            self.assertEqual(names["/word/media/image3.png"], "图2 液滴.jpg")
+
+    def test_docx_markdown_uses_source_image_name_from_sidecar(self):
+        import json
+        import tempfile
+        import zipfile
+        from docx import Document
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            figure_path = tmp / "figure.png"
+            Image.new("RGB", (600, 200), "green").save(figure_path)
+
+            docx_path = tmp / "sample.docx"
+            document = Document()
+            document.add_paragraph("正文")
+            document.add_picture(str(figure_path))
+            document.add_paragraph("图1 测试图")
+            document.save(docx_path)
+
+            with zipfile.ZipFile(docx_path) as zf:
+                media_name = next(
+                    name for name in zf.namelist() if name.startswith("word/media/")
+                )
+            sidecar = tmp / (docx_path.stem + "_image_names.json")
+            sidecar.write_text(
+                json.dumps({f"/{media_name}": "图1 原始图.jpg"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            markdown = _docx_to_markdown(str(docx_path))
+
+            self.assertIn("图1 原始图.jpg", markdown)
+            self.assertTrue(
+                (tmp / (docx_path.stem + "_media") / "图1 原始图.jpg").exists()
+            )
+
+
+class DocxFalseHeadingTest(unittest.TestCase):
+    def test_lead_in_sentence_stays_in_parent_topic(self):
+        sections = _parse_md_sections(
+            "## 8.1 文库结构\n\n"
+            "cDNA文库结构如下图所示\n\n"
+            "![图11](image/figure.jpg)\n\n"
+            "## 8.2 下一节\n\n"
+            "正文\n"
+        )
+
+        reshaped = _reshape_docx_sections(sections)
+        titles = [
+            section.get("title")
+            for section in _flatten_sections(reshaped)
+        ]
+
+        self.assertNotIn("cDNA文库结构如下图所示", titles)
+        self.assertIn("8.1 文库结构", titles)
+
+    def test_table_caption_label_and_catalog_line_stay_out_of_topics(self):
+        import tempfile
+        from docx import Document
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "captions.docx"
+            document = Document()
+            document.add_paragraph(
+                "1. 单反应取 400 ng 纯化后 cDNA产物进行末端修复。",
+                style="List Paragraph",
+            )
+            document.add_paragraph("表 建库起始量及试剂用量")
+            table = document.add_table(rows=1, cols=1)
+            table.cell(0, 0).text = "内容"
+            document.add_paragraph("表1 测试表")
+            document.add_paragraph("（货号：940-005333-00）")
+            table = document.add_table(rows=1, cols=1)
+            table.cell(0, 0).text = "内容"
+            document.save(docx_path)
+
+            markdown = _docx_to_markdown(str(docx_path))
+
+        self.assertNotIn("## 表 建库起始量及试剂用量", markdown)
+        self.assertNotIn("## （货号：940-005333-00）", markdown)
+        self.assertIn("\n表 建库起始量及试剂用量\n", markdown)
+        self.assertNotIn("纯化后 cDNA产物进行末端修复。 表 建库起始量及试剂用量", markdown)
+
+    def test_equipment_bullets_stay_in_list_not_topics(self):
+        import tempfile
+        from docx import Document
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "equipment-list.docx"
+            document = Document()
+            document.add_paragraph("8.2 G400-ER测序平台实验流程", style="Heading 2")
+            document.add_paragraph("8.1.1 仪器、试剂和耗材准备：")
+            for item in (
+                "测序仪：G400-ER",
+                "CycloneSEQ 通用文库试剂制备套装S1（Cat. No.H940-000107）",
+                "CycloneSEQ G400-ER测序试剂盒 (Cat. No. H940-000055)",
+                "CycloneSEQ G400-ER测序芯片S1 (Cat. No. H930-000025 )",
+                "CycloneSEQ G400-ER芯片清洗试剂盒 (Cat. No. H940-000056 )",
+            ):
+                document.add_paragraph(item, style="List Bullet")
+            document.save(docx_path)
+
+            markdown = _docx_to_markdown(str(docx_path))
+
+        self.assertNotIn("#### CycloneSEQ G400-ER测序试剂盒", markdown)
+        self.assertNotIn("#### CycloneSEQ G400-ER测序芯片", markdown)
+        self.assertIn("- CycloneSEQ G400-ER测序试剂盒 (Cat. No. H940-000055)", markdown)
+
+
+class DocxWatermarkHighlightTest(unittest.TestCase):
+    def test_header_watermark_is_ignored_and_yellow_highlight_is_plain_text(self):
+        import tempfile
+        from docx import Document
+        from docx.enum.text import WD_COLOR_INDEX
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "watermark.docx"
+            document = Document()
+            document.sections[0].header.paragraphs[0].text = "测试版水印"
+            paragraph = document.add_paragraph()
+            highlighted = paragraph.add_run("黄色高亮正文")
+            highlighted.font.highlight_color = WD_COLOR_INDEX.YELLOW
+            document.add_paragraph("普通正文")
+            document.save(docx_path)
+
+            markdown = _docx_to_markdown(str(docx_path))
+
+        self.assertNotIn("测试版水印", markdown)
+        self.assertIn("黄色高亮正文", markdown)
+        self.assertNotIn("<w:highlight", markdown)
+
+
+class LabelOnlyNoteOrderingTest(unittest.TestCase):
+    def test_label_only_tip_owns_following_list_not_preceding_step(self):
+        content = (
+            "1. 将第二章中准备好的细胞（核）样本用移液器轻轻吹吸混匀。\n\n"
+            "表10 样本相悬浮液体系的配制\n\n"
+            "[[THEAD:1]]\n"
+            "[[COLW:0.5*,0.5*]]\n"
+            "| 组分 | 体积 |\n"
+            "| :--- | :--- |\n"
+            "| Cell Solution-V3 | 17.7 |\n\n"
+            "- 提示：\n\n"
+            "- 条目一\n\n"
+            "- 条目二\n"
+        )
+
+        xml = _content_to_dita_xml(
+            "样本相悬浮液准备",
+            content,
+            "concept",
+            "DTO041023",
+            "zh-CN",
+            topic_kind="concept",
+        )
+
+        note_start = xml.find("<note")
+        note_end = xml.find("</note>")
+        self.assertGreater(note_start, xml.find("将第二章"))
+        self.assertGreater(note_start, xml.find("样本相悬浮液体系的配制"))
+        note_xml = xml[note_start:note_end]
+        self.assertIn("条目一", note_xml)
+        self.assertIn("条目二", note_xml)
+        self.assertNotIn("将第二章", note_xml)
+
+    def test_trailing_table_caption_attaches_to_table_not_following_note(self):
+        content = (
+            "| 组分 | 体积 |\n"
+            "| :--- | :--- |\n"
+            "| Cell Solution-V3 | 17.7 |\n\n"
+            "表9 准备清单\n\n"
+            "- 注意：\n\n"
+            "【1】条目一\n\n"
+            "【2】条目二\n"
+        )
+
+        xml = _content_to_dita_xml(
+            "试剂及耗材准备",
+            content,
+            "concept",
+            "DTO041022",
+            "zh-CN",
+            topic_kind="concept",
+        )
+
+        table_xml = xml[xml.find("<table"):xml.find("</table>")]
+        self.assertIn("<title>准备清单</title>", table_xml)
+        note_xml = xml[xml.find("<note"):xml.find("</note>")]
+        self.assertIn("条目一", note_xml)
+        self.assertIn("条目二", note_xml)
+        self.assertNotIn("表9 准备清单", note_xml)
 
 
 class ImageDownloadReuseTest(unittest.TestCase):

@@ -39,6 +39,25 @@ OUTPUT_DIR = "./static/uploads/outputs"
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
 
 
+def _source_format_for_extension(ext: str) -> Optional[str]:
+    """Map an upload extension to the conversion pipeline it feeds.
+
+    .wps files that are OOXML packages follow the same path as .docx. Legacy
+    binary .doc files have no parser in this service, so they return None
+    instead of passing validation and failing later in the pipeline.
+    """
+    ext = (ext or "").lower()
+    if ext in (".md", ".markdown"):
+        return "md"
+    if ext == ".csv":
+        return "csv"
+    if ext in (".zip", ".idml"):
+        return "idml"
+    if ext in (".docx", ".wps"):
+        return "docx"
+    return None
+
+
 def _safe_filename(filename, fallback: str = "upload") -> str:
     """清洗客户端文件名：仅保留 basename 与白名单字符，防上传路径穿越。"""
     name = (filename or "").replace("\\", "/")
@@ -248,10 +267,15 @@ def _note_enum_item_text(text):
 # (Table 13, 图 6). Keep the pattern in one place so title cleanup and heading
 # splitting agree on what a caption prefix looks like.
 CAPTION_PREFIX_PATTERN = r'(?:\d+(?:[-–—.]\d+)*[0-9A-Za-z]*|[A-Za-z]\s*[-–—.]?\s*\d+)'
-TABLE_CAPTION_PREFIX_RE = re.compile(rf'^(?:表|Table)\s*{CAPTION_PREFIX_PATTERN}', re.IGNORECASE)
+TABLE_CAPTION_PREFIX_RE = re.compile(
+    rf'^(?:表|Table)(?:\s*{CAPTION_PREFIX_PATTERN}|\s+)', re.IGNORECASE
+)
 FIGURE_CAPTION_PREFIX_RE = re.compile(rf'^(?:图|Figure)\s*{CAPTION_PREFIX_PATTERN}', re.IGNORECASE)
 ANY_CAPTION_PREFIX_RE = re.compile(
     rf'^(?:表|Table|图|Figure|formula|Formula)\s*{CAPTION_PREFIX_PATTERN}', re.IGNORECASE
+)
+CATALOG_CONTINUATION_RE = re.compile(
+    r'^[（(]\s*(?:货号|编号|Cat(?:alog)?\.?\s*(?:No\.?)?)', re.IGNORECASE
 )
 # Markdown image tokens. Paths may contain parentheses or "&", so do not cut
 # at the first ")". Angle-bracket form ![alt](<path>) is preferred.
@@ -1067,6 +1091,9 @@ def _should_merge_docx_wrapped_lines(current_line, next_line):
 
     if not current_content or not next_text:
         return False
+    if re.match(r'^(?:[-*+]\s+|\d+[.)]\s+)', next_text):
+        # A following list marker starts a new item, never a wrapped line.
+        return False
     if re.search(r'[。！？.!?；;：:]$', current_content):
         return False
     if re.match(r'^(注意|提示|警告|小心|请勿|切勿)[:：]?', next_text):
@@ -1075,7 +1102,31 @@ def _should_merge_docx_wrapped_lines(current_line, next_line):
         return False
     if re.match(r'^(Figure|Table|图|表)\s*\d+', next_text, re.I):
         return False
+    if (
+        TABLE_CAPTION_PREFIX_RE.match(next_text)
+        or FIGURE_CAPTION_PREFIX_RE.match(next_text)
+        or CATALOG_CONTINUATION_RE.match(next_text)
+    ):
+        return False
     if re.match(r'^[a-z]', next_text) and not re.match(r'^(?:[-*+]|\d+[.)])', next_text):
+        return True
+    # A comma or enumeration mark at the end of a paragraph means the sentence
+    # continues in the next paragraph (common in Word exports from PDF).
+    if re.search(r'[，、,]$', current_content):
+        return True
+    # Layout breaks can split a Chinese word across paragraphs ("隐含保" +
+    # "证。"). A one/two-character fragment followed by punctuation is safe to
+    # fold back into the preceding text.
+    if (
+        re.match(r'^[\u4e00-\u9fff]{1,2}[。！？；，、]', next_text)
+        and re.search(r'[\u4e00-\u9fff]$', current_content)
+    ):
+        return True
+    # A dangling function word indicates the sentence is still open.
+    if re.search(
+        r'(?:对|把|将|被|在|从|向|与|和|或|及|由|以|而|并|且|但|却|则|就|都|也|还|又|很|更|最|不|未|无|有|是|为|于|到|至|入|用)$',
+        current_content,
+    ):
         return True
     if len(next_text) > 18:
         return False
@@ -1096,27 +1147,27 @@ def _docx_wrap_joiner(current_text, next_text):
 
 def _merge_docx_wrapped_paragraphs(lines):
     merged = []
+    pending = list(lines or [])
     i = 0
 
-    while i < len(lines):
-        current = lines[i]
+    while i < len(pending):
+        current = pending[i]
         if (
-            i + 2 < len(lines)
+            i + 2 < len(pending)
             and current
-            and not lines[i + 1]
+            and not pending[i + 1]
             and (_is_plain_docx_text_line(current) or _is_docx_list_text_line(current))
-            and _is_plain_docx_text_line(lines[i + 2])
+            and _is_plain_docx_text_line(pending[i + 2])
         ):
-            next_line = lines[i + 2].strip()
+            next_line = pending[i + 2].strip()
             current_text = current.strip()
-            should_merge = _should_merge_docx_wrapped_lines(current_text, next_line)
-            if should_merge:
+            if _should_merge_docx_wrapped_lines(current_text, next_line):
                 joiner = _docx_wrap_joiner(current_text, next_line)
-                merged.append(f"{current_text}{joiner}{next_line}")
-                i += 3
-                if i < len(lines) and not lines[i]:
-                    merged.append('')
-                    i += 1
+                # Fold the next paragraph into the current position, then
+                # re-check it so a sentence split over several layout lines
+                # merges completely in one pass.
+                pending[i + 2] = f"{current_text}{joiner}{next_line}"
+                i += 2
                 continue
 
         merged.append(current)
@@ -1367,7 +1418,7 @@ def _docx_tc_fill_hex(tc):
     return None
 
 
-def _docx_paragraph_inline_markdown(paragraph, media_dir, image_index):
+def _docx_paragraph_inline_markdown(paragraph, media_dir, image_index, image_names=None):
     """Keep cell text and in-cell images in run order."""
     parts = []
     idx = image_index
@@ -1377,13 +1428,17 @@ def _docx_paragraph_inline_markdown(paragraph, media_dir, image_index):
             continue
         if not media_dir:
             continue
-        file_path, idx = _materialize_docx_image(paragraph, value, media_dir, idx)
+        file_path, idx = _materialize_docx_image(
+            paragraph, value, media_dir, idx, image_names=image_names
+        )
         if file_path and not _is_junk_docx_image(file_path):
             parts.append(_md_image_markup(file_path))
     return _normalize_docx_text("".join(parts)), idx
 
 
-def _docx_cell_markdown_text(tc, table, caption_map=None, media_dir=None, image_index=None):
+def _docx_cell_markdown_text(
+    tc, table, caption_map=None, media_dir=None, image_index=None, image_names=None
+):
     """Encode a Word cell, including lists, icons, and fill color."""
     from docx.table import _Cell
 
@@ -1392,7 +1447,9 @@ def _docx_cell_markdown_text(tc, table, caption_map=None, media_dir=None, image_
     idx = image_index[0] if image_index else 1
     for paragraph in cell.paragraphs:
         if media_dir:
-            raw, idx = _docx_paragraph_inline_markdown(paragraph, media_dir, idx)
+            raw, idx = _docx_paragraph_inline_markdown(
+                paragraph, media_dir, idx, image_names=image_names
+            )
         else:
             raw = _extract_docx_paragraph_text(paragraph)
         text = _markup_docx_cross_refs(_normalize_docx_text(raw), caption_map)
@@ -1425,7 +1482,57 @@ def _docx_cell_markdown_text(tc, table, caption_map=None, media_dir=None, image_
     return encoded
 
 
-def _docx_table_to_markdown(table, heading="", caption_map=None, media_dir=None, image_index=None):
+def _docx_multi_header_row_count(grid):
+    """Count real Word header rows when every row is flagged as a header.
+
+    Word exports converted from PDF often mark all rows with w:tblHeader.
+    A genuine multi-row header splits a merged top-row cell into sub-columns
+    on the next row (for example 规格及数量 -> 16RXN / 4RXN).
+    """
+    if len(grid) < 2:
+        return 1
+    first_text = ""
+    for cell in grid[0] or []:
+        if cell and cell != IDML_SPAN_COVERED:
+            first_text = _normalize_docx_text(
+                _clean_navtitle(_strip_md_bold(cell))
+            )
+            break
+    if first_text and (
+        ANY_CAPTION_PREFIX_RE.match(first_text)
+        or TABLE_CAPTION_PREFIX_RE.match(first_text)
+    ):
+        return 1
+    count = 1
+    for row_index in range(len(grid) - 1):
+        row = grid[row_index] or []
+        next_row = grid[row_index + 1] or []
+        split = False
+        for col_index, cell in enumerate(row):
+            match = re.search(r'\[\[SPAN:(\d+),(\d+)\]\]', cell or "")
+            if not match:
+                continue
+            colspan = int(match.group(1))
+            for offset in range(1, colspan):
+                covered = col_index + offset
+                if (
+                    covered < len(next_row)
+                    and next_row[covered]
+                    and next_row[covered] != IDML_SPAN_COVERED
+                ):
+                    split = True
+                    break
+            if split:
+                break
+        if not split:
+            break
+        count = row_index + 2
+    return max(1, min(count, len(grid) - 1))
+
+
+def _docx_table_to_markdown(
+    table, heading="", caption_map=None, media_dir=None, image_index=None, image_names=None
+):
     """Render a Word table, preserving merges, cell lists/icons, and fill."""
     from docx.oxml.ns import qn
 
@@ -1476,6 +1583,7 @@ def _docx_table_to_markdown(table, heading="", caption_map=None, media_dir=None,
                 caption_map=caption_map,
                 media_dir=media_dir,
                 image_index=image_index,
+                image_names=image_names,
             )
             cells.append((col, span, vmerge(tc), cell_text))
             col += span
@@ -1549,7 +1657,7 @@ def _docx_table_to_markdown(table, heading="", caption_map=None, media_dir=None,
         if not first_has_continuing_merge and not _table_grid_is_vertical_header(grid):
             header_rows = 1
     if header_rows >= len(grid) and len(grid) > 1:
-        header_rows = 1
+        header_rows = _docx_multi_header_row_count(grid)
 
     heading = heading or getattr(table, "_convert_heading", "") or ""
     wide = _dita_table_should_be_extra_wide(max_col, heading)
@@ -3065,11 +3173,19 @@ def _should_emit_docx_list_marker(paragraph, text, next_block, prev_block=None):
     marker = _docx_list_marker(paragraph)
     if not marker or not text:
         return False
-    if _docx_force_plain_paragraph(text):
+    num_fmt = _get_docx_numbering_format(paragraph)
+    style_key = (
+        getattr(getattr(paragraph, "style", None), "name", "") or ""
+    ).lower()
+    explicit_bullet = (
+        bool(num_fmt and num_fmt[0] in {"bullet", "none"})
+        or "list bullet" in style_key
+    )
+    if _docx_force_plain_paragraph(text) and not explicit_bullet:
         return False
 
     compact = _normalize_docx_text(text)
-    if _looks_like_docx_heading_text(compact):
+    if _looks_like_docx_heading_text(compact) and not explicit_bullet:
         return False
     # A numbered paragraph sitting next to another item of the same list is a
     # real list item even when it is short and unpunctuated.
@@ -3182,7 +3298,9 @@ def _looks_like_docx_heading_text(text):
         return False
     if re.match(r'^[A-Za-z][A-Za-z0-9 ()/μ.-]*\s*=\s*.+$', compact):
         return False
-    if ANY_CAPTION_PREFIX_RE.match(compact):
+    if ANY_CAPTION_PREFIX_RE.match(compact) or TABLE_CAPTION_PREFIX_RE.match(compact):
+        return False
+    if CATALOG_CONTINUATION_RE.match(compact):
         return False
     if re.match(r'^(试剂|样本|步骤|操作|注意|提示|警告|小心|请勿|切勿)[:：]', compact):
         return False
@@ -3264,8 +3382,11 @@ def _infer_docx_heading_level(paragraph, text, next_block, style_name):
         return 0
 
     normalized_text = _normalize_docx_text(_clean_navtitle(_strip_md_bold(text)))
-    is_table_title = bool(ANY_CAPTION_PREFIX_RE.match(normalized_text))
-    if is_table_title:
+    is_table_title = bool(
+        ANY_CAPTION_PREFIX_RE.match(normalized_text)
+        or TABLE_CAPTION_PREFIX_RE.match(normalized_text)
+    )
+    if is_table_title or CATALOG_CONTINUATION_RE.match(normalized_text):
         return 0
 
     forced_level = _docx_forced_heading_level(normalized_text)
@@ -3283,7 +3404,7 @@ def _infer_docx_heading_level(paragraph, text, next_block, style_name):
 
     num_fmt = _get_docx_numbering_format(paragraph)
     compact = normalized_text
-    if num_fmt:
+    if num_fmt and num_fmt[0]:
         fmt, indent_level = num_fmt
         # Word often numbers plain list items with the same decimal numbering
         # used by headings, so only treat it as a heading when the text itself
@@ -3297,6 +3418,20 @@ def _infer_docx_heading_level(paragraph, text, next_block, style_name):
         )
         if looks_like_heading:
             return min(indent_level + 1, 6)
+        # A numbered/bulleted list item stays body text. Word often reuses
+        # decimal numbering for lists, so do not fall through to the generic
+        # heading-text heuristic and promote "1. ..." list items.
+        return 0
+
+    style_key = (style_name or "").strip().lower()
+    if (
+        "list" in style_key
+        and not _docx_numbered_heading_level(compact)
+    ):
+        # List paragraphs whose text ends in a parenthetical (for example
+        # "CycloneSEQ G400-ER测序试剂盒 (Cat. No. H940-000055)") are items,
+        # not nested topics.
+        return 0
 
     if _looks_like_docx_heading_text(compact):
         numbered_level = _docx_numbered_heading_level(compact)
@@ -3312,6 +3447,7 @@ def _infer_docx_heading_level(paragraph, text, next_block, style_name):
         and not _docx_paragraph_is_fully_bold(paragraph)
         and not re.search(r'[，。；]', compact)
         and not compact.endswith(("：", ":"))
+        and not CATALOG_CONTINUATION_RE.match(compact)
         and not _is_numbering_only_line(compact)
     )
     if inferred_heading:
@@ -3320,24 +3456,33 @@ def _infer_docx_heading_level(paragraph, text, next_block, style_name):
     return 0
 
 
-def _materialize_docx_image(paragraph, rel_id, media_dir, image_index):
+def _materialize_docx_image(paragraph, rel_id, media_dir, image_index, image_names=None):
     image_part = paragraph.part.related_parts.get(rel_id)
     if not image_part:
         return None, image_index
     ext = os.path.splitext(str(getattr(image_part, "partname", "")))[1] or ".png"
-    file_name = f"docx_image_{image_index:03d}{ext.lower()}"
+    file_name = ""
+    if image_names:
+        part_key = str(getattr(image_part, "partname", "")).lstrip("/")
+        mapped_name = image_names.get(part_key) or image_names.get(f"/{part_key}")
+        if mapped_name:
+            file_name = os.path.basename(str(mapped_name).replace("\\", "/"))
+    if not file_name:
+        file_name = f"docx_image_{image_index:03d}{ext.lower()}"
     file_path = os.path.join(media_dir, file_name)
     with open(file_path, "wb") as f:
         f.write(image_part.blob)
     return file_path, image_index + 1
 
 
-def _extract_docx_paragraph_images(paragraph, media_dir, image_index):
+def _extract_docx_paragraph_images(paragraph, media_dir, image_index, image_names=None):
     image_refs = []
     for kind, value in _docx_paragraph_segments(paragraph):
         if kind != "image":
             continue
-        file_path, image_index = _materialize_docx_image(paragraph, value, media_dir, image_index)
+        file_path, image_index = _materialize_docx_image(
+            paragraph, value, media_dir, image_index, image_names=image_names
+        )
         if file_path:
             image_refs.append(file_path)
     return image_refs, image_index
@@ -3513,6 +3658,16 @@ def _append_docx_list_continuation(lines, text, paragraph):
     """Join a numId=0 List Paragraph onto the previous list item."""
     if not text:
         return False
+    if (
+        TABLE_CAPTION_PREFIX_RE.match(text)
+        or FIGURE_CAPTION_PREFIX_RE.match(text)
+        or CATALOG_CONTINUATION_RE.match(text)
+    ):
+        return False
+    style_key = (getattr(getattr(paragraph, "style", None), "name", "") or "").lower()
+    if "list bullet" in style_key or "list number" in style_key:
+        # A paragraph explicitly styled as a list item starts its own item.
+        return False
     if not (
         _docx_numbering_disabled(paragraph)
         or (
@@ -3542,6 +3697,16 @@ def _docx_to_markdown(file_path):
     _accept_docx_tracked_changes(doc)
     media_dir = os.path.splitext(file_path)[0] + "_media"
     _ensure_dir(media_dir)
+    image_names = {}
+    image_names_path = os.path.splitext(file_path)[0] + "_image_names.json"
+    if os.path.isfile(image_names_path):
+        try:
+            with open(image_names_path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                image_names = loaded
+        except Exception:
+            image_names = {}
 
     blocks = list(_iter_docx_blocks(doc))
     lines = []
@@ -3580,7 +3745,9 @@ def _docx_to_markdown(file_path):
                 if kind == "text":
                     ordered_segments.append(("text", value))
                     continue
-                file_path, image_index = _materialize_docx_image(block, value, media_dir, image_index)
+                file_path, image_index = _materialize_docx_image(
+                    block, value, media_dir, image_index, image_names=image_names
+                )
                 if file_path:
                     image_refs.append(file_path)
                     ordered_segments.append(("image", file_path))
@@ -3729,6 +3896,7 @@ def _docx_to_markdown(file_path):
                 caption_map=caption_map,
                 media_dir=media_dir,
                 image_index=image_index_holder,
+                image_names=image_names,
             )
             image_index = image_index_holder[0]
             if table_lines:
@@ -3885,11 +4053,15 @@ def _split_leading_docx_subheading(content):
         or re.match(r'^[-*+]\s+', normalized_line)
         or TABLE_CAPTION_PREFIX_RE.match(normalized_line)
         or FIGURE_CAPTION_PREFIX_RE.match(normalized_line)
+        or CATALOG_CONTINUATION_RE.match(normalized_line)
         # Table group labels such as "测序仪：MGISEQ-2000RS" are body text.
         or re.search(r'[:：]', normalized_line)
         or re.match(r'^(试剂|样本|步骤|操作|注意|提示|警告|小心|请勿|切勿)[:：]', normalized_line)
         or re.search(r'[.!?;:：，。)]$', normalized_line)
         or re.search(r'[，。；]', normalized_line)
+        # Lead-in sentences such as "cDNA文库结构如下图所示" introduce a
+        # following figure/table; they stay in the parent topic body.
+        or re.search(r'(?:如下|下述|下列|下图|下表|所示|见下图|见下表)\s*$', normalized_line)
         or (re.search(r'注意事项', normalized_line) and not re.match(r'^\d+', normalized_line))
         # Index letter headings ("B", "C") are body grouping labels.
         or re.fullmatch(r'[A-Za-z]', normalized_line)
@@ -7314,6 +7486,111 @@ def _merge_external_assets_into_idml(idml_path, extra_paths):
     return out_path
 
 
+def _figure_number_from_asset_name(name):
+    match = re.search(r"(?<!\d)图\s*(\d+)", os.path.basename(name or ""))
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_docx_figure_assets(extra_paths):
+    """Map figure number -> (original basename, bytes) from the supplied image pack."""
+    assets = {}
+    for extra_path in extra_paths or []:
+        for entry_name, data in _collect_asset_entries(extra_path):
+            base = os.path.basename(entry_name)
+            figure_number = _figure_number_from_asset_name(base)
+            if figure_number is None or figure_number in assets:
+                continue
+            assets[figure_number] = (base, data)
+    return assets
+
+
+def _docx_figure_media_candidates(docx_path, expected_count):
+    """Return media parts that look like body figures, in document order."""
+    from PIL import Image
+
+    raster = []
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            media_names = [
+                name for name in zf.namelist()
+                if name.startswith("word/media/") and not name.endswith("/")
+            ]
+            for name in media_names:
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in IDML_IME_IMAGE_EXTS or ext == ".svg":
+                    continue
+                try:
+                    with Image.open(io.BytesIO(zf.read(name))) as img:
+                        width, height = img.size
+                except Exception:
+                    continue
+                raster.append((name, width, height, width * height))
+    except zipfile.BadZipFile:
+        return []
+
+    def _media_order(item):
+        match = re.search(r"(\d+)", os.path.basename(item[0]))
+        return (int(match.group(1)) if match else 10 ** 9, item[0])
+
+    if not expected_count or len(raster) < expected_count:
+        return []
+    # Drop note icons and the back-cover logo when there are enough large
+    # images to cover every figure in the supplied pack.
+    large = [item for item in raster if max(item[1], item[2]) > 280]
+    if len(large) >= expected_count:
+        chosen = large
+    else:
+        chosen = sorted(raster, key=lambda item: item[3], reverse=True)[:expected_count]
+    if len(chosen) != expected_count:
+        return []
+    return [item[0] for item in sorted(chosen, key=_media_order)]
+
+
+def _prepare_docx_pipeline_source(docx_path, extra_asset_paths=None):
+    """Replace Word body figures with the supplied image pack, keeping source names."""
+    assets = _collect_docx_figure_assets(extra_asset_paths)
+    if not assets:
+        return docx_path
+
+    figure_numbers = sorted(assets)
+    candidates = _docx_figure_media_candidates(docx_path, len(figure_numbers))
+    if len(candidates) != len(figure_numbers):
+        return docx_path
+
+    replacements = {}
+    image_names = {}
+    for figure_number, media_name in zip(figure_numbers, candidates):
+        original_name, data = assets[figure_number]
+        replacements[media_name] = data
+        image_names[media_name] = original_name
+        image_names[f"/{media_name}"] = original_name
+
+    _ensure_dir(UPLOAD_DIR)
+    out_path = os.path.join(
+        UPLOAD_DIR,
+        f"docx_{int(time.time() * 1000)}_{os.path.basename(docx_path)}",
+    )
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(
+            out_path, "w", zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                data = replacements.get(item.filename)
+                if data is None:
+                    data = zin.read(item.filename)
+                zout.writestr(item, data)
+        with open(os.path.splitext(out_path)[0] + "_image_names.json", "w", encoding="utf-8") as handle:
+            json.dump(image_names, handle, ensure_ascii=False, indent=2)
+    except Exception:
+        return docx_path
+    return out_path
+
+
 def _prepare_pipeline_source(source_format, kept_source_path, extra_asset_paths=None):
     """Return a working source path. kept_source_path itself is never deleted here."""
     if source_format != "idml":
@@ -7577,6 +7854,26 @@ def _cover_manual_name(blob, dita_lang="en-US"):
     return "使用说明书" if lang_zh else "Instructions for Use"
 
 
+COMPANY_NAME_RE = re.compile(
+    r'((?:深圳|武汉|青岛|北京|上海|广州|苏州|杭州|成都|南京)?'
+    r'华大智造(?:科技|生物|医学|智造)?'
+    r'(?:股份有限公司|有限责任公司|有限公司))'
+)
+
+
+def _detect_company_name(blob):
+    """Return the first Chinese MGI company name found in the source."""
+    match = COMPANY_NAME_RE.search(blob or "")
+    return match.group(1) if match else ""
+
+
+def _replace_company_names(text, company):
+    """Force every Chinese MGI company name in text to the source company."""
+    if not text or not company:
+        return text
+    return COMPANY_NAME_RE.sub(lambda _match: company, text)
+
+
 def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
     """Fill cover Part No., manual name, version, model, and product name."""
     fields = {}
@@ -7652,12 +7949,16 @@ def _extract_cover_fields(file_path, source_content="", dita_lang="en-US"):
         model_match = re.search(r'(αCube\s+BioXpert|\balphaCube\s+BioXpert\b)', blob)
         if model_match:
             fields["product_model"] = model_match.group(1)
-    company_match = re.search(
-        r'((?:Shenzhen|Wuhan|Qingdao)[^\n]{0,90}?Co\.,?\s*Ltd\.)',
-        blob,
-    )
-    if company_match:
-        fields["company"] = re.sub(r'\s+', " ", company_match.group(1)).strip()
+    chinese_company = _detect_company_name(blob)
+    if chinese_company:
+        fields["company"] = chinese_company
+    else:
+        company_match = re.search(
+            r'((?:Shenzhen|Wuhan|Qingdao)[^\n]{0,90}?Co\.,?\s*Ltd\.)',
+            blob,
+        )
+        if company_match:
+            fields["company"] = re.sub(r'\s+', " ", company_match.group(1)).strip()
     return fields
 
 
@@ -7712,6 +8013,7 @@ def _patch_template_cover_fields(cover_xml, fields):
     company = fields.get("company")
     if company:
         escaped = _escape_xml_attr(company)
+        xml = _replace_company_names(xml, company)
         xml = re.sub(
             r'(<p\b[^>]*outputclass="company"[^>]*>)(.*?)(</p>)',
             rf'\1{escaped}\3',
@@ -8744,6 +9046,41 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
         body_parts[idx] = fig
         return True
 
+    def _attach_trailing_table_title(title):
+        """Attach a caption that follows its table to the previous table."""
+        normalized = _normalize_table_title(title)
+        if not normalized:
+            return False
+        idx = len(body_parts) - 1
+        while idx >= 0 and not (body_parts[idx] or "").strip():
+            idx -= 1
+        if idx < 0:
+            return False
+        part = body_parts[idx]
+        if (
+            not isinstance(part, str)
+            or "<table" not in part
+            or "<title" in part
+            or not part.rstrip().endswith("</table>")
+        ):
+            return False
+        match = re.match(r'\s*<table\b[^>]*>', part)
+        if not match:
+            return False
+        title_xml = (
+            f'\n          <title>{_restore_inline_run_markup(normalized)}</title>'
+        )
+        body_parts[idx] = (
+            part[:match.end()] + title_xml + part[match.end():]
+        )
+        return True
+
+    def _next_line_starts_table(line):
+        stripped = (line or "").strip()
+        return stripped.startswith("|") or stripped.startswith((
+            "[[THEAD:", "[[COLW:", "[[TWIDE:", "[[ROWHEADER:",
+        ))
+
     def _flush_pending_table():
         nonlocal in_table, table_rows, pending_table_title, pending_table_caption_only
         nonlocal pending_table_header_rows, pending_table_wide, pending_table_colwidths
@@ -8883,11 +9220,15 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 return "<p></p>"
             return "".join(chunks)
 
-        def _dita_table_entry_xml(cell_text, attrs=""):
+        def _dita_table_entry_xml(cell_text, attrs="", in_header=False):
             stripped = (cell_text or "").strip()
             bg_match = IDML_BG_MARK_RE.search(stripped)
             if bg_match:
-                attrs += f' vf:bgcolor="{bg_match.group(1)}"'
+                # IME's PDF export renders cells with vf:bgcolor using white
+                # text; keep header/stub cells unshaded so their text stays
+                # visible, matching the working revision-history table.
+                if not in_header:
+                    attrs += f' vf:bgcolor="{bg_match.group(1)}"'
                 stripped = IDML_BG_MARK_RE.sub("", stripped).strip()
                 cell_text = IDML_BG_MARK_RE.sub("", cell_text or "")
             if IDML_FIGCAP_MARKER in stripped:
@@ -8945,7 +9286,7 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 return f"<entry{attrs}>{_dita_p_xml(stripped)}</entry>"
             return f"<entry{attrs}><p>{restored}</p></entry>"
 
-        def _emit_span_row_entries(row, indent):
+        def _emit_span_row_entries(row, indent, in_header=False):
             entries = []
             col = 0
             # [[SPANC]] after a same-row colspan already advanced `col`;
@@ -8967,7 +9308,12 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                     pending_hspan += max(0, colspan - 1)
                 if rowspan > 1:
                     attrs += f' morerows="{rowspan - 1}"'
-                entries.append(f'{indent}{_dita_table_entry_xml(text, attrs)}')
+                cell_is_header = in_header or (
+                    rowheader == "firstcol" and col == 0
+                )
+                entries.append(
+                    f'{indent}{_dita_table_entry_xml(text, attrs, in_header=cell_is_header)}'
+                )
                 col += colspan
             return entries
         # IDML/Word callout boxes (warning, tip) surface as a single-column
@@ -9068,10 +9414,14 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
             for row in filtered_rows[:header_rows]:
                 table_xml.append('              <row>')
                 if has_spans:
-                    table_xml.extend(_emit_span_row_entries(row, '                '))
+                    table_xml.extend(
+                        _emit_span_row_entries(row, '                ', in_header=True)
+                    )
                 else:
                     for c in row:
-                        table_xml.append(f'                {_dita_table_entry_xml(c)}')
+                        table_xml.append(
+                            f'                {_dita_table_entry_xml(c, in_header=True)}'
+                        )
                     empty_needed = cols - len(row)
                     for _ in range(empty_needed):
                         table_xml.append('                <entry></entry>')
@@ -9083,8 +9433,10 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 if has_spans:
                     table_xml.extend(_emit_span_row_entries(row, '                '))
                 else:
-                    for c in row:
-                        table_xml.append(f'                {_dita_table_entry_xml(c)}')
+                    for c_index, c in enumerate(row):
+                        table_xml.append(
+                            f'                {_dita_table_entry_xml(c, in_header=(rowheader == "firstcol" and c_index == 0))}'
+                        )
                     empty_needed = cols - len(row)
                     for _ in range(empty_needed):
                         table_xml.append('                <entry></entry>')
@@ -9097,8 +9449,10 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 if has_spans:
                     table_xml.extend(_emit_span_row_entries(row, '                '))
                 else:
-                    for c in row:
-                        table_xml.append(f'                {_dita_table_entry_xml(c)}')
+                    for c_index, c in enumerate(row):
+                        table_xml.append(
+                            f'                {_dita_table_entry_xml(c, in_header=(rowheader == "firstcol" and c_index == 0))}'
+                        )
                 table_xml.append('              </row>')
             table_xml.append('            </tbody>')
         table_xml.append('          </tgroup>')
@@ -9116,6 +9470,18 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
         if not normalized:
             return False
         if normalized.startswith(("#", "!", "|")):
+            return False
+        visible = _note_visible_text(normalized)
+        if NOTE_ENUM_MARKER_RE.match(visible):
+            return False
+        if re.match(r'^(?:[-*+]\s+|\d+[.)]\s+)', visible):
+            return False
+        if re.match(
+            r'^(?:注意事项|其他注意事项|注意|提示|警告|小心|停止点|'
+            r'warning|caution|tips|danger|note|请勿|切勿)[:：]?',
+            visible,
+            re.IGNORECASE,
+        ):
             return False
         if TABLE_CAPTION_PREFIX_RE.match(normalized):
             return False
@@ -9306,10 +9672,29 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                 table_xml = _flush_pending_table()
                 if table_xml:
                     _append_block(table_xml)
+                if pending_table_caption_only:
+                    # A caption that could not attach to a previous table must
+                    # stay before the note instead of being folded into it.
+                    body_parts.append(
+                        f"        <p>{_restore_inline_run_markup(pending_table_caption_only)}</p>"
+                    )
+                    pending_table_title = None
+                    pending_table_caption_only = None
+                detail = note_xml.get("detail")
+                # Close a preceding step/list so a label-only note such as
+                # "提示：" owns the list that follows instead of the step
+                # (and any table) that comes before it.
+                if (
+                    in_list
+                    and not detail
+                    and re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", next_nonempty)
+                ):
+                    result = _flush_list()
+                    if result:
+                        _append_body(result)
                 pending_note_type = note_xml["pending_type"]
                 pending_note_label = note_xml.get("label")
                 pending_note_blocks = []
-                detail = note_xml.get("detail")
                 if detail:
                     pending_note_blocks.append(f'          <p>{_restore_inline_run_markup(detail)}</p>')
                 skip_next_note_icon_image = True
@@ -9329,6 +9714,14 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
             table_xml = _flush_pending_table()
             if table_xml:
                 _append_block(table_xml)
+            # Word sometimes places the caption after its table. Attach it to
+            # the table that was just emitted instead of leaving it pending,
+            # where it would absorb the following note or list lines.
+            if (
+                not _next_line_starts_table(next_nonempty)
+                and _attach_trailing_table_title(stripped)
+            ):
+                continue
             if in_list and list_type == "ol" and list_items:
                 pending_table_title = _normalize_table_title(stripped)
                 pending_table_caption_only = _strip_md_bold(_unescape_md(stripped))
@@ -9516,10 +9909,21 @@ def _content_to_dita_xml(section_title, section_content, dita_type, topic_id, di
                     table_xml = _flush_pending_table()
                     if table_xml:
                         _append_block(table_xml)
+                    detail = note_xml.get("detail")
+                    # A label-only note such as "提示：" owns the list that
+                    # follows it. Close any preceding step list first so the
+                    # step and its tables are not swallowed by the new note.
+                    if (
+                        in_list
+                        and not detail
+                        and re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", next_nonempty)
+                    ):
+                        result = _flush_list()
+                        if result:
+                            _append_body(result)
                     pending_note_type = note_xml["pending_type"]
                     pending_note_label = note_xml.get("label")
                     pending_note_blocks = []
-                    detail = note_xml.get("detail")
                     if detail:
                         pending_note_blocks.append(f'          <p>{_restore_inline_run_markup(detail)}</p>')
                     pending_image = None
@@ -10456,6 +10860,7 @@ def _derive_map_title(source_format, file_path, sections):
         stem = os.path.splitext(os.path.basename(file_path))[0]
         stem = re.sub(r'^src_\d+_', '', stem)
         stem = re.sub(r'^idml_\d+_', '', stem)
+        stem = re.sub(r'^docx_\d+_', '', stem)
         stem = stem.replace("_", " ").strip()
         if stem:
             return stem
@@ -10854,7 +11259,9 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
         written_topics = [topic for topic in topics_output if topic.get("filename") and topic.get("content")]
 
         url_map = _download_images_for_output(
-            images, output_base, preserve_names=(source_format == "idml")
+            images,
+            output_base,
+            preserve_names=(source_format in ("idml", "docx")),
         )
 
         if is_lossless_md_csv:
@@ -10882,8 +11289,18 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
             fm_xml = ""
             mfg_xml = ""
             template_referenced_files = set()
-            docx_media_files = set()
             verbatim_template_files = set()
+            company_name = _detect_company_name(
+                "\n".join(
+                    part for part in (source_content or "", skipped_cover_content or "")
+                    if part
+                )
+            )
+            if company_name:
+                for topic in topics_output:
+                    content = topic.get("content")
+                    if isinstance(content, str):
+                        topic["content"] = _replace_company_names(content, company_name)
             if template_parts and template_parts.get("frontmatter_xml"):
                 fm_xml, frontmatter_used_files = _rewrite_template_frontmatter(
                     template_parts["frontmatter_xml"], topics_output, reuse_options
@@ -10902,9 +11319,6 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
             if template_parts:
                 template_referenced_files = _collect_template_dita_refs(fm_xml, mfg_xml, safety_xml)
 
-            if source_format == "docx":
-                docx_media_files = _copy_docx_media_to_output(file_path, output_base)
-
             if template_parts:
                 cover_source = "\n".join(
                     part for part in (
@@ -10920,6 +11334,10 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
                     if fname.lower().endswith((".dita", ".xml", ".ditamap")):
                         try:
                             text_content = content.decode("utf-8", errors="ignore")
+                            if company_name:
+                                text_content = _replace_company_names(
+                                    text_content, company_name
+                                )
                             keep_verbatim = fname in template_referenced_files and _keep_reused_template_file(
                                 fname, text_content, reuse_options, _collect_template_dita_refs(safety_xml)
                             )
@@ -10996,7 +11414,7 @@ def _run_pipeline(task_id, db_session_factory, source_format, file_path, source_
             with open(os.path.join(output_base, map_filename), "w", encoding="utf-8") as f:
                 f.write("\n".join(map_lines))
 
-            _prune_unreferenced_output_images(output_base, keep_paths=docx_media_files)
+            _prune_unreferenced_output_images(output_base)
             if source_format == "idml":
                 sidecar = os.path.join(
                     os.path.splitext(file_path)[0] + "_idml_media",
@@ -11177,17 +11595,12 @@ async def start_conversion(
         raise HTTPException(status_code=400, detail="目标格式仅支持 dita、markdown 或 csv")
 
     ext = os.path.splitext(source_file.filename)[1].lower()
-    if ext not in [".md", ".markdown", ".docx", ".doc", ".csv", ".zip", ".idml"]:
-        raise HTTPException(status_code=400, detail="不支持的文件格式，请上传 .md、.csv、.docx、.idml 或包含 IDML 的 .zip 文件")
-
-    if ext in [".md", ".markdown"]:
-        source_format = "md"
-    elif ext == ".csv":
-        source_format = "csv"
-    elif ext in [".zip", ".idml"]:
-        source_format = "idml"
-    else:
-        source_format = "docx"
+    source_format = _source_format_for_extension(ext)
+    if not source_format:
+        raise HTTPException(
+            status_code=400,
+            detail="不支持的文件格式，请上传 .md、.csv、.docx、.wps、.idml 或包含 IDML 的 .zip 文件；旧版 .doc 请先另存为 .docx",
+        )
 
     if source_format == "csv" and target_format != "markdown":
         raise HTTPException(status_code=400, detail="CSV 源文件当前仅支持转换为 markdown")
@@ -11247,6 +11660,11 @@ async def start_conversion(
             raise HTTPException(status_code=400, detail="压缩包中未找到 .idml 文件；.indd 无法直接解析，请导出 IDML 后重试")
         if extra_paths:
             source_path = pipeline_file_path
+    elif source_format == "docx" and extra_paths:
+        prepared_path = _prepare_docx_pipeline_source(source_path, extra_paths)
+        if prepared_path and os.path.abspath(prepared_path) != os.path.abspath(source_path):
+            pipeline_file_path = prepared_path
+            source_path = prepared_path
 
     source_content = ""
 
