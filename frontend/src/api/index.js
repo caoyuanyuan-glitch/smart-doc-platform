@@ -375,6 +375,13 @@ polishLabAPI.listDiagnoseCandidates = (params = {}) => instance.get('/polish-lab
 polishLabAPI.importDiagnoseCandidate = (id, payload = {}) => instance.post(`/polish-lab/diagnose-candidates/${id}/import`, payload)
 polishLabAPI.dismissDiagnoseCandidate = (id) => instance.post(`/polish-lab/diagnose-candidates/${id}/dismiss`)
 
+export const notificationAPI = {
+  list: (limit = 50) => instance.get('/notifications', { params: { limit } }),
+  unreadCount: () => instance.get('/notifications/unread-count'),
+  markRead: (id) => instance.post(`/notifications/${id}/read`),
+  markAllRead: () => instance.post('/notifications/read-all')
+}
+
 export const qaAPI = {
   ask: (documentId, question) => instance.post(`/qa/${documentId}`, {}, { params: { question } }),
   askGeneral: (question, knowledgeIds = [], sessionId = null) => instance.post('/qa/general', { question, knowledge_ids: knowledgeIds, session_id: sessionId }),

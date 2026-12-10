@@ -1,9 +1,12 @@
+import logging
+
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from app.models.review import Review
 from app.models.issue import Issue
 from app.models.document import Document
 from app.models.false_positive_memory import FalsePositiveMemory
+from app.models.notification import Notification
 from app.schemas.review import ReviewCreate, IssueCreate, IssueUpdate
 from datetime import datetime
 
@@ -95,17 +98,49 @@ def get_reviews(db: Session, document_id: int = None, skip: int = 0, limit: int 
         query = query.filter(Review.document_id == document_id)
     return query.order_by(Review.id.desc()).offset(skip).limit(limit).all()
 
+_REVIEW_NOTIFICATION_TITLES = {
+    "completed": "审核完成",
+    "failed": "审核失败",
+    "cancelled": "审核已停止",
+}
+_REVIEW_TERMINAL_STATUSES = set(_REVIEW_NOTIFICATION_TITLES)
+
+
+def _write_review_notification(db: Session, review, status: str, summary: str) -> None:
+    """审核终态唯一写入口：一条任务只通知一次。"""
+    try:
+        user_id = getattr(review, "requested_by", None)
+        if not user_id:
+            document = db.query(Document).filter(Document.id == review.document_id).first()
+            user_id = getattr(document, "user_id", None)
+        if not user_id:
+            return
+        db.add(Notification(
+            user_id=user_id,
+            type="review",
+            title=_REVIEW_NOTIFICATION_TITLES.get(status, "审核任务通知"),
+            content=(summary or "")[:500],
+            related_review_id=review.id,
+            is_read=False,
+        ))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("写入审核通知失败 review_id=%s: %s", review.id, exc)
+
+
 def update_review_status(db: Session, review_id: int, status: str, total_issues: int = 0, summary: str = ""):
     review = db.query(Review).filter(Review.id == review_id).first()
     if review:
+        previous_status = review.status
         review.status = status
         review.total_issues = total_issues
         review.summary = summary
         if status == "running" and not getattr(review, "started_at", None):
             review.started_at = datetime.utcnow()
         review.heartbeat_at = datetime.utcnow()
-        if status in {"completed", "failed", "cancelled"}:
+        if status in _REVIEW_TERMINAL_STATUSES:
             review.completed_at = datetime.utcnow()
+            if previous_status not in _REVIEW_TERMINAL_STATUSES:
+                _write_review_notification(db, review, status, summary)
         db.commit()
         db.refresh(review)
     return review

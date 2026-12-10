@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import os
@@ -9,8 +10,38 @@ bootstrap_runtime_env()
 
 SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ensure_runtime_db_path()}")
 
+_URL = make_url(SQLALCHEMY_DATABASE_URL)
+_IS_SQLITE = _URL.get_backend_name() == "sqlite"
+# sqlite:// 与 sqlite:///:memory: 都是内存库；两者都不能传 pool_size/max_overflow。
+_IS_MEMORY_DB = (_URL.database in (None, "", ":memory:")) or (":memory:" in SQLALCHEMY_DATABASE_URL)
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    """坏配置不能让后端在 import 期崩掉。"""
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# 审核任务并发时会同时占用多个连接。默认 pool_size=5 / max_overflow=10 /
+# pool_timeout=30 太小，队列打满后会抛
+# "QueuePool limit of size 5 overflow 10 reached, connection timed out"，
+# 并让所有接口一起排队挂住。这里改为可配置，默认放大到 20 / 40 / 60s。
+_CONNECT_ARGS = {"check_same_thread": False} if _IS_SQLITE else {}
+if _IS_SQLITE:
+    # 文件库写入天然串行，给足等待时间，避免直接抛 database is locked
+    _CONNECT_ARGS["timeout"] = _env_int("SQLITE_BUSY_TIMEOUT", 30, 1)
+
+_POOL_KWARGS = {} if _IS_MEMORY_DB else {
+    "pool_size": _env_int("DB_POOL_SIZE", 20, 1),
+    "max_overflow": _env_int("DB_MAX_OVERFLOW", 40, 0),
+    "pool_timeout": _env_int("DB_POOL_TIMEOUT", 60, 1),
+    "pool_recycle": _env_int("DB_POOL_RECYCLE", 1800, 0),
+    "pool_pre_ping": True,
+}
+
 engine = create_engine(
-    SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
+    SQLALCHEMY_DATABASE_URL, connect_args=_CONNECT_ARGS, **_POOL_KWARGS
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -37,6 +68,14 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
     if SQLALCHEMY_DATABASE_URL.startswith("sqlite"):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # WAL 允许读操作与写操作并行，长审核任务落库时不再阻塞列表接口；
+        # busy_timeout 让写锁等待而不是立刻报 database is locked。
+        try:
+            if not _IS_MEMORY_DB:
+                cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute(f"PRAGMA busy_timeout={_env_int('SQLITE_BUSY_TIMEOUT', 30, 1) * 1000}")
+        except Exception:
+            pass
         cursor.close()
 
 
@@ -89,6 +128,10 @@ def _ensure_legacy_sqlite_columns():
         'worker_id': "ALTER TABLE reviews ADD COLUMN worker_id VARCHAR",
         'started_at': "ALTER TABLE reviews ADD COLUMN started_at DATETIME",
         'filter_mode': "ALTER TABLE reviews ADD COLUMN filter_mode VARCHAR DEFAULT 'pipeline'",
+        'visual_document_id': "ALTER TABLE reviews ADD COLUMN visual_document_id INTEGER",
+        'pairing_confirmed': "ALTER TABLE reviews ADD COLUMN pairing_confirmed BOOLEAN DEFAULT 0",
+        'providers_json': "ALTER TABLE reviews ADD COLUMN providers_json TEXT",
+        'requested_by': "ALTER TABLE reviews ADD COLUMN requested_by INTEGER",
     }
     for column_name, stmt in review_extra.items():
         if review_columns and column_name not in review_columns:
@@ -515,6 +558,7 @@ def create_tables():
     from app.models import cat_diagnose_record_lab
     from app.models import user, document, review, issue, rule, audit_basis, term, compare_task, compare_diff, compare_config, memory, translation_doc, knowledge, polished_document, convert_task, convert_rule, polish_feedback, qa_feedback, qa_history, audit_trace, competitor_task, competitor_comparison, cat_analysis_session, cat_decision_record, false_positive_memory
     from app.models import review_backtest_run
+    from app.models import notification
     Base.metadata.create_all(bind=engine)
     _ensure_legacy_sqlite_columns()
     _ensure_review_foreign_keys()

@@ -2864,6 +2864,7 @@ async function startReview(documentId) {
       visual_document_id: visualDocumentId || undefined
     })
     const reviewId = response.data.review_id
+    const taskStatus = response.data.status || 'running'
     const statusMessage = response.data.message || '审核任务已创建，正在初始化...'
 
     if (response.data.status === 'completed') {
@@ -2883,16 +2884,16 @@ async function startReview(documentId) {
     
     docReviewStatus[documentId] = {
       review_id: reviewId,
-      status: 'running',
+      status: taskStatus,
       progress: 0,
       message: statusMessage
     }
     upsertReviewSnapshot(documentReviews, {
       id: reviewId,
       document_id: documentId,
-      status: 'running',
+      status: taskStatus,
       mode: reviewMode.value,
-      progress: { status: 'running', progress: 0, message: statusMessage },
+      progress: { status: taskStatus, progress: 0, message: statusMessage },
       total_issues: 0,
       created_at: new Date().toISOString(),
     })
@@ -2957,9 +2958,9 @@ async function startSnippetReview() {
     upsertReviewSnapshot(documentReviews, {
       id: reviewId,
       document_id: documentId,
-      status: 'running',
+      status: response.data.status || 'running',
       mode: `snippet:${reviewMode.value}`,
-      progress: { status: 'running', progress: 0, message: statusMessage },
+      progress: { status: response.data.status || 'running', progress: 0, message: statusMessage },
       total_issues: 0,
       created_at: new Date().toISOString(),
     })
