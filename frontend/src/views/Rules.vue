@@ -43,7 +43,8 @@
           <el-input v-model="ruleForm.description" />
         </el-form-item>
         <el-form-item label="正则表达式">
-          <el-input v-model="ruleForm.regex" />
+          <el-input v-model="ruleForm.regex" @blur="validateRegex" />
+          <div v-if="regexError" class="el-form-item__error">{{ regexError }}</div>
         </el-form-item>
         <el-form-item label="示例">
           <el-input v-model="ruleForm.example" />
@@ -65,6 +66,7 @@ import { ElMessage } from 'element-plus'
 const rules = ref([])
 const showAddModal = ref(false)
 const editingRule = ref(null)
+const regexError = ref('')
 
 const ruleForm = ref({
   rule_no: '',
@@ -87,7 +89,25 @@ async function loadRules() {
   }
 }
 
+function validateRegex() {
+  const pattern = String(ruleForm.value.regex || '')
+  if (!pattern) {
+    regexError.value = ''
+    return true
+  }
+  try {
+    // eslint-disable-next-line no-new
+    new RegExp(pattern)
+    regexError.value = ''
+    return true
+  } catch (error) {
+    regexError.value = `正则表达式不合法: ${error.message}`
+    return false
+  }
+}
+
 function editRule(rule) {
+  regexError.value = ''
   editingRule.value = rule
   ruleForm.value = {
     rule_no: rule.rule_no,
@@ -100,6 +120,10 @@ function editRule(rule) {
 }
 
 async function saveRule() {
+  if (!validateRegex()) {
+    ElMessage.error(regexError.value)
+    return
+  }
   try {
     if (editingRule.value) {
       await rulesAPI.update(editingRule.value.id, ruleForm.value)
@@ -110,6 +134,7 @@ async function saveRule() {
     }
     showAddModal.value = false
     editingRule.value = null
+    regexError.value = ''
     ruleForm.value = { rule_no: '', category: '', description: '', regex: '', example: '' }
     loadRules()
   } catch (error) {

@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from io import BytesIO
 
@@ -10,6 +11,16 @@ from app.crud.rule import create_rule, get_rule, get_rule_by_no, get_rules, upda
 from app.schemas.rule import Rule, RuleCreate, RuleUpdate
 
 router = APIRouter(dependencies=[Depends(require_admin)])
+
+
+def _validate_rule_regex(pattern: str | None):
+    if pattern is None:
+        return
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise HTTPException(status_code=400, detail=f"正则表达式不合法: {exc}")
+
 
 # 规则库的导入导出统一使用 Excel，列顺序与页面字段一一对应。
 RULE_EXPORT_COLUMNS = (
@@ -125,6 +136,7 @@ def _xlsx_response(workbook, filename):
 
 @router.post("/", response_model=Rule)
 async def create_new_rule(rule: RuleCreate, db: Session = Depends(get_db)):
+    _validate_rule_regex(rule.regex)
     existing = get_rule_by_no(db, rule.rule_no)
     if existing:
         raise HTTPException(status_code=400, detail="Rule already exists")
@@ -244,6 +256,7 @@ async def read_rule(rule_id: int, db: Session = Depends(get_db)):
 
 @router.put("/{rule_id}", response_model=Rule)
 async def update_existing_rule(rule_id: int, rule_update: RuleUpdate, db: Session = Depends(get_db)):
+    _validate_rule_regex(rule_update.regex)
     rule = update_rule(db, rule_id=rule_id, rule_update=rule_update)
     if not rule:
         raise HTTPException(status_code=404, detail="Rule not found")
