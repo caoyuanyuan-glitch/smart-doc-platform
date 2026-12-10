@@ -200,6 +200,7 @@ export const reviewAPI = {
     return instance.post('/review/supplements/import', formData, { timeout: 300000, headers: { 'Content-Type': 'multipart/form-data' } })
   },
   clusterSupplements: (params = {}) => instance.get('/review/supplements/cluster', { params }),
+  learningEffect: (days = 30) => instance.get('/review/supplements/learning-effect', { params: { days } }),
   convertSupplement: (id) => instance.post(`/review/supplements/${id}/convert-rule`),
   enableSupplementRule: (id) => instance.post(`/review/supplements/${id}/enable-rule`),
   disableSupplementRule: (id) => instance.post(`/review/supplements/${id}/disable-rule`),

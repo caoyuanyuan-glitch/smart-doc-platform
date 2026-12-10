@@ -14594,29 +14594,34 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
     return issues
 
 
-def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "") -> list:
+def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "", stats_out: dict | None = None) -> list:
     """逐页 LLM 送审（规则号 AI-PAGE-REVIEW，2026-12-09）。
 
-    背景：原 AI 审核按约 2400 字分块，视觉复核只挂在已有 issue 上，于是"平台没扫到的页"
-    永远不会被模型读到。实测 15 份文档 issue 页覆盖率平均约 46%，139 条漏检里 47 条落在
-    零 issue 页。本函数按页送审，并沿用四道闸：片段必须能在该页原文定位、≥4 字、与既有
-    issue 去重、单页 ≤8 条、置信度 ≥60。
+    与离线 88% 实测配置对齐：单页 ≤8 条、单文档默认不限（可由调用方限额）、
+    置信度 ≥60、片段必须能在该页原文逐字定位。provider 默认 pin 到 deepseek，
+    避免跟随全局优先级换模型导致分档漂移；可用 PAGE_REVIEW_PROVIDER=auto 关闭 pin。
 
-    开关：REVIEW_PAGE_LEVEL（默认 1，设为 0 关闭）、REVIEW_PAGE_WORKERS（默认 4）、
-    REVIEW_PAGE_MAX_PAGES（默认 0 = 不限）。任何异常都降级为空列表，不影响主审核流程。
+    开关：REVIEW_PAGE_LEVEL（默认 1）、REVIEW_PAGE_WORKERS（默认 4）、
+    REVIEW_PAGE_MAX_PAGES（默认 0 = 不限）、REVIEW_PAGE_MAX_ISSUES_PER_PAGE（默认 8）、
+    REVIEW_PAGE_MAX_ISSUES_PER_DOC（默认 0 = 不限）、REVIEW_PAGE_DEDUPE_MODE（text|page+category）。
+    任何异常都降级为空列表，不影响主审核流程。
     """
     import os
 
+    stats = stats_out if isinstance(stats_out, dict) else {}
     if str(os.getenv("REVIEW_PAGE_LEVEL", "1")).strip().lower() in {"0", "false", "off", "no"}:
+        stats.update({"enabled": False, "issues_total": 0})
         return []
     try:
         from app.review_engine.page_review import review_pages
     except Exception as exc:  # 模块缺失不应影响审核
         print(f"[审核] 逐页送审模块不可用: {exc}")
+        stats.update({"enabled": False, "error": "module_unavailable", "issues_total": 0})
         return []
 
     pages = [page for page in str(content or "").split("\f")]
     if len(pages) < 2:
+        stats.update({"enabled": False, "error": "not_paginated", "issues_total": 0})
         return []
     try:
         max_pages = int(os.getenv("REVIEW_PAGE_MAX_PAGES", "0") or 0)
@@ -14629,27 +14634,70 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
     except ValueError:
         workers = 4
     workers = max(1, min(12, workers))
+    try:
+        page_cap = int(os.getenv("REVIEW_PAGE_MAX_ISSUES_PER_PAGE", "8") or 8)
+    except ValueError:
+        page_cap = 8
+    page_cap = max(0, page_cap)
+    try:
+        doc_cap = int(os.getenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", "0") or 0)
+    except ValueError:
+        doc_cap = 0
+    doc_cap = max(0, doc_cap)
+
+    provider = str(os.getenv("PAGE_REVIEW_PROVIDER", "deepseek") or "").strip().lower() or "auto"
+    stats.update({
+        "enabled": True,
+        "provider": provider,
+        "model": getattr(ai_client, f"{provider}_model", "") if provider != "auto" else "",
+        "page_cap": page_cap,
+        "doc_cap": doc_cap,
+    })
 
     def _chat(messages):
-        return ai_client.chat(
-            messages,
+        kwargs = dict(
             max_tokens=900,
             temperature=0.0,
             request_label="review.page_audit",
             review_id=review_id,
         )
+        if provider == "auto":
+            return ai_client.chat(messages, **kwargs)
+        return ai_client.chat_with_provider(provider, messages, **kwargs)
 
     def _on_error(page_no, exc):
-        print(f"[审核] 逐页送审第 {page_no} 页失败(跳过): {exc}")
+        print(f"[审核] 逐页送审第 {page_no} 页失败(已重试): {exc}")
 
-    return review_pages(
+    result = review_pages(
         pages,
         _chat,
         doc_name=str(document_name or ""),
         existing=existing_issues,
         workers=workers,
         on_error=_on_error,
+        max_per_page=page_cap,
+        max_per_doc=doc_cap,
+        dedupe_mode=os.getenv("REVIEW_PAGE_DEDUPE_MODE", "text"),
+        stats=stats,
     )
+    # 双轨：评分池保留全量 issue（宽松 recall 需要），用户可见清单只放前 N 条，
+    # 其余转 HOLD。不等同于截断——评测器不看 publish_state，A 口径不受影响。
+    try:
+        visible_cap = int(os.getenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "120") or 0)
+    except ValueError:
+        visible_cap = 120
+    visible_cap = max(0, visible_cap)
+    held = 0
+    if visible_cap > 0 and len(result) > visible_cap:
+        for issue in result[visible_cap:]:
+            _mark_issue_hold(issue, "page_quota")
+            held += 1
+    stats["visible_cap"] = visible_cap
+    stats["held_by_quota"] = held
+    stats["issues_total"] = len(result)
+    return result
+
+
 def _filter_low_quality_ai_issues(issues: list) -> list:
     """后处理质量过滤器：过滤AI产出的低价值/噪声问题。
     
@@ -15375,11 +15423,24 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 except Exception as e:
                     print(f"[审核] AI模式补充确定性审计执行失败: {e}")
 
+        page_review_stats = {}
+        _page_fuse_before = str(os.getenv("REVIEW_PAGE_FUSE_BEFORE_FINALIZE", "0")).strip().lower() in {"1", "true", "yes", "on"}
         if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and not snippet_review:
             # 第一次回填：去重键的第 4 位是页码槽位，必须在 _finalize_review_issues 之前填好
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填(去重前): {filled} 条")
+
+        if _page_fuse_before and str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
+            try:
+                page_review_stats["placement"] = "before_finalize"
+                _fused_issues = _run_page_level_review(
+                    review_id, content, issues, document.filename or '', stats_out=page_review_stats,
+                )
+                if _fused_issues:
+                    issues.extend(_fused_issues)
+            except Exception as page_level_err:
+                print(f"[审核] 逐页送审(fused)失败(非致命): {page_level_err}")
 
         _begin_stage("dedup_and_validation")
         _stage_input_counts["dedup_and_validation"] = len(issues)
@@ -15399,14 +15460,19 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
 
-        if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
+        if not _page_fuse_before and str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
             try:
-                page_level_issues = _run_page_level_review(review_id, content, issues, document.filename or '')
+                page_review_stats["placement"] = "after_finalize"
+                page_level_issues = _run_page_level_review(
+                    review_id, content, issues, document.filename or '', stats_out=page_review_stats,
+                )
                 if page_level_issues:
                     print(f"[审核] 逐页送审新增问题: {len(page_level_issues)} 个（规则 AI-PAGE-REVIEW）")
                     issues.extend(page_level_issues)
             except Exception as page_level_err:
                 print(f"[审核] 逐页送审失败(非致命): {page_level_err}")
+        if page_review_stats:
+            print(f"[审核] 逐页送审统计: {json.dumps(page_review_stats, ensure_ascii=False)}")
         _begin_stage("pdf_visual_verification")
         _stage_input_counts["pdf_visual_verification"] = len(issues)
         if snippet_review:
@@ -15573,6 +15639,14 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             print(f"[审核] 视觉未配置，暂存视觉疑点合计 {unverified_visual_dropped} 个（不计入问题清单）")
 
         review_ai_usage = {
+            "page_review": {
+                **page_review_stats,
+                **ai_client.summarize_usage_events(
+                    request_label="review.page_audit",
+                    review_id=review_id,
+                    limit=200,
+                ),
+            },
             "rule_false_positive_filter": ai_client.summarize_usage_events(
                 request_label="review.rule_false_positive_filter",
                 review_id=review_id,

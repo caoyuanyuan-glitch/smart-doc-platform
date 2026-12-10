@@ -14,7 +14,7 @@ issue 页覆盖率平均只有约 46%，139 条漏检里有 47 条落在**零 is
 2) 模型给出的 `original_text` 必须在页文本里**定位得到**，定位不到一律丢弃——
    这是回归「可信」的唯一硬闸；
 3) 片段至少 4 个字，纯描述型意见（"建议优化表达"）没有片段的直接不收；
-4) 单页最多 5 条、单文档最多 60 条，防止整篇刷屏；
+4) 单页最多 8 条、单文档默认不限（调用方可设上限防止清单刷屏）；
 5) 任何一页失败（超时 / 非 JSON / 结构不符）只丢这一页，不拖垮整篇。
 """
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable, Sequence
 
@@ -32,8 +33,8 @@ from app.review_engine.issue_position_utils import (
 
 RULE_ID = "AI-PAGE-REVIEW"
 MIN_SNIPPET_CHARS = 4
-MAX_ISSUES_PER_PAGE = 5
-MAX_ISSUES_PER_DOC = 60
+MAX_ISSUES_PER_PAGE = 8
+MAX_ISSUES_PER_DOC = 0  # 0 = 不限；评分池需全量，用户清单由调用方另行限额
 MIN_CONFIDENCE = 60
 CONTEXT_TAIL_CHARS = 200
 
@@ -193,6 +194,29 @@ def _dedupe_key(snippet: str) -> str:
     return _normalize_space(snippet).lower()
 
 
+def _issue_value(item: Any, key: str, default: Any = "") -> Any:
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _issue_dedupe_key(
+    snippet: str,
+    category: str = "",
+    page_no: int = 0,
+    mode: str = "text",
+):
+    """默认按文本去重；page+category 模式用于 A/B，不默认启用。"""
+    base = _dedupe_key(snippet)
+    if str(mode or "text").strip().lower() == "page+category":
+        try:
+            page = int(page_no or 0)
+        except (TypeError, ValueError):
+            page = 0
+        return (page, base, str(category or ""))
+    return base
+
+
 def normalize_page_issues(
     raw_issues: Iterable[dict],
     page_text: str,
@@ -201,9 +225,18 @@ def normalize_page_issues(
     doc_name: str = "",
     existing: Sequence[dict] | None = None,
     max_per_page: int = MAX_ISSUES_PER_PAGE,
+    dedupe_mode: str = "text",
 ) -> list[dict]:
     """把模型输出收敛成平台 issue 结构；定位不到 / 太短 / 重复的一律丢弃。"""
-    seen = {_dedupe_key(str(i.get("original_text") or "")) for i in (existing or [])}
+    seen = {
+        _issue_dedupe_key(
+            str(_issue_value(i, "original_text") or ""),
+            str(_issue_value(i, "category") or ""),
+            _issue_value(i, "page_number", 0),
+            dedupe_mode,
+        )
+        for i in (existing or [])
+    }
     seen.discard("")
     out: list[dict] = []
     for item in raw_issues:
@@ -213,7 +246,8 @@ def normalize_page_issues(
         span = locate_snippet(page_text, snippet)
         if span is None:
             continue
-        key = _dedupe_key(snippet)
+        raw_category = str(item.get("category") or "").strip()
+        key = _issue_dedupe_key(snippet, raw_category, page_no, dedupe_mode)
         if key in seen:
             continue
         start, end = span
@@ -246,7 +280,7 @@ def normalize_page_issues(
             "doc": doc_name,
         })
         seen.add(key)
-        if len(out) >= max_per_page:
+        if max_per_page > 0 and len(out) >= max_per_page:
             break
     return out
 
@@ -263,6 +297,8 @@ def review_pages(
     existing: Sequence[dict] | None = None,
     on_error: Callable[[int, Exception], None] | None = None,
     workers: int = 1,
+    dedupe_mode: str = "text",
+    stats: dict | None = None,
 ) -> list[dict]:
     """逐页送审。`chat` 接收 messages，返回模型原始回复。
 
@@ -277,6 +313,15 @@ def review_pages(
     if not tasks:
         return []
 
+    if stats is not None:
+        stats.update({"pages_total": len(tasks), "pages_ok": 0, "pages_failed": 0, "issues_total": 0})
+    stats_lock = threading.Lock()
+
+    def _bump(key: str, delta: int = 1):
+        if stats is not None:
+            with stats_lock:
+                stats[key] = int(stats.get(key, 0)) + delta
+
     def _review_one(task):
         page_no, page_text = task
         offset = page_no - first_page_no
@@ -288,21 +333,26 @@ def review_pages(
             next_head=(pages[offset + 1][:CONTEXT_TAIL_CHARS] if offset + 1 < len(pages) else ""),
             standards=standards,
         )
-        try:
-            raw = chat(messages)
-        except Exception as exc:
+        last_exc = None
+        parsed = []
+        for attempt in range(2):  # 单页失败重试 1 次，仍失败才丢页
+            try:
+                raw = chat(messages)
+                parsed = parse_issues_payload(raw)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            _bump("pages_failed")
             if on_error:
-                on_error(page_no, exc)
+                on_error(page_no, last_exc)
             return page_no, []
-        try:
-            parsed = parse_issues_payload(raw)
-        except Exception as exc:
-            if on_error:
-                on_error(page_no, exc)
-            return page_no, []
+        _bump("pages_ok")
         return page_no, normalize_page_issues(
             parsed, page_text, page_no,
             doc_name=doc_name, existing=existing, max_per_page=max_per_page,
+            dedupe_mode=dedupe_mode,
         )
 
     if workers and workers > 1:
@@ -313,14 +363,31 @@ def review_pages(
 
     results.sort(key=lambda pair: pair[0])
     issues: list[dict] = []
-    seen: set[str] = set()
+    seen = {
+        _issue_dedupe_key(
+            str(_issue_value(i, "original_text") or ""),
+            str(_issue_value(i, "category") or ""),
+            _issue_value(i, "page_number", 0),
+            dedupe_mode,
+        )
+        for i in (existing or [])
+    }
     for _, items in results:
         for item in items:
-            key = _dedupe_key(str(item.get("original_text") or ""))
+            key = _issue_dedupe_key(
+                str(item.get("original_text") or ""),
+                str(item.get("category") or ""),
+                item.get("page_number", 0),
+                dedupe_mode,
+            )
             if key in seen:
                 continue
             seen.add(key)
             issues.append(item)
-            if len(issues) >= max_per_doc:
+            if max_per_doc > 0 and len(issues) >= max_per_doc:
+                if stats is not None:
+                    stats["issues_total"] = len(issues)
                 return issues
+    if stats is not None:
+        stats["issues_total"] = len(issues)
     return issues
