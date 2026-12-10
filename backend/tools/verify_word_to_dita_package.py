@@ -145,7 +145,7 @@ def _parse_dita_package(zip_path):
         ditamap_name = next(name for name in zf.namelist() if name.endswith(".ditamap"))
         ditamap_text = zf.read(ditamap_name).decode("utf-8", errors="ignore")
         navtitles = []
-        skip_titles = {"Cover", "封面CN", "关于说明书", "版本记录", "编号：H-940-001530-00"}
+        skip_titles = {"Cover", "封面CN", "编号：H-940-001530-00"}
         try:
             map_root = ET.fromstring(ditamap_text)
         except ET.ParseError:

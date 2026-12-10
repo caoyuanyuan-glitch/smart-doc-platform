@@ -44,6 +44,8 @@
 ## Word 预处理规则
 
 - `.wps` 如本质为 OOXML 压缩包，可按 `.docx` 链路直接处理。
+- 旧版二进制 `.doc` 没有解析器，必须先另存为 `.docx` 或 `.wps`；前端源文件选择不再接受 `.doc`。
+- Word 可随源文件一起上传配图 zip 或图片：按文件名中的图号与正文图片顺序配对，替换 `word/media`，输出文件名保留源图片名；配图数量与正文图号不一致时不替换，并在验收结果中说明。
 - Word 自带目录块不进入 DITA 正文。
 - 纯页码段落不进入 DITA 正文。
 - Word 页眉页脚、空白页占位（`This Page Intentionally Left Blank`）以及 `Hazardous Substances Table Manual` / `Manufacturer Information Manual` 这类章节名+Manual 页眉不进入 DITA 正文；单独一行 `Manual` 同样丢弃。`Product Manual` / `User Manual` 是手册名称，保留。
@@ -259,7 +261,7 @@
   - IDML 斜体字符样式转为 `<i>`：`Cross reference` / `Cross reference-in para.-CN` 等（公式变量 `N`/`c`/`V`、书名）以及 `Subtle Emphasis`、`FontStyle="Italic"`。相邻斜体 run 合并。屏上控件样式优先于斜体。
   - IDML 上标转为 `<sup>`：字符样式 `Superscript`，或 `CharacterStyleRange` 的 `Position="Superscript"`（如商标 `TM`）。
   - `Text:Introductory sentence*` 段落输出 `<p outputclass="keep">`，IME 按源行距排版。
-  - 单元格填色写入 `vf:bgcolor`（命名空间 `http://www.megalinkware.com`）：红 `C=0 M=100 Y=100 K=0` / `Warning *-RUO` / `TableStyle/Research use only` / `Single sentence-*-RUO` → `#FF0000`；灰 `Table heading-with frames-vertical` / `K≥40` 的黑灰 → `#C0C0C0`。浅灰斑马纹（`K=20`）不着色。格子 `AppliedCellStyle` 为 `$ID/[None]` 时，从表格样式的左右列区域单元格样式继承填色。带填色的单列 `Single sentence-EN-RUO` 红条保持为表格，不转成 note。
+  - 单元格填色写入 `vf:bgcolor`（命名空间 `http://www.megalinkware.com`）：红 `C=0 M=100 Y=100 K=0` / `Warning *-RUO` / `TableStyle/Research use only` / `Single sentence-*-RUO` → `#FF0000`；灰 `Table heading-with frames-vertical` / `K≥40` 的黑灰 → `#C0C0C0`。浅灰斑马纹（`K=20`）不着色。格子 `AppliedCellStyle` 为 `$ID/[None]` 时，从表格样式的左右列区域单元格样式继承填色。带填色的单列 `Single sentence-EN-RUO` 红条保持为表格，不转成 note。表头与首列行头除外，统一按“表格规则”保持无底色。
  - 页码变量解析失败时省略“第N页”，只输出标题；不得残留 `第页“目标标题”` 这类空页码形式。
   - 源页码为 `0` 时同样省略，交叉引用保持空标签，由 IME 按目标 topic 编号生成页码。
  - 非列表正文段落里的 `<Br/>` 是段落分隔（如 `关于说明书` 的 `Text in first page` 用一个段落样式写下多段声明）：每一截输出独立 `<p>`，不能拼成一个 `<p>`。
@@ -317,7 +319,7 @@
 - 源表未标记表头行（无 `tblHeader`，或 IDML `HeaderRowCount=0`）时，除纵列为表头的表外，默认第一行进 `<thead>`。
 - 纵列为表头的表保持 `header_rows=0`：两列“字段名 | 值”对照表（如 `Manufacturer` / `Address`、`Name` / `Address`）；或首列向下合并且首行其余格是数据（如 `Kit type | Kit A | Cat. 1`）。
 - 首列虽向下合并，但首行其余格是列名（如 `Experiment` / `Accuracy rate` / `Precision rate`）时，第一行仍进 `<thead>`，合并单元格带 `morerows`。
- - 若该首列 `RowSpan` 覆盖整张表（含表头行，如 `Performance requirement`），整表进 `<tbody>`，左侧表头格带 `morerows` 与灰色 `vf:bgcolor="#C0C0C0"`。
+  - 若该首列 `RowSpan` 覆盖整张表（含表头行，如 `Performance requirement`），整表进 `<tbody>`，左侧表头格带 `morerows`，但不写灰色 `vf:bgcolor`。
 - 若整张表每一行都带 `tblHeader`（常见于只有两行的推荐值表），只保留首行为 `<thead>`，其余进 `<tbody>`。
 - Word `w:vMerge` / `w:gridSpan` 在解析阶段输出 `[[SPAN:c,r]]` / `[[SPANC]]`，DITA 阶段还原为 `morerows` 与 `namest`/`nameend`。
 - 同一行里横向合并的 `[[SPANC]]` 只占位、不再推进列号；`namest`/`nameend` 必须落在已有 `colspec` 范围内。列号越界时 IME 打开该 topic 会报「加载文档内容失败:undefined」。
@@ -327,10 +329,10 @@
   - 中文 `测序试剂套装` 章节下的表格同样输出 `outputclass="180 mm"`。
   - 中文 `订购信息`、`有害物质` 章节下的表格同样输出 `outputclass="180 mm"`。
   - `Performing a wash` / 洗液与频率表同样输出 `outputclass="180 mm"`。
-  - IDML 表头行（`HeaderRowCount`）单元格不写 `vf:bgcolor`，避免 IME 把带填色的 thead 当成无表头。
-  - `HeaderRowCount=0` 默认第一行进 `<thead>` 后，必须剥掉该行的 `[[BG:]]`，否则 IME 把带填色 thead 当成无表头。
-  - Word 正文单元格的浅灰斑马纹 `#EBEBEC` 不写 `vf:bgcolor`：IME 会把带填色的单元格文字渲染成白色，导致整表正文变白。表头行/首列的 `#A7A9AC` / `#C0C0C0` 填色保留，文字仍为白色。
-  - 纵列表头（`rowheader="firstcol"`）的表体首列与表头行统一填 `#A7A9AC`；表头左上角空单元格不填色。
+  - 表头行（`thead`）单元格一律不写 `vf:bgcolor`，也不写 `<?Pub _cellfont?>`：IME 的 PDF 导出遇到这些属性会整行丢弃表头。`版本记录` 表 `DTO041002.dita` 的无属性表头可正常导出，作为样板。
+  - `HeaderRowCount=0` 默认第一行进 `<thead>` 后，必须剥掉该行的 `[[BG:]]`。
+  - Word/IDML 正文单元格的浅灰斑马纹 `#EBEBEC` 不写 `vf:bgcolor`：IME 会把带填色的单元格文字渲染成白色，导致整表正文变白。正文中确有红/灰底色的单元格仍写 `vf:bgcolor`。
+  - 纵列表头（`rowheader="firstcol"`）的表头行与首列同样不写底色；`#A7A9AC` / `#C0C0C0` 只用于正文中的真实填色单元格。表头左上角空单元格不填色。
   - `版本记录` 表头左上角 `white cell` 残留字（如单独一个「版本」）清空，只保留右侧「日期 / 版本 / 修订描述」。
  - `版本记录` / `Version History` 表以版本为行，列为 `版本` / `发布日期` / `修订内容摘要`。模板或源表若把版本号排成列，转换时转置。
  - 列宽合计低于 480 pt 的表保持默认宽度，例如约 392 pt（约 138 mm）的两列表、约 143 mm 的 Sequencing cycle 表。

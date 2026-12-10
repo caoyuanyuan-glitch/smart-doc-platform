@@ -6,7 +6,7 @@
       <div v-if="converting || taskResult" class="panel">
         <div class="panel-header">
           <span>{{ converting ? '转换进度' : '转换结果' }}</span>
-          <el-button v-if="converting" size="small" @click="cancelPolling">取消</el-button>
+          <el-button v-if="converting" size="small" @click="cancelPolling">停止查看</el-button>
         </div>
         <el-steps :active="activeStep" finish-status="success" align-center class="pipeline-steps">
           <el-step
@@ -29,11 +29,16 @@
         <div v-if="taskResult && converting === false" class="result-section">
           <div v-if="taskResult.overall === 'passed'" class="result-banner success">
             <el-icon><CircleCheck /></el-icon>
-            <span>转换完成！共生成 {{ conversionDetail.length }} 个{{ resultItemLabel }}，点击下方下载{{ downloadSuffixLabel }}</span>
+            <span v-if="conversionDetail.length">转换完成！共生成 {{ conversionDetail.length }} 个{{ resultItemLabel }}，点击下方下载{{ downloadSuffixLabel }}</span>
+            <span v-else>转换完成！点击下方下载{{ downloadSuffixLabel }}</span>
           </div>
           <div v-else-if="taskResult.overall === 'failed'" class="result-banner warning">
             <el-icon><Warning /></el-icon>
             <span>转换失败{{ convertError ? '：' + convertError : '，请检查源文件、模板后再次转换' }}</span>
+          </div>
+          <div v-else-if="taskResult.overall === 'detached'" class="result-banner warning">
+            <el-icon><Warning /></el-icon>
+            <span>已停止查看，任务仍在后台进行，可在转换历史查看结果</span>
           </div>
           <div v-else class="result-banner warning">
             <el-icon><Warning /></el-icon>
@@ -138,10 +143,10 @@
         <el-form label-width="130px" style="max-width: 800px;">
           <el-form-item label="源文件">
             <div class="upload-area" @click="triggerSourceUpload" @dragover.prevent @drop.prevent="onSourceDrop">
-              <input ref="sourceInput" type="file" multiple accept=".md,.markdown,.csv,.docx,.doc,.zip,.idml,.svg,.png,.jpg,.jpeg,.gif,.bmp,.webp" style="display:none"
+              <input ref="sourceInput" type="file" multiple accept=".md,.markdown,.csv,.docx,.wps,.zip,.idml,.svg,.png,.jpg,.jpeg,.gif,.bmp,.webp" style="display:none"
                 @change="onSourceChange" />
               <el-icon v-if="!sourceFiles.length" class="upload-icon"><Upload /></el-icon>
-              <p v-if="!sourceFiles.length">拖拽或点击上传，可多选。IDML 转 DITA 可同时选 .idml 和 SVG/Links 的 .zip（每个 &le; 50MB）</p>
+              <p v-if="!sourceFiles.length">拖拽或点击上传，可多选。Word/WPS 可同时选配图 zip 或图片；IDML 转 DITA 可同时选 .idml 和 SVG/Links 的 .zip（每个 &le; 50MB）</p>
               <div v-else class="source-file-list" @click.stop>
                 <div v-for="file in sourceFiles" :key="file.name + file.size" class="file-info">
                   <el-icon><Document /></el-icon>
@@ -152,7 +157,9 @@
                 <el-button size="small" type="primary" link @click.stop="triggerSourceUpload">继续添加</el-button>
               </div>
             </div>
+            <div v-if="sourceFiles.length && !hasSourceDocument" class="form-tip warning-tip">当前只有配图或资产文件，请再添加一个 Word/WPS、IDML、Markdown、CSV 或 IDML zip 作为源文件。</div>
             <div v-if="isIdmlSource" class="form-tip">IDML 带图可同时上传 .idml 和 SVG zip，也可继续上传含 Links 的同一个 zip。</div>
+            <div v-if="isWordSource" class="form-tip">Word 需要替换正文配图时，可同时上传配图 zip 或图片；按文件名中的图号替换。</div>
           </el-form-item>
 
           <el-form-item label="目标格式">
@@ -205,11 +212,11 @@
           </el-form-item>
 
           <el-form-item>
-            <el-button type="primary" size="large" :loading="converting" :disabled="!sourceFile"
+            <el-button type="primary" size="large" :loading="converting" :disabled="!hasSourceDocument"
               @click="startConvert">
               {{ converting ? '转换中...' : '开始转换' }}
             </el-button>
-            <el-button v-if="converting" size="large" @click="cancelPolling">取消</el-button>
+            <el-button v-if="converting" size="large" @click="cancelPolling">停止查看</el-button>
           </el-form-item>
         </el-form>
       </div>
@@ -273,6 +280,11 @@ import { Upload, Document, FolderOpened, CircleCheck, Warning, Download, Refresh
 
 const route = useRoute()
 
+const MAX_UPLOAD_SIZE = 50 * 1024 * 1024
+const SOURCE_EXTENSIONS = new Set(['.md', '.markdown', '.csv', '.docx', '.wps', '.zip', '.idml'])
+const ASSET_EXTENSIONS = new Set(['.zip', '.svg', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'])
+const UPLOAD_EXTENSIONS = new Set([...SOURCE_EXTENSIONS, ...ASSET_EXTENSIONS])
+
 const currentView = computed(() => (route.path === '/convert/history' ? 'history' : 'convert'))
 
 const sourceInput = ref(null)
@@ -293,7 +305,7 @@ function pickPrimarySource(files) {
   if (!files.length) return null
   const byExt = (exts) => files.find(f => exts.includes(fileExtOf(f)))
   return byExt(['.idml'])
-    || byExt(['.md', '.markdown', '.docx', '.doc', '.csv'])
+    || byExt(['.md', '.markdown', '.docx', '.wps', '.csv'])
     || byExt(['.zip'])
     || files[0]
 }
@@ -303,8 +315,12 @@ const extraSourceFiles = computed(() => {
   const primary = sourceFile.value
   if (!primary) return []
   const ext = fileExtOf(primary)
-  if (ext !== '.idml' && ext !== '.zip') return []
-  return sourceFiles.value.filter(f => f !== primary)
+  const others = sourceFiles.value.filter(f => f !== primary)
+  if (ext === '.idml' || ext === '.zip') return others
+  if (ext === '.docx' || ext === '.wps') {
+    return others.filter(f => ASSET_EXTENSIONS.has(fileExtOf(f)))
+  }
+  return []
 })
 
 const outputLanguageOptions = [
@@ -318,6 +334,7 @@ const sourceExt = computed(() => {
   const match = name.toLowerCase().match(/\.([^.]+)$/)
   return match ? `.${match[1]}` : ''
 })
+const hasSourceDocument = computed(() => SOURCE_EXTENSIONS.has(sourceExt.value))
 
 const availableTargetFormats = computed(() => {
   if (sourceExt.value === '.csv') {
@@ -342,6 +359,7 @@ const showDitaOptions = computed(() => targetFormat.value === 'dita')
 
 const isMarkdownSource = computed(() => sourceExt.value === '.md' || sourceExt.value === '.markdown')
 const isIdmlSource = computed(() => sourceExt.value === '.idml' || sourceExt.value === '.zip')
+const isWordSource = computed(() => sourceExt.value === '.docx' || sourceExt.value === '.wps')
 
 const convertRuleItems = computed(() => {
   if (!sourceExt.value) {
@@ -378,6 +396,7 @@ const convertRuleItems = computed(() => {
     '章节层级按 Word 原始结构对齐。',
     '列表项、单元格、正文和 Note 句段包 p；步骤中的加粗、上标、下标保留。',
     '重复表头、页码、note 图标会自动清理。',
+    '需要替换正文配图时，可同时上传配图 zip 或图片。',
   ]
 })
 
@@ -436,6 +455,8 @@ const activeStep = computed(() => {
 const report = ref(null)
 const conversionDetail = ref([])
 let pollTimer = null
+let pollInFlight = false
+let pollFailures = 0
 
 const history = ref([])
 const historyLoading = ref(false)
@@ -471,6 +492,8 @@ function clearTaskState() {
   report.value = null
   conversionDetail.value = []
   customFilename.value = ''
+  convertFeedback.value = ''
+  convertScreenshot.value = null
   pipelineSteps.value = pipelineSteps.value.map(s => ({ ...s, status: 'pending' }))
   converting.value = false
   convertError.value = ''
@@ -482,7 +505,11 @@ function addSourceFiles(fileList) {
   if (!incoming.length) return
   let added = 0
   incoming.forEach((file) => {
-    if (file.size > 50 * 1024 * 1024) {
+    if (!UPLOAD_EXTENSIONS.has(fileExtOf(file))) {
+      ElMessage.warning(`${file.name} 不是支持的源文件格式，已跳过`)
+      return
+    }
+    if (file.size > MAX_UPLOAD_SIZE) {
       ElMessage.warning(`${file.name} 超过 50MB，已跳过`)
       return
     }
@@ -508,29 +535,41 @@ function onSourceDrop(e) {
   addSourceFiles(e.dataTransfer.files)
 }
 
-function onTemplateChange(e) {
-  const f = e.target.files[0]
-  if (f) {
-    templateFile.value = f
+function setTemplateFile(f) {
+  if (!f) return
+  if (fileExtOf(f) !== '.zip') {
+    ElMessage.warning('参考模板必须是 IME 导出的 ZIP 包')
+    return
   }
+  if (f.size > MAX_UPLOAD_SIZE) {
+    ElMessage.warning(`${f.name} 超过 50MB，已跳过`)
+    return
+  }
+  templateFile.value = f
+}
+
+function onTemplateChange(e) {
+  setTemplateFile(e.target.files[0])
+  e.target.value = ''
 }
 
 function onTemplateDrop(e) {
-  const f = e.dataTransfer.files[0]
-  if (f) {
-    templateFile.value = f
-  }
+  setTemplateFile(e.dataTransfer.files[0])
 }
 
 async function startConvert() {
-  if (!sourceFile.value) { ElMessage.info('请先选择源文件'); return }
+  if (!hasSourceDocument.value) { ElMessage.info('请至少选择一个源文件（.docx、.wps、.idml、.md、.csv 或 .zip）'); return }
   stopPolling()
+  taskId.value = ''
   convertError.value = ''
   converting.value = true
   taskResult.value = null
   taskProgress.value = 0
   report.value = null
   conversionDetail.value = []
+  packageReady.value = false
+  convertFeedback.value = ''
+  convertScreenshot.value = null
   const baseName = sourceFile.value.name.replace(/\.[^.]+$/, '')
   customFilename.value = `output_${baseName}`
   pipelineSteps.value = pipelineSteps.value.map(s => ({ ...s, status: 'pending' }))
@@ -556,10 +595,16 @@ async function startConvert() {
 }
 
 function startPolling() {
+  pollFailures = 0
   pollTimer = setInterval(async () => {
+    if (pollInFlight) return
+    pollInFlight = true
+    const progressTaskId = taskId.value
     try {
-      const resp = await convertAPI.getProgress(taskId.value)
+      const resp = await convertAPI.getProgress(progressTaskId)
+      if (progressTaskId !== taskId.value) return
       const data = resp.data
+      pollFailures = 0
       taskProgress.value = data.progress
       pipelineSteps.value = data.steps.map(s => ({
         name: s.name,
@@ -581,21 +626,31 @@ function startPolling() {
         ElMessage.error(convertError.value || '转换失败')
       }
     } catch (e) {
-      stopPolling()
-      converting.value = false
-      ElMessage.error('查询进度失败')
+      pollFailures += 1
+      if (pollFailures >= 3) {
+        stopPolling()
+        converting.value = false
+        taskResult.value = { overall: 'detached' }
+        loadHistory()
+        ElMessage.error('无法获取转换进度，任务可能仍在后台运行，请稍后查看转换历史')
+      }
+    } finally {
+      pollInFlight = false
     }
   }, 1500)
 }
 
 function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+  pollInFlight = false
 }
 
 function cancelPolling() {
   stopPolling()
   converting.value = false
-  ElMessage.info('已取消')
+  taskResult.value = { overall: 'detached' }
+  loadHistory()
+  ElMessage.info('已停止查看，任务仍在后台进行，可在转换历史查看结果')
 }
 
 async function loadTaskResult() {
@@ -622,19 +677,39 @@ async function loadTaskResult() {
   }
 }
 
+function saveBlobResponse(resp, filename) {
+  const url = window.URL.createObjectURL(new Blob([resp.data]))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000)
+}
+
+function withDownloadExt(filename, ext) {
+  if (!ext) return filename
+  const normalizedExt = ext.startsWith('.') ? ext : `.${ext}`
+  return filename.toLowerCase().endsWith(normalizedExt.toLowerCase())
+    ? filename
+    : `${filename}${normalizedExt}`
+}
+
+function serverDownloadExt(serverFilename, fallback) {
+  if (!serverFilename) return fallback
+  const match = serverFilename.match(/(\.[^.]+)$/)
+  return match ? match[1] : fallback
+}
+
 async function downloadZip() {
   if (!taskId.value) return
   const filename = customFilename.value.trim() || `output_${taskId.value}`
   try {
     const resp = await convertAPI.download(taskId.value)
-    const url = window.URL.createObjectURL(new Blob([resp.data]))
-    const a = document.createElement('a')
-    a.href = url
     const serverFilename = getFilenameFromHeaders(resp.headers)
-    const ext = serverFilename ? serverFilename.replace(/^.*(\.[^.]+)$/, '$1') : downloadExtLabel.value
-    a.download = `${filename}${ext}`
-    a.click()
-    window.URL.revokeObjectURL(url)
+    const ext = serverDownloadExt(serverFilename, downloadExtLabel.value)
+    saveBlobResponse(resp, withDownloadExt(filename, ext))
     ElMessage.success('下载已开始')
   } catch (e) {
     ElMessage.error('下载失败')
@@ -644,15 +719,10 @@ async function downloadZip() {
 async function downloadHistoryZip(row) {
   try {
     const resp = await convertAPI.download(row.task_id)
-    const url = window.URL.createObjectURL(new Blob([resp.data]))
-    const a = document.createElement('a')
-    a.href = url
     const serverFilename = getFilenameFromHeaders(resp.headers)
-    const ext = serverFilename ? serverFilename.replace(/^.*(\.[^.]+)$/, '$1') : inferHistoryDownloadExt(row)
+    const ext = serverDownloadExt(serverFilename, inferHistoryDownloadExt(row))
     const baseName = row.source_filename ? row.source_filename.replace(/\.[^.]+$/, '') : `output_${row.task_id}`
-    a.download = `${baseName}_${row.target_format || 'output'}${ext}`
-    a.click()
-    window.URL.revokeObjectURL(url)
+    saveBlobResponse(resp, withDownloadExt(`${baseName}_${row.target_format || 'output'}`, ext))
     ElMessage.success('下载已开始')
   } catch (e) {
     ElMessage.error('下载失败')
@@ -666,7 +736,7 @@ function inferHistoryDownloadExt(row) {
 }
 
 function resetConvert() {
-  if (sourceFile.value) {
+  if (hasSourceDocument.value) {
     startConvert()
     return
   }
@@ -674,28 +744,33 @@ function resetConvert() {
 }
 
 function changeSource() {
-  stopPolling()
-  converting.value = false
-  taskResult.value = null
-  taskProgress.value = 0
+  clearTaskState()
   sourceFiles.value = []
-  convertFeedback.value = ''
-  convertScreenshot.value = null
-  report.value = null
-  conversionDetail.value = []
-  packageReady.value = false
 }
 
 function triggerScreenshotUpload() { screenshotInput.value?.click() }
 
 function onScreenshotChange(e) {
-  const f = e.target.files[0]
-  if (f) convertScreenshot.value = f
+  setScreenshotFile(e.target.files[0])
+  e.target.value = ''
 }
 
 function onScreenshotDrop(e) {
-  const f = e.dataTransfer.files[0]
-  if (f && f.type.startsWith('image/')) convertScreenshot.value = f
+  setScreenshotFile(e.dataTransfer.files[0])
+}
+
+function setScreenshotFile(f) {
+  if (!f) return false
+  if (!f.type.startsWith('image/')) {
+    ElMessage.warning('请上传图片格式的报错截图')
+    return false
+  }
+  if (f.size > MAX_UPLOAD_SIZE) {
+    ElMessage.warning(`${f.name} 超过 50MB，已跳过`)
+    return false
+  }
+  convertScreenshot.value = f
+  return true
 }
 
 function onScreenshotPaste(e) {
@@ -703,9 +778,10 @@ function onScreenshotPaste(e) {
   if (!items) return
   for (const item of items) {
     if (item.kind === 'file' && item.type.startsWith('image/')) {
-      convertScreenshot.value = item.getAsFile()
-      e.preventDefault()
-      ElMessage.success('已粘贴截图')
+      if (setScreenshotFile(item.getAsFile())) {
+        e.preventDefault()
+        ElMessage.success('已粘贴截图')
+      }
       return
     }
   }
@@ -726,6 +802,9 @@ async function reviseConvert(mode = 'patch') {
   converting.value = true
   taskResult.value = null
   taskProgress.value = 0
+  report.value = null
+  conversionDetail.value = []
+  packageReady.value = false
   pipelineSteps.value = pipelineSteps.value.map(s => ({ ...s, status: 'pending' }))
   try {
     await convertAPI.revise(taskId.value, feedback, convertScreenshot.value, mode)
@@ -762,7 +841,7 @@ async function deleteTask(row) {
     ElMessage.success('已删除')
     loadHistory()
   } catch (e) {
-    if (e !== 'cancel') ElMessage.error('删除失败')
+    if (e !== 'cancel' && e !== 'close') ElMessage.error('删除失败')
   }
 }
 
@@ -916,6 +995,7 @@ onBeforeUnmount(() => stopPolling())
 .file-size { color: #9ca3af; font-weight: 400; }
 
 .form-tip { color: #9ca3af; font-size: 12px; margin-top: 4px; }
+.warning-tip { color: #e6a23c; }
 
 .pipeline-steps {
   max-width: 720px;

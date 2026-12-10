@@ -148,9 +148,11 @@ Word 转 DITA 批量转换基线规则
   - 每次转换完成后必须再做一轮与原文核对：按 `word-to-dita-conversion-rules.md` 逐条检查，对照源 Word/IDML 与输出 DITA，把违规项按严重程度列出；不得只交 zip
   - 用户口述的新转换规则（如 `警告`→`warning`、`注意`→`caution`）必须沉淀到该规则文件，并同步落实现与测试，不能只停留在对话里
   - 规则文件同时覆盖 Word/WPS 与 IDML 两种源格式，差异只写在“IDML 源解析规则”小节
-    - 转换相关回归命令：`cd /workspace/backend && PYTHONPATH=/workspace/backend python3 -m pytest -q tests/test_convert_verify.py tests/test_convert_feedback.py tests/test_convert_dita_generation.py`（当前基线为 391 passed，另有 4 个 DocxHeadingDetectionTest 因缺样例失败）
+    - 转换相关回归命令：`cd /workspace/backend && PYTHONPATH=/workspace/backend python3 -m pytest -q tests/test_convert_verify.py tests/test_convert_feedback.py tests/test_convert_dita_generation.py tests/test_convert_topicref_container.py`（当前基线为 415 passed，另有 4 个 DocxHeadingDetectionTest 因缺样例失败）
   - IME 主题类型：封面 `sCoverTopic`，章级 `chapterTopic`，其余一律 `sDitaTopic` + `DTO`。IME 按编号前缀显示：`DTO` 为「主题 Topic」，`DTC` 为「主题 Concept」
   - `ul`/`ol` 条目、表格单元格、正文与 Note 句段都包 `<p>`：`<li><p>…</p></li>`、`<entry><p>…</p></entry>`；空单元格保持空 `<entry>`
+  - IME PDF 导出时，`<thead>`/首列行头单元格带 `vf:bgcolor` 或 `<?Pub _cellfont?>` 会导致表头整行消失；表头与行头单元格保持无底色（参照版本记录表），正文彩色单元格仍可保留 `vf:bgcolor`
+  - 转换工作流见 `.monkeycode/skills/word-to-dita-conversion/SKILL.md`；前端源文件/模板/截图单文件上限 50MB，Word 配图 zip/图片随源上传按图号替换；「停止查看」只停轮询，任务继续后台运行，结果到转换历史下载
   - 改写已导入的 IME zip 时，必须同步 `.dita` 文件名/`cms:number`、ditamap、`xref`、`jsonData.json`、`infotree.xml`（含 `out/` 副本）。只改 `.dita` 时 IME 仍显示旧类型
   - 重打包必须从原 zip 拷贝未改条目（文件名、UTF-8 flag、压缩方式、字节原样），只替换改过的文件；整包解压再 zip 会把 `image/` 中文名打成乱码，IME 报「解析xml文件失败！」
   - 把已有节点的 `DTC` 前缀改成 `DTO` 后，IME 更新匹配不到原编号，导入选新增
