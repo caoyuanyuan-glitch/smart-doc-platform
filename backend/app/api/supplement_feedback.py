@@ -285,3 +285,71 @@ def dismiss_rule(
     db.commit()
     db.refresh(row)
     return {"ok": True, "item": _fmt_row(row)}
+
+
+@router.get("/learning-effect")
+def learning_effect(
+    days: int = 30,
+    db: Session = Depends(get_db),
+):
+    """人工意见学习闭环的效果回归。
+
+    统计近 N 天：已启用学习规则的实际命中数、全局检出率/误报率。
+    命中取自已落库 issue 的 rule 字段（不做昂贵重放），作为
+    "规则是否真在工作"的可观测指标。原准确率计算逻辑完全复用。
+    """
+    from datetime import datetime, timedelta
+    from collections import Counter
+    from app.models.issue import Issue
+    from app.models.rule import Rule
+    from app.review_engine.learned_rules import make_rule_no
+    from app.review_engine.dashboard_metrics import compute_quality_rates
+
+    days = max(1, min(int(days or 30), 365))
+    since = datetime.utcnow() - timedelta(days=days)
+
+    rows = db.query(SupplementFeedback).filter(
+        SupplementFeedback.rule_candidate_status.in_(['rule_draft', 'converted'])
+    ).all()
+    items = []
+    for row in rows:
+        language = "en" if str(row.layer or "").startswith("en") else "cn"
+        rule_no = make_rule_no(language, row.comment or "", row.original_text or "")
+        rule = db.query(Rule).filter(Rule.rule_no == rule_no).first()
+        enabled = str(row.rule_candidate_status or '').lower() == 'converted'
+        items.append({
+            'id': row.id,
+            'rule_no': rule_no,
+            'category': row.category or '',
+            'comment': (row.comment or '')[:90],
+            'status': row.rule_candidate_status,
+            'enabled': enabled,
+            'rule_enabled_in_library': bool(rule and str(rule.regex or '').strip() != r"(?!)"),
+        })
+
+    recent_issues = db.query(Issue).filter(Issue.created_at >= since).all()
+    rule_hits = Counter(str(getattr(i, 'rule', '') or '') for i in recent_issues)
+    for item in items:
+        item['hits'] = rule_hits.get(item['rule_no'], 0)
+
+    # 准确率沿用原有 compute_quality_rates，口径与看板 KPI 一致
+    platform = [i for i in recent_issues if str(getattr(i, 'source', '') or '').lower() != 'manual']
+    manual = [i for i in recent_issues if str(getattr(i, 'source', '') or '').lower() == 'manual']
+    fp = [i for i in platform if str(getattr(i, 'status', '') or '').lower() == 'false_positive']
+    valid_platform = [i for i in platform if str(getattr(i, 'status', '') or '').lower() not in {'false_positive', 'ignored'}]
+    valid_manual = [i for i in manual if str(getattr(i, 'status', '') or '').lower() not in {'false_positive', 'ignored'}]
+    quality = compute_quality_rates(
+        platform_detected=len(valid_platform),
+        manual_supplemented=len(valid_manual),
+        false_positive_count=len(fp),
+        platform_reported=len(platform),
+    )
+    return {
+        'days': days,
+        'total_rules': len(items),
+        'enabled_rules': sum(1 for i in items if i['enabled']),
+        'pending_rules': sum(1 for i in items if not i['enabled']),
+        'hit_rules': sum(1 for i in items if i['hits'] > 0),
+        'items': sorted(items, key=lambda x: (-x['hits'], x['id'])),
+        'quality': quality,
+    }

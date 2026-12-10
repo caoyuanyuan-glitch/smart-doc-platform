@@ -80,7 +80,10 @@ def test_per_page_cap_is_enforced():
     items = [
         _item("device.The LED turns green."),
         _item("Turn off the device"),
+        _item("The LED turns green"),
+        _item("turns green"),
         _item("Wait for 30 seconds"),
+        _item("30 seconds before"),
         _item("before opening the door"),
         _item("Do not touch the sample"),
         _item("during the run"),
@@ -150,3 +153,35 @@ def test_prompt_carries_document_and_page_context():
     user = messages[1]["content"]
     assert "manual.pdf" in user and "第 7 页" in user
     assert "仅供参考" in user
+
+
+def test_doc_cap_zero_means_unlimited():
+    def chat(messages):
+        page_no = int(messages[1]["content"].split("页码：第 ")[1].split(" ")[0])
+        snippet = "Turn off the device" if page_no == 1 else "during the run"
+        return _reply([_item(snippet)])
+
+    out = review_pages([PAGE, PAGE], chat, max_per_doc=0)
+    assert {item["page_number"] for item in out} == {1, 2}
+
+
+def test_failed_page_is_retried_once():
+    calls = []
+
+    def chat(messages):
+        calls.append(1)
+        raise RuntimeError("timeout")
+
+    errors = []
+    review_pages([PAGE], chat, on_error=lambda n, e: errors.append(n))
+    assert len(calls) == 2
+    assert errors == [1]
+
+
+def test_stats_are_reported():
+    stats = {}
+    review_pages([PAGE], lambda messages: _reply([]), stats=stats)
+    assert stats["pages_total"] == 1
+    assert stats["pages_ok"] == 1
+    assert stats["pages_failed"] == 0
+    assert stats["issues_total"] == 0

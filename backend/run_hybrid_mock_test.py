@@ -2,7 +2,9 @@
 import csv
 import json
 import re
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,7 +14,7 @@ if str(BACKEND) not in sys.path:
 
 from app.api import translation as t
 
-OUT_DIR = Path(r"C:\Users\shaolijuan\AppData\Local\Temp\hybrid-translation-output")
+OUT_DIR = Path(os.getenv("HYBRID_TRANSLATION_OUTPUT_DIR", tempfile.gettempdir())) / "hybrid-translation-output"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 FILES = [

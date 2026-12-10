@@ -139,6 +139,51 @@
       <div v-if="!issueSamples.length" class="cluster-empty">当前筛选范围内没有问题明细。</div>
     </section>
 
+    <section v-if="!isPersonalView" class="panel learning-effect-panel">
+      <div class="panel-hd">
+        <div>
+          <h3>学习效果回归（近 {{ learningEffect.days }} 天）</h3>
+          <p>已启用规则 {{ learningEffect.enabled_rules }} / {{ learningEffect.total_rules }}，实际命中 {{ learningEffect.hit_rules }} 条规则</p>
+        </div>
+        <div class="panel-actions">
+          <el-select v-model="learningDays" size="small" style="width:100px" @change="loadLearningEffect">
+            <el-option label="7天" :value="7" />
+            <el-option label="30天" :value="30" />
+            <el-option label="90天" :value="90" />
+          </el-select>
+          <el-button size="small" @click="loadLearningEffect">刷新</el-button>
+        </div>
+      </div>
+      <div class="mix-card" v-if="learningEffect.quality">
+        <div class="mix-hd"><h3>全局检出质量（沿用看板口径）</h3></div>
+        <div class="mix-legend">
+          <span class="mix-leg detected">有效检出 {{ learningEffect.quality.platform_detected || 0 }}</span>
+          <span class="mix-leg miss">人工漏检 {{ learningEffect.quality.manual_supplemented || 0 }}</span>
+          <span class="mix-leg fp">误报 {{ learningEffect.quality.false_positive_count || 0 }}</span>
+        </div>
+      </div>
+      <el-table :data="learningEffect.items" size="small" max-height="300" class="desk-table">
+        <el-table-column prop="rule_no" label="规则号" width="130" show-overflow-tooltip />
+        <el-table-column prop="category" label="类别" width="110" show-overflow-tooltip />
+        <el-table-column prop="comment" label="人工意见" min-width="220" show-overflow-tooltip />
+        <el-table-column label="状态" width="90">
+          <template #default="scope">
+            <el-tag size="small" :type="scope.row.enabled ? 'success' : 'warning'" effect="plain">
+              {{ scope.row.enabled ? '已启用' : '待启用' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="hits" label="近N天命中" width="100" />
+        <el-table-column label="操作" width="120">
+          <template #default="scope">
+            <el-button v-if="!scope.row.enabled" size="small" type="success" link @click="toggleCandidateRule(scope.row, true)">启用</el-button>
+            <el-button v-else size="small" type="warning" link @click="toggleCandidateRule(scope.row, false)">停用</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!learningEffect.items.length" class="cluster-empty">导入人工意见并转为规则草案后，可在此查看启用效果。</div>
+    </section>
+
     <section v-if="!isPersonalView" class="panel cluster-panel">
       <div class="panel-hd">
         <div>
@@ -271,6 +316,8 @@ const importing = ref(false)
 const importPreview = reactive({ parsed: 0, inserted: 0, skipped: 0, category_distribution: {}, sample: [], batch_name: '' })
 const cluster = reactive({ total: 0, category_distribution: {}, rule_candidates: [], rule_candidate_count: 0 })
 const clusterLoaded = ref(false)
+const learningDays = ref(30)
+const learningEffect = reactive({ days: 30, total_rules: 0, enabled_rules: 0, pending_rules: 0, hit_rules: 0, items: [], quality: null })
 
 function openImportDialog() {
   selectedImportFile.value = null
@@ -316,6 +363,7 @@ async function confirmImport() {
     ElMessage.success(`已入库 ${importPreview.inserted} 条人工审核意见（批次: ${importPreview.batch_name}）`)
     importDialogVisible.value = false
     await loadCluster()
+    await loadLearningEffect()
   } catch (error) {
     ElMessage.error(`入库失败: ${getAPIErrorMessage(error)}`)
   } finally {
@@ -353,6 +401,15 @@ async function loadCluster() {
   }
 }
 
+async function loadLearningEffect() {
+  try {
+    const response = await reviewAPI.learningEffect(learningDays.value)
+    Object.assign(learningEffect, response.data || {})
+  } catch (error) {
+    ElMessage.error(`效果回归加载失败: ${getAPIErrorMessage(error)}`)
+  }
+}
+
 async function convertCandidate(row) {
   if (!row.ids || !row.ids.length) {
     ElMessage.warning('该候选缺少样本 id')
@@ -362,6 +419,7 @@ async function convertCandidate(row) {
     await reviewAPI.convertSupplement(row.ids[0])
     ElMessage.success('已生成规则草案（默认禁用，需点「启用」才生效）')
     await loadCluster()
+    await loadLearningEffect()
   } catch (error) {
     ElMessage.error(`操作失败: ${getAPIErrorMessage(error)}`)
   }
@@ -381,6 +439,7 @@ async function toggleCandidateRule(row, enable) {
       ElMessage.success('已停用，回到草案状态')
     }
     await loadCluster()
+    await loadLearningEffect()
   } catch (error) {
     ElMessage.error(`操作失败: ${getAPIErrorMessage(error)}`)
   }
@@ -576,6 +635,7 @@ onMounted(() => {
   if (isAdmin.value) {
     loadUsers()
     loadCluster()
+    loadLearningEffect()
   }
   refreshTimer = setInterval(loadDashboard, 5 * 60 * 1000)
 })
