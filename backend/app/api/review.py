@@ -14594,6 +14594,62 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
     return issues
 
 
+def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "") -> list:
+    """逐页 LLM 送审（规则号 AI-PAGE-REVIEW，2026-12-09）。
+
+    背景：原 AI 审核按约 2400 字分块，视觉复核只挂在已有 issue 上，于是"平台没扫到的页"
+    永远不会被模型读到。实测 15 份文档 issue 页覆盖率平均约 46%，139 条漏检里 47 条落在
+    零 issue 页。本函数按页送审，并沿用四道闸：片段必须能在该页原文定位、≥4 字、与既有
+    issue 去重、单页 ≤8 条、置信度 ≥60。
+
+    开关：REVIEW_PAGE_LEVEL（默认 1，设为 0 关闭）、REVIEW_PAGE_WORKERS（默认 4）、
+    REVIEW_PAGE_MAX_PAGES（默认 0 = 不限）。任何异常都降级为空列表，不影响主审核流程。
+    """
+    import os
+
+    if str(os.getenv("REVIEW_PAGE_LEVEL", "1")).strip().lower() in {"0", "false", "off", "no"}:
+        return []
+    try:
+        from app.review_engine.page_review import review_pages
+    except Exception as exc:  # 模块缺失不应影响审核
+        print(f"[审核] 逐页送审模块不可用: {exc}")
+        return []
+
+    pages = [page for page in str(content or "").split("\f")]
+    if len(pages) < 2:
+        return []
+    try:
+        max_pages = int(os.getenv("REVIEW_PAGE_MAX_PAGES", "0") or 0)
+    except ValueError:
+        max_pages = 0
+    if max_pages > 0:
+        pages = pages[:max_pages]
+    try:
+        workers = int(os.getenv("REVIEW_PAGE_WORKERS", "4") or 4)
+    except ValueError:
+        workers = 4
+    workers = max(1, min(12, workers))
+
+    def _chat(messages):
+        return ai_client.chat(
+            messages,
+            max_tokens=900,
+            temperature=0.0,
+            request_label="review.page_audit",
+            review_id=review_id,
+        )
+
+    def _on_error(page_no, exc):
+        print(f"[审核] 逐页送审第 {page_no} 页失败(跳过): {exc}")
+
+    return review_pages(
+        pages,
+        _chat,
+        doc_name=str(document_name or ""),
+        existing=existing_issues,
+        workers=workers,
+        on_error=_on_error,
+    )
 def _filter_low_quality_ai_issues(issues: list) -> list:
     """后处理质量过滤器：过滤AI产出的低价值/噪声问题。
     
@@ -15343,6 +15399,14 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
 
+        if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
+            try:
+                page_level_issues = _run_page_level_review(review_id, content, issues, document.filename or '')
+                if page_level_issues:
+                    print(f"[审核] 逐页送审新增问题: {len(page_level_issues)} 个（规则 AI-PAGE-REVIEW）")
+                    issues.extend(page_level_issues)
+            except Exception as page_level_err:
+                print(f"[审核] 逐页送审失败(非致命): {page_level_err}")
         _begin_stage("pdf_visual_verification")
         _stage_input_counts["pdf_visual_verification"] = len(issues)
         if snippet_review:

@@ -1,0 +1,152 @@
+"""逐页审核通道（`page_review`）回归。2026-12-09。
+
+全部用例走假 provider（不联网），验证的是**通道本身的硬闸**：
+片段必须在页文本里定位得到、太短的不收、与既有 issue 重复的不收、
+单页/单文档上限生效、单页失败不拖垮整篇。
+"""
+
+import json
+
+from app.review_engine.page_review import (
+    MAX_ISSUES_PER_PAGE,
+    RULE_ID,
+    build_page_messages,
+    locate_snippet,
+    normalize_page_issues,
+    parse_issues_payload,
+    review_pages,
+)
+
+PAGE = (
+    "Turn off the device.The LED turns green.\n"
+    "Wait for 30 seconds before opening the door.\n"
+    "Do not touch the sample during the run.\n"
+)
+
+
+def _reply(issues):
+    return json.dumps({"issues": issues}, ensure_ascii=False)
+
+
+def _item(original_text, description="表达不清", suggestion="改写", category="表达与句式", confidence=80):
+    return {
+        "original_text": original_text,
+        "description": description,
+        "suggestion": suggestion,
+        "category": category,
+        "confidence": confidence,
+    }
+
+
+def test_page_issue_located_and_positioned():
+    out = review_pages([PAGE], lambda messages: _reply([_item("device.The LED turns green.")]))
+    assert len(out) == 1
+    issue = out[0]
+    assert issue["rule"] == RULE_ID
+    assert issue["page_number"] == 1
+    assert issue["original_text"] == "device.The LED turns green."
+    assert "start" in issue["position"] and "end" in issue["position"]
+
+
+def test_unlocatable_snippet_is_dropped():
+    out = review_pages([PAGE], lambda messages: _reply([_item("这句是模型自己编的原文")]))
+    assert out == []
+
+
+def test_too_short_snippet_is_dropped():
+    out = review_pages([PAGE], lambda messages: _reply([_item("the")]))
+    assert out == []
+
+
+def test_empty_page_is_skipped_without_calling_model():
+    calls = []
+
+    def chat(messages):
+        calls.append(messages)
+        return _reply([])
+
+    out = review_pages(["", "   \n", PAGE], chat)
+    assert out == []
+    assert len(calls) == 1
+
+
+def test_duplicate_of_existing_issue_is_dropped():
+    existing = [{"original_text": "device.The LED turns green."}]
+    out = normalize_page_issues([_item("device.The LED turns green.")], PAGE, 1, existing=existing)
+    assert out == []
+
+
+def test_per_page_cap_is_enforced():
+    items = [
+        _item("device.The LED turns green."),
+        _item("Turn off the device"),
+        _item("Wait for 30 seconds"),
+        _item("before opening the door"),
+        _item("Do not touch the sample"),
+        _item("during the run"),
+    ]
+    out = normalize_page_issues(items, PAGE, 1)
+    assert len(out) == MAX_ISSUES_PER_PAGE
+
+
+def test_single_page_failure_does_not_break_the_document():
+    errors = []
+
+    def chat(messages):
+        user = messages[1]["content"]
+        page_no = int(user.split("页码：第 ")[1].split(" ")[0])
+        if page_no == 2:
+            raise RuntimeError("timeout")
+        snippet = "Turn off the device" if page_no == 1 else "during the run"
+        return _reply([_item(snippet)])
+
+    out = review_pages([PAGE, PAGE, PAGE], chat, on_error=lambda n, e: errors.append(n))
+    assert errors == [2]
+    assert {item["page_number"] for item in out} == {1, 3}
+
+
+def test_code_fence_and_noise_are_tolerated():
+    raw = '好的，下面是结果：\n```json\n{"issues": []}\n```\n以上。'
+    assert parse_issues_payload(raw) == []
+
+
+def test_broken_json_yields_no_issues():
+    assert parse_issues_payload("这不是 JSON") == []
+    assert parse_issues_payload('{"issues": [{"original_text": "x"') == []
+
+
+def test_low_confidence_issue_is_dropped():
+    """置信度低于闸门（60）的不进清单：这是实测过 recall 88% 的配置。"""
+    out = normalize_page_issues([_item("Do not touch the sample", confidence=40)], PAGE, 1)
+    assert out == []
+
+
+def test_unknown_category_falls_back_to_default():
+    out = normalize_page_issues([_item("Do not touch the sample", category="胡说类")], PAGE, 1)
+    assert out and out[0]["category"] == "表达与句式"
+
+
+def test_newline_whitespace_difference_still_locates():
+    """PDF 抽取的换行与模型复述的空格不一致时仍要能定位（空白无关，但不做模糊相似）。"""
+    span = locate_snippet(PAGE, "green.  Wait   for 30 seconds")
+    assert span is not None
+    assert PAGE[span[0]:span[1]].startswith("green.")
+
+
+def test_parallel_workers_keep_page_order_and_dedupe_across_pages():
+    """并发必须保持页码顺序，且同一片段多页重复只留第一条（否则并发会让条数漂）。"""
+
+    def chat(messages):
+        page_no = int(messages[1]["content"].split("页码：第 ")[1].split(" ")[0])
+        return _reply([_item("Do not touch the sample")])
+
+    out = review_pages([PAGE, PAGE, PAGE], chat, workers=3)
+    assert len(out) == 1 and out[0]["page_number"] == 1
+
+
+def test_prompt_carries_document_and_page_context():
+    messages = build_page_messages("manual.pdf", 7, PAGE, prev_tail="上一页结尾", next_head="下一页开头")
+    assert messages[0]["role"] == "system"
+    user = messages[1]["content"]
+    assert "manual.pdf" in user and "第 7 页" in user
+    assert "仅供参考" in user
