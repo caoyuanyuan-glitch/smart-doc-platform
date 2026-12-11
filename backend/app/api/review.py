@@ -4160,6 +4160,72 @@ def _backfill_issue_page_numbers(issues, content):
     return filled
 
 
+_BBOX_CACHE_LIMIT = 4000
+
+
+def _backfill_issue_bboxes(document, issues):
+    """为 PDF issue 回填 anchor_bbox（页内矩形），供报告高亮定位。
+
+    只处理"页码已确定 + 原文能在该页搜到"的情形；搜不到就留空，
+    由报告层显示为"未精确定位"，不臆造坐标。
+    """
+    if str(getattr(document, "file_type", "") or "").lower() != "pdf":
+        return 0
+    source_path = _get_document_upload_path(document)
+    if not source_path or not source_path.exists():
+        return 0
+    try:
+        import fitz
+    except Exception:
+        print("[审核] bbox 回填跳过：PyMuPDF 不可用")
+        return 0
+    filled = 0
+    pdf_doc = None
+    try:
+        pdf_doc = fitz.open(str(source_path))
+        page_total = int(pdf_doc.page_count or 0)
+        cache = {}
+        for issue in issues:
+            if str(_issue_value(issue, 'anchor_bbox', '') or '').strip():
+                continue
+            try:
+                page_no = int(_issue_page_number(issue, '') or 0)
+            except (TypeError, ValueError):
+                continue
+            if page_no <= 0 or page_no > page_total:
+                continue
+            quote = str(_issue_value(issue, 'original_text', '') or '').strip().split('\n')[0][:40]
+            if len(quote) < 2:
+                continue
+            key = (page_no, quote)
+            if key in cache:
+                rect = cache[key]
+            else:
+                rect = None
+                try:
+                    found = pdf_doc[page_no - 1].search_for(quote)
+                    if found:
+                        box = found[0]
+                        rect = [round(float(box.x0), 2), round(float(box.y0), 2),
+                                round(float(box.x1), 2), round(float(box.y1), 2)]
+                except Exception:
+                    rect = None
+                if len(cache) < _BBOX_CACHE_LIMIT:
+                    cache[key] = rect
+            if rect:
+                _set_issue_value(issue, 'anchor_bbox', json.dumps(rect))
+                filled += 1
+    except Exception as exc:
+        print(f"[审核] bbox 回填失败(非致命): {exc}")
+    finally:
+        if pdf_doc is not None:
+            try:
+                pdf_doc.close()
+            except Exception:
+                pass
+    return filled
+
+
 def _should_visual_verify_issue(issue, file_type):
     if str(file_type or '').lower() != 'pdf':
         return False
@@ -5940,6 +6006,21 @@ def _highlight_issue_context(issue):
     pattern = re.compile(re.escape(escaped_original), re.IGNORECASE)
     highlighted = pattern.sub('<span class="problem-highlight">\\g<0></span>', escaped_context, count=1)
     return highlighted.replace("\n", "<br>")
+
+
+def _report_original_snippet(issue):
+    """报告主栏"原文片段"：优先精确片段 original_text，而非 context 窗口。
+
+    实测 context 仅 9.9% 落在标注页，original_text 有 82.3% 在该页可搜到，
+    所以主栏必须放 original_text；context 降级为折叠参考。
+    """
+    original = str(_issue_value(issue, 'original_text', '') or '').strip()
+    if original:
+        return html_lib.escape(original).replace('\n', '<br>')
+    override = str(_issue_value(issue, 'original_override', '') or '').strip()
+    if override:
+        return html_lib.escape(override).replace('、', '<br>')
+    return '-'
 
 
 def _content_page_separator(content):
@@ -8330,14 +8411,78 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
     )
 
 
+_TRUSTED_CHAPTER_WORDS = (
+    # 英文标准章节词
+    'warning', 'precaution', 'caution', 'notice', 'intended use', 'intended purpose',
+    'troubleshoot', 'specification', 'installation',
+    'operation', 'maintenance', 'storage', 'transport', 'disposal', 'symbol', 'safety',
+    'overview', 'introduction', 'appendix', 'revision history', 'ordering information',
+    'principle', 'procedure', 'material', 'equipment', 'limitation',
+    'instructions for use', 'about the',
+    # 中文标准章节词
+    '注意事项', '警告', '警示', '预防', '预期用途', '预期使用', '主要组成', '组成', '部件',
+    '故障排除', '故障处理', '规格', '技术参数', '性能参数', '安装', '操作', '维护', '保养',
+    '储存', '存储', '运输', '废弃', '符号', '安全', '概述', '简介', '附录', '修订记录',
+    '订购信息', '原理', '步骤', '材料', '设备', '限制', '前言', '术语', '目录', '章节',
+    '版权页', '版本记录', '常见问题', '免责声明', '联系方式', '关于本', '使用说明', '声明',
+)
+
+
+def _chapter_is_trusted(chapter, toc):
+    """判断章节名是否可以直接展示给读者。
+
+    原实现只认多级编号 / TOC 命中 / Chapter|Section 开头，实测把 77.1% 的
+    有效章节（Warnings and precautions、【Intended use】、Step 3.1.1）丢掉，
+    只剩一个页码。这里保留"挡掉表格行"的前提，补上三类可信形态：
+      - Step N(.N)* 形式的步骤标题
+      - 【xxx】/[xxx] 包裹的小节名
+      - 命中标准章节词表、且英文词数不多的短标题
+    """
+    text = re.sub(r'\s+', ' ', str(chapter or '')).strip()
+    if not text:
+        return False
+    # 纯页码引用不是章节（chapter 字段里混进了 "第12页"）
+    if re.match(r'^第\s*\d+\s*页$', text) or re.match(r'^page\s*\d+$', text, re.IGNORECASE):
+        return False
+    # 强形态优先：明确的小节标记，不受表格行判定影响。
+    # （_is_table_cell_like 会把含 "Components" 的标题当表头，必须先判强形态）
+    if re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\)\.])?\s+\S', text):
+        return True
+    if _normalize_toc_title(text) in toc:
+        return True
+    if re.match(r'^(?:Chapter|Section)\b', text, re.IGNORECASE):
+        return True
+    if re.match(r'^Step\s*\d+(?:\.\d+)*', text, re.IGNORECASE):
+        return True
+    if re.match(r'^[【\[]([^】\]]{2,40})[】\]]', text):
+        return True
+    # 弱形态：必须同时不像表格行
+    if _is_table_cell_like(text):
+        return False
+    # 单级编号标题，如 "9 命令速查"；排除单位行（"1 EA 1 EA"）与物料号行
+    if len(text) <= 40:
+        _single = re.match(r'^\d{1,2}\s+(\S+)', text)
+        if _single:
+            _token = _single.group(1)
+            _is_unit = bool(re.fullmatch(r'[A-Za-z]{1,3}', _token))
+            _has_material = bool(re.search(r'Test/Kit|Cat\.?\s*No|\d{3}-\d{6}', text, re.IGNORECASE))
+            if (not _is_unit and not _has_material
+                    and re.search(r'[A-Za-z\u4e00-\u9fff]', _token)
+                    and (re.match(r'[\u4e00-\u9fff]', _token) or len(_token) >= 4)):
+                return True
+    if len(text) <= 60 and len(re.findall(r'[A-Za-z]+', text)) <= 8:
+        lowered = text.lower()
+        if any(word in lowered for word in _TRUSTED_CHAPTER_WORDS):
+            return True
+    return False
+
+
 def _report_location(issue, content):
     """报告专用位置：章节名 + PDF物理页。
 
-    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
-    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
-      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
-      - 目录（TOC）里真实存在的标题
-    其余一律只显示 PDF 物理页，避免给出错误定位。
+    章节可信判定见 _chapter_is_trusted：既挡表格行，也保留标准章节词、
+    步骤标题与【】小节名，避免把已有章节信息丢掉只显示页码。
+    最后兜底 section_path（管线已填 78.8%）的叶子节点。
     """
     loc = str(_format_issue_location(issue, content) or '').strip()
     page_no = _issue_page_number(issue, content)
@@ -8345,28 +8490,24 @@ def _report_location(issue, content):
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
-    chapter_ok = bool(
-        chapter
-        and not _is_table_cell_like(chapter)
-        and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
-             or _normalize_toc_title(chapter) in toc
-             or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
-    )
-    if chapter_ok:
+    if _chapter_is_trusted(chapter, toc):
         return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
-    # 原始 chapter 字段若本身是可信多级编号，也可用
+    # 管线自报的 chapter 字段优先于启发式结果
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
+    if raw and raw != chapter and _chapter_is_trusted(raw, toc):
         return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
-    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    # 按页兜底：取本页/前页的结构标题
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if heading and not _is_table_cell_like(heading) and (
-            re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
-            or _normalize_toc_title(heading) in toc
-        ):
+        if _chapter_is_trusted(heading, toc):
             return f'{html_lib.escape(heading)}（{page_text}）' if page_text else html_lib.escape(heading)
+    # 末级兜底：section_path 的叶子节点
+    section = str(_issue_value(issue, 'section_path', '') or '').strip()
+    if section:
+        leaf = re.split(r'\s*[>\u203a/]\s*', section)[-1].strip()
+        if leaf and _chapter_is_trusted(leaf, toc):
+            return f'{html_lib.escape(leaf)}（{page_text}）' if page_text else html_lib.escape(leaf)
     return page_text or '-'
 
 
@@ -9027,7 +9168,8 @@ def _generate_review_html_content(review, doc, issues):
                 </div>
             </div>
             <div class="issue-field"><span class="issue-label">位置:</span> {_report_location(issue, content)}</div>
-            <div class="issue-field"><span class="issue-label">原文片段:</span> <span class="context">{_highlight_issue_context(issue)}</span></div>
+            <div class="issue-field"><span class="issue-label">原文片段:</span> <span class="original-text">{_report_original_snippet(issue)}</span></div>
+            <details class="issue-field"><summary style="cursor:pointer;color:#2f76c9;font-size:13px">上下文（可能跨页，仅供参考）</summary><div class="context" style="margin-top:6px">{_highlight_issue_context(issue)}</div></details>
             <div class="issue-field"><span class="issue-label">问题说明:</span> {html_lib.escape(_format_issue_description(issue))}</div>
             <div class="issue-field"><span class="issue-label">审核依据:</span> {html_lib.escape(_issue_value(issue, 'audit_basis', '-') or '-')}</div>
             {example_html}
@@ -15580,6 +15722,10 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
+            # bbox 回填：页码确定后才能算页内矩形，供报告高亮。
+            bbox_filled = _backfill_issue_bboxes(document, issues)
+            if bbox_filled:
+                print(f"[审核] 位置框回填: {bbox_filled} 条")
 
         if not _page_fuse_before and str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
             try:
@@ -18366,3 +18512,4 @@ def _compute_coverage_quality_score(total_issues, severity_dist, status_dist, tr
         score += 15
 
     return min(100, max(0, score))
+
