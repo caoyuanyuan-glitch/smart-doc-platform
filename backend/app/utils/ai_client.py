@@ -586,10 +586,10 @@ class AIClient:
                 visual_chain.append(n)
         if not visual_chain:
             visual_chain = ["kimi"]
+        # ai-status 必须展示复核实际使用的视觉模型，不能显示 chat 模型，
+        # 否则会把 qwen-vl-plus 误读成 qwen-plus 而错判视觉链路失效。
         visual_models = {
-            "kimi": self.kimi_model,
-            "qwen": self.qwen_model,
-            "visual": self.visual_model,
+            name: self._visual_model_for(name) for name in visual_chain
         }
         visual_providers = {}
         for name in visual_chain:

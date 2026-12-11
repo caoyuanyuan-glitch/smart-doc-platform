@@ -403,9 +403,10 @@ def test_t17_visual_selection_fills_high_layout_score_pages():
     assert len(picked) == 6
 
 
-def test_t18_layout_visual_limit_defaults_to_6():
-    assert review_api._review_pdf_visual_verify_limit() == 6
-    assert review_api._review_pdf_visual_verify_layout_limit() == 6
+def test_t18_layout_visual_limit_defaults_are_relaxed():
+    assert review_api._review_pdf_visual_verify_limit() == 24
+    assert review_api._review_pdf_visual_verify_layout_limit() == 24
+    assert review_api._review_pdf_visual_verify_page_budget() == 60
 
 
 def test_t19_visual_selection_keeps_same_bucket_table_pages():

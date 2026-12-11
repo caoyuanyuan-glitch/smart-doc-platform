@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form
+from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -47,6 +47,7 @@ from app.schemas.document import DocumentCreate
 from app.models.review import Review as ReviewModel
 from app.models.issue import Issue as IssueModel
 from app.models.document import Document as DocumentModel
+from app.utils.runtime_paths import runtime_root
 from app.models.user import User as UserModel
 from app.rules.reference_integrity_rule import ReferenceIntegrityRule
 from app.services.terminology import load_terminology, resolve_terminology_path, run_term_check_v2
@@ -340,6 +341,17 @@ def set_progress(review_id: int, status: str, step: str, progress: int, message:
 
 def _mark_review_as_failed(db: Session, review, message: str):
     review = update_review_status(db, review.id, "failed", review.total_issues or 0, message)
+    # 失败原因落库：原来只写 progress.message，任务列表三个字段全为空。
+    try:
+        review.error_message = str(message or "")[:1000]
+        review.worker_id = os.getenv("REVIEW_WORKER_ID") or os.getenv("HOSTNAME") or "unknown"
+        # retry_count 语义化：每被失败回收一次 +1，标识同一 review 实例的失败次数。
+        # 正常重试会新建 review，故此值稳定停留在 1；重复回收可累加，不再恒为 0。
+        review.retry_count = (getattr(review, "retry_count", 0) or 0) + 1
+        db.commit()
+        db.refresh(review)
+    except Exception:
+        db.rollback()
     set_progress(review.id, 'failed', '失败', 0, message, allow_when_cancelled=True)
     return review
 
@@ -683,7 +695,18 @@ def _cluster_merge_issues(issues):
             if chapter and chapter not in chapters:
                 chapters.append(chapter)
             pos = _decode_issue_position(_issue_value(item, "position", ""))
-            positions.append({"chapter": chapter, "offset": int(pos.get("start") or 0)})
+            anchor = pos.get("anchor") or {}
+            page = (pos.get("page_number") or pos.get("page") or pos.get("page_no")
+                    or anchor.get("page") or _issue_value(item, "page_number", None))
+            quote = str(anchor.get("quote") or _issue_value(item, "original_text", "") or "").strip()
+            positions.append({
+                "chapter": chapter,
+                "offset": int(pos.get("start") or 0),
+                "page": page,
+                "quote": quote[:160] or None,
+                "char_start": anchor.get("char_start") or pos.get("char_start"),
+                "char_end": anchor.get("char_end") or pos.get("char_end"),
+            })
         description = str(_issue_value(primary, "description", "") or "").strip()
         chapter_hint = "、".join(chapters[:6]) if chapters else "多处"
         count_text = f"全文共 {len(items)} 处同类问题，建议全文通查；代表性位置：{chapter_hint}"
@@ -1468,18 +1491,19 @@ def _review_pdf_visual_verify_enabled():
 
 
 def _review_pdf_visual_verify_limit():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '6'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_layout_limit():
     # 注意：这是页级 issue 的【真实上限】。
     # 生效逻辑是 page_limit = max(remaining_limit, layout_limit)，
     # 只调 LIMIT 不会把页级 issue 压下来（实测 LIMIT=6 / LAYOUT=48 仍是 48 条）。
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '6'))
+    # 默认与 LIMIT 同步放开，避免长文档被 6 条页级候选卡死。
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_page_budget():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '0'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '60'))
 
 
 def _review_pdf_visual_verify_scale():
@@ -4311,6 +4335,21 @@ def _match_known_pdf_false_positive(issue):
     return None
 
 
+def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: bytes) -> str:
+    """把已渲染的页面 PNG 落到运行时目录，供 issue.visual_verification 引用。"""
+    if not png_bytes:
+        return ""
+    try:
+        folder = runtime_root() / "visual_evidence" / str(int(review_id or 0))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"page_{int(page_number or 0):04d}.png"
+        path.write_bytes(png_bytes)
+        return str(path)
+    except Exception as exc:
+        print(f"[视觉] 证据 PNG 落盘失败 page={page_number}: {exc}", flush=True)
+        return ""
+
+
 def _render_pdf_page_png_bytes(file_path: Path, page_number: int, scale: float | None = None):
     if not file_path or not file_path.exists() or int(page_number or 0) <= 0:
         return None
@@ -4612,6 +4651,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             'provider': result.get('provider') or '',
             'attempts': result.get('attempts') or 1,
             'evidence_page': page_number,
+            'evidence_path': _persist_visual_evidence_png(review_id, page_number, png_bytes),
         }
         visual = build_visual_verification(
             status=compact_result['visual_status'],
@@ -4619,6 +4659,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             attempts=compact_result['attempts'],
             error_code=compact_result['reason'],
             evidence_page=page_number,
+            evidence_path=compact_result.get('evidence_path') or "",
             decision=decision,
             reason=compact_result['reason'],
             is_extraction_artifact=compact_result['is_extraction_artifact'],
@@ -14148,6 +14189,7 @@ async def remove_false_positive_memory(
 @router.post("/{review_id}/cancel")
 async def cancel_review_task(
     review_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
@@ -14156,8 +14198,11 @@ async def cancel_review_task(
     if not review or review.status not in ("running", "queued"):
         raise HTTPException(status_code=400, detail="当前审核不在进行中")
 
+    client_ip = request.client.host if request.client else ""
+    operator = getattr(current_user, "username", "") or "unknown"
+    message = f"用户已停止审核（操作人={operator}，IP={client_ip or 'unknown'}）"
     request_review_cancel(review.id)
-    review = _mark_review_as_cancelled(db, review)
+    review = _mark_review_as_cancelled(db, review, message=message)
     return {
         "review_id": review.id,
         "status": "cancelled",
@@ -15574,6 +15619,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
         validation_dropped = _stage_input_counts.get("dedup_and_validation", len(issues)) - len(issues)
         _end_stage("dedup_and_validation", output_count=len(issues), dropped_count=validation_dropped)
 
+        # B1：块级结果落库前做全文聚合，标出"需全文通改"，不新增 issue。
+        try:
+            from app.review_engine.accuracy_upgrades import annotate_cross_chunk_occurrences
+            issues = annotate_cross_chunk_occurrences(issues)
+        except Exception as _agg_exc:
+            print(f"[审核] 全文聚合复核失败(非致命): {_agg_exc}")
+
         if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and not snippet_review:
             # 第二次回填：_finalize_review_issues 会丢弃/重排部分 issue，
             # 过滤后新产生的 issue 需要再补一次；函数本身幂等（已有页码的直接跳过）。
@@ -15721,7 +15773,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             persisted_position = _decode_issue_position(issue.get("position", ""))
             persisted_position.update({
                 key: issue.get(key)
-                for key in ("evidence", "position_object", "visual_verification", "source_format", "target_status", "rejected_reason")
+                for key in ("evidence", "position_object", "visual_verification", "source_format",
+                            "target_status", "rejected_reason", "cross_chunk_pages",
+                            "cross_chunk_group_id", "cross_chunk_count")
                 if issue.get(key) not in (None, "", {}, [])
             })
             if issue.get("check_type"):
@@ -17916,7 +17970,12 @@ async def generate_report(
         html_content = _generate_excel_review_html_content(review, document, issues)
     else:
         html_content = _generate_review_html_content(review, document, issues)
-    return {"content": html_content, "format": "html"}
+    return {
+        "content": html_content,
+        "format": "html",
+        "review_id": review_id,
+        "document_name": getattr(document, "filename", "") or "",
+    }
 
 
 @router.get("/{review_id}/aggregated-report")

@@ -76,6 +76,20 @@ def is_verified_status(status: str) -> bool:
     return str(status or "").strip().lower() == "verified"
 
 
+def visual_failure_kind(status: str, error_text: str | None) -> str:
+    """把模型自由文本的失败原因收敛成可统计的枚举。"""
+    state = str(status or "").strip().lower()
+    error = str(error_text or "")
+    lowered = error.lower()
+    if state == "provider_unavailable" or "provider_unavailable" in lowered:
+        return "provider_unavailable"
+    if "截图未提供" in error or "未提供页面截图" in error or "no screenshot" in lowered:
+        return "screenshot_missing"
+    if state in {"skipped", "failed", "attempted"} and error:
+        return "model_reported"
+    return ""
+
+
 def build_visual_verification(
     *,
     status: str,
@@ -99,6 +113,8 @@ def build_visual_verification(
         "evidence_page": evidence_page,
         "visual_status": mapped,
     }
+    if mapped in {"skipped", "failed", "provider_unavailable"}:
+        payload["failure_kind"] = visual_failure_kind(mapped, error_code or extra.get("reason"))
     if isinstance(attempts, list):
         payload["attempt_log"] = attempts
     payload.update({key: value for key, value in extra.items() if value is not None})
