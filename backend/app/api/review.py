@@ -5207,6 +5207,65 @@ def _get_document_upload_path(document):
     return candidate if candidate.exists() else None
 
 
+def _build_pdf_section_index(document):
+    """按 PDF 大纲构建「物理页 -> 章节标题」映射。
+
+    实测 15 份样本中 14 份带完整大纲（46-219 项），这是最可靠的章节来源。
+    无大纲（或解析失败）时返回空字典，调用方回退到文本启发式，不影响原有行为。
+    """
+    index = {}
+    try:
+        source_path = _get_document_upload_path(document)
+        if not source_path:
+            return index
+        import fitz  # PyMuPDF
+        with fitz.open(str(source_path)) as doc:
+            toc = doc.get_toc(simple=True) or []
+            page_count = int(doc.page_count or 0)
+    except Exception:
+        return index
+    if not toc or not page_count:
+        return index
+
+    entries = []
+    for level, title, page in toc:
+        try:
+            page_no = int(page)
+        except (TypeError, ValueError):
+            continue
+        text = re.sub(r"\s+", " ", str(title or "")).strip()
+        if page_no <= 0 or not text:
+            continue
+        entries.append((page_no, int(level or 1), text))
+    if not entries:
+        return index
+    entries.sort(key=lambda item: (item[0], item[1]))
+
+    cursor = 0
+    current = ""
+    for page in range(1, page_count + 1):
+        while cursor < len(entries) and entries[cursor][0] <= page:
+            current = entries[cursor][2]
+            cursor += 1
+        if current:
+            index[page] = current
+    return index
+
+
+def _chapter_title_usable(title):
+    """判定一个章节标题是否适合直接展示给用户。"""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or len(text) > 80:
+        return False
+    if re.match(r"^(?:contents|table of contents|目录|index|索引)$", text, re.IGNORECASE):
+        return False
+    if re.fullmatch(r"[\d\s.．]+", text):
+        return False
+    if _is_table_cell_like(text):
+        return False
+    return True
+
+
 def _page_offsets_from_pages(content) -> list[tuple[int, int]]:
     """直接返回原文坐标区间 [(start, end), ...]，不再用「累加 + 分隔符长度」推算。"""
     text = str(content or "")
@@ -5922,24 +5981,29 @@ def _highlight_issue_context(issue):
     if grouped_original:
         return html_lib.escape(str(grouped_original)).replace('、', '<br>')
 
+    original = (
+        str(issue.get('original_text', '') or '')
+        if isinstance(issue, dict)
+        else str(getattr(issue, 'original_text', '') or '')
+    ).strip()
+    # 「原文片段」必须是被指出的原文本身。旧实现展示 _extract_issue_snippet 取到的
+    # 上下文窗口，实测该窗口落在标注页的比例只有 9.9%，是「片段大部分不对」的根因。
+    if original:
+        return (
+            '<span class="problem-highlight">'
+            + html_lib.escape(original).replace("\n", "<br>")
+            + '</span>'
+        )
+
     content = ''
     if isinstance(issue, dict):
         content = issue.get('_document_content', '')
     else:
         content = getattr(issue, '_document_content', '')
     context = _extract_issue_snippet(issue, content)
-    original = str(getattr(issue, "original_text", "") or "") if not isinstance(issue, dict) else str(issue.get('original_text', '') or '')
     if not context or context == '-':
         return "-"
-
-    escaped_context = html_lib.escape(context)
-    if not original:
-        return escaped_context.replace("\n", "<br>")
-
-    escaped_original = html_lib.escape(original)
-    pattern = re.compile(re.escape(escaped_original), re.IGNORECASE)
-    highlighted = pattern.sub('<span class="problem-highlight">\\g<0></span>', escaped_context, count=1)
-    return highlighted.replace("\n", "<br>")
+    return html_lib.escape(context).replace("\n", "<br>")
 
 
 def _content_page_separator(content):
@@ -6587,6 +6651,16 @@ def _report_audit_basis(issue):
     return mapping.get(rule) or str(_issue_value(issue, 'audit_basis', '') or '-')
 
 
+def _location_status_html(issue):
+    status = str(_issue_value(issue, 'location_status', '') or '').lower()
+    if status != 'unlocated':
+        return ''
+    return (
+        '<div class="issue-field"><span class="issue-label">定位状态:</span>'
+        ' <span style="color:#c45656">原文未能在文档中精确找到，本条定位不可信，请人工核对</span></div>'
+    )
+
+
 def _report_issue_is_keeped_duplicate(left, right):
     left_text = f"{_issue_value(left, 'original_text', '')} {_issue_value(left, 'suggestion', '')}".lower()
     right_text = f"{_issue_value(right, 'original_text', '')} {_issue_value(right, 'suggestion', '')}".lower()
@@ -6605,8 +6679,14 @@ def _prefer_report_issue(left, right):
     return right if _issue_sort_key(right) < _issue_sort_key(left) else left
 
 
-def _report_resolve_chapter(issue, content):
+def _report_resolve_chapter(issue, content, section_index=None):
     rule = _report_rule(_issue_value(issue, 'rule', ''))
+    if section_index:
+        page_no = _issue_page_number(issue, content)
+        if page_no:
+            toc_title = section_index.get(int(page_no))
+            if toc_title and _chapter_title_usable(toc_title):
+                return toc_title
     original = str(_issue_value(issue, 'original_text', '') or '').strip()
     if rule == 'CHECKLIST-TRADEMARK' and original.upper() == 'DNBSEQ':
         return '1. Introduction'
@@ -6729,7 +6809,7 @@ def _report_aggregate_suggestion(rule, suggestion):
     return suggestion or '-'
 
 
-def _aggregate_report_issues(issues, content):
+def _aggregate_report_issues(issues, content, section_index=None):
     buckets = {}
     passthrough = []
     for issue in sorted(issues, key=_issue_sort_key):
@@ -6751,7 +6831,7 @@ def _aggregate_report_issues(issues, content):
         rule = _report_rule(_issue_value(first, 'rule', ''))
         originals = _report_unique_values(_issue_value(member, 'original_text', '') for member in members)
         suggestions = _report_unique_values(_format_issue_suggestion(member) for member in members)
-        locations = _report_unique_values(_compact_report_location_text(_format_issue_location(member, content)) for member in members)
+        locations = _report_unique_values(_compact_report_location_text(_report_location(member, content, section_index)) for member in members)
         suggestion = suggestions[0] if len(suggestions) == 1 else '、'.join(suggestions)
         location_text = '、'.join(locations)
         if len(members) > len(locations) and location_text:
@@ -6777,7 +6857,16 @@ def _aggregate_report_issues(issues, content):
     return sorted(aggregated, key=_issue_sort_key)
 
 
-def _prepare_report_issues(issues, content):
+def _report_location_status(issue, content):
+    """原文片段能否在文档正文中精确找到：located / unlocated / no_original。"""
+    original = re.sub(r"\s+", "", str(_issue_value(issue, 'original_text', '') or "")).lower()
+    if not original:
+        return 'no_original'
+    haystack = re.sub(r"\s+", "", str(content or "")).lower()
+    return 'located' if original in haystack else 'unlocated'
+
+
+def _prepare_report_issues(issues, content, section_index=None):
     issues = pipeline_select_review_issues(issues, status_filter=False)
     prepared = []
     for issue in issues:
@@ -6793,7 +6882,8 @@ def _prepare_report_issues(issues, content):
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
         item['audit_basis'] = _report_audit_basis(item)
-        item['chapter'] = _report_resolve_chapter(item, content)
+        item['chapter'] = _report_resolve_chapter(item, content, section_index)
+        item['location_status'] = _report_location_status(item, content)
         if not is_hold and _should_drop_low_value_ai_report_issue(item):
             continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
@@ -6813,7 +6903,7 @@ def _prepare_report_issues(issues, content):
                 break
         if not merged:
             prepared.append(item)
-    return _aggregate_report_issues(prepared, content)
+    return _aggregate_report_issues(prepared, content, section_index)
 
 
 def _should_drop_low_value_ai_report_issue(issue):
@@ -8330,8 +8420,11 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
     )
 
 
-def _report_location(issue, content):
+def _report_location(issue, content, section_index=None):
     """报告专用位置：章节名 + PDF物理页。
+
+    若提供了 PDF 大纲索引，优先用「物理页 -> 大纲标题」，这是最权威的章节来源；
+    否则再走文本启发式。
 
     普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
     "5 M NaCl solution"）误当章节。报告层只信任两类章节：
@@ -8339,9 +8432,14 @@ def _report_location(issue, content):
       - 目录（TOC）里真实存在的标题
     其余一律只显示 PDF 物理页，避免给出错误定位。
     """
-    loc = str(_format_issue_location(issue, content) or '').strip()
     page_no = _issue_page_number(issue, content)
     page_text = f'第{page_no}页' if page_no else ''
+    if section_index and page_no:
+        toc_title = section_index.get(int(page_no))
+        if toc_title and _chapter_title_usable(toc_title):
+            return f'{toc_title}（{page_text}）' if page_text else toc_title
+
+    loc = str(_format_issue_location(issue, content) or '').strip()
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
@@ -8353,11 +8451,11 @@ def _report_location(issue, content):
              or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
     )
     if chapter_ok:
-        return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
+        return f'{chapter}（{page_text}）' if page_text else chapter
     # 原始 chapter 字段若本身是可信多级编号，也可用
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
     if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
-        return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
+        return f'{raw}（{page_text}）' if page_text else raw
     # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
@@ -8366,8 +8464,24 @@ def _report_location(issue, content):
             re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
             or _normalize_toc_title(heading) in toc
         ):
-            return f'{html_lib.escape(heading)}（{page_text}）' if page_text else html_lib.escape(heading)
+            return f'{heading}（{page_text}）' if page_text else heading
     return page_text or '-'
+
+
+def _hold_note_html(hold_issues):
+    total = len(hold_issues or [])
+    if not total:
+        return ''
+    quota = sum(
+        1 for issue in hold_issues
+        if str(_issue_value(issue, 'hold_reason', '') or '') == 'page_quota'
+    )
+    extra = f"，其中 {quota} 条因每页问题配额未展开" if quota else ""
+    return (
+        f'<div class="summary-table-note" style="margin-bottom:14px">'
+        f'另有 {total} 条问题处于待确认（HOLD）状态{extra}，'
+        f'不计入下方详细列表；可在平台待确认清单中人工复核。</div>'
+    )
 
 
 def _build_severity_standard_html():
@@ -8801,7 +8915,8 @@ def _generate_review_html_content(review, doc, issues):
     doc_name = doc.filename if doc else f"文档{review.document_id}"
     content = getattr(doc, 'content', '') if doc else ''
     metadata = _extract_document_metadata(doc, content)
-    all_report_issues = _prepare_report_issues(issues, content)
+    section_index = _build_pdf_section_index(doc)
+    all_report_issues = _prepare_report_issues(issues, content, section_index)
     hold_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() == 'hold'
@@ -8988,6 +9103,7 @@ def _generate_review_html_content(review, doc, issues):
         </table>
         <h3>详细问题列表</h3>
 """
+    html += _hold_note_html(hold_issues)
 
     if not report_issues:
         html += '<div class="empty">未发现任何问题</div>'
@@ -9026,8 +9142,9 @@ def _generate_review_html_content(review, doc, issues):
                     <span class="badge {status_class}">{status_text}</span>{manual_badge}
                 </div>
             </div>
-            <div class="issue-field"><span class="issue-label">位置:</span> {_report_location(issue, content)}</div>
+            <div class="issue-field"><span class="issue-label">位置:</span> {html_lib.escape(_report_location(issue, content, section_index))}</div>
             <div class="issue-field"><span class="issue-label">原文片段:</span> <span class="context">{_highlight_issue_context(issue)}</span></div>
+            {_location_status_html(issue)}
             <div class="issue-field"><span class="issue-label">问题说明:</span> {html_lib.escape(_format_issue_description(issue))}</div>
             <div class="issue-field"><span class="issue-label">审核依据:</span> {html_lib.escape(_issue_value(issue, 'audit_basis', '-') or '-')}</div>
             {example_html}
