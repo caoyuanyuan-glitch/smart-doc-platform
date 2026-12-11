@@ -183,6 +183,52 @@ def fulltext_consistency_issues(content: str, max_issues: int = 6) -> list[dict]
     return issues
 
 
+# ── B1：块级结果全文聚合复核 ──────────────────────────────────────────
+
+def annotate_cross_chunk_occurrences(issues: list[dict], min_occurrences: int = 2) -> list[dict]:
+    """把块级结果中同 rule/类别/原文的多次出现标为"需全文通改"。
+
+    不新增 issue，不调用 AI；只把已有证据串起来，供报告按组展开。
+    """
+    if not _env_flag("REVIEW_CROSS_CHUNK_AGGREGATION", "1"):
+        return issues
+    import re
+    from collections import defaultdict
+
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for issue in issues or []:
+        if not isinstance(issue, dict):
+            continue
+        text = re.sub(r"\s+", "", str(issue.get("original_text") or "")).lower()
+        if len(text) < 2:
+            continue
+        key = (str(issue.get("rule") or ""), str(issue.get("category") or ""), text[:160])
+        groups[key].append(issue)
+
+    for index, (_, items) in enumerate(groups.items(), start=1):
+        if len(items) < max(2, int(min_occurrences or 2)):
+            continue
+        pages = sorted({
+            int(item.get("page_number") or 0)
+            for item in items
+            if int(item.get("page_number") or 0) > 0
+        })
+        page_text = "、".join(f"p{page}" for page in pages[:20]) or "页码待补"
+        group_id = f"CC-{index:03d}"
+        for item in items:
+            if item.get("cross_chunk_group_id"):
+                continue
+            item["cross_chunk_group_id"] = group_id
+            item["cross_chunk_count"] = len(items)
+            item["cross_chunk_pages"] = pages
+            item["needs_fulltext_review"] = True
+            item["check_scope"] = "全文"
+            suffix = f"【全文聚合】同类问题共 {len(items)} 处，需全文通改；位置：{page_text}。"
+            desc = str(item.get("description") or "").strip()
+            item["description"] = f"{suffix}{desc}" if desc else suffix
+    return issues
+
+
 # ── 能力 3：一刀切过滤器降权保留 ───────────────────────────────────────
 
 def downgrade_instead_of_drop(issue: Any, drop_reason: str) -> Any:

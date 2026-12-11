@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form
+from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -47,6 +47,7 @@ from app.schemas.document import DocumentCreate
 from app.models.review import Review as ReviewModel
 from app.models.issue import Issue as IssueModel
 from app.models.document import Document as DocumentModel
+from app.utils.runtime_paths import runtime_root
 from app.models.user import User as UserModel
 from app.rules.reference_integrity_rule import ReferenceIntegrityRule
 from app.services.terminology import load_terminology, resolve_terminology_path, run_term_check_v2
@@ -340,6 +341,17 @@ def set_progress(review_id: int, status: str, step: str, progress: int, message:
 
 def _mark_review_as_failed(db: Session, review, message: str):
     review = update_review_status(db, review.id, "failed", review.total_issues or 0, message)
+    # 失败原因落库：原来只写 progress.message，任务列表三个字段全为空。
+    try:
+        review.error_message = str(message or "")[:1000]
+        review.worker_id = os.getenv("REVIEW_WORKER_ID") or os.getenv("HOSTNAME") or "unknown"
+        # retry_count 语义化：每被失败回收一次 +1，标识同一 review 实例的失败次数。
+        # 正常重试会新建 review，故此值稳定停留在 1；重复回收可累加，不再恒为 0。
+        review.retry_count = (getattr(review, "retry_count", 0) or 0) + 1
+        db.commit()
+        db.refresh(review)
+    except Exception:
+        db.rollback()
     set_progress(review.id, 'failed', '失败', 0, message, allow_when_cancelled=True)
     return review
 
@@ -683,7 +695,18 @@ def _cluster_merge_issues(issues):
             if chapter and chapter not in chapters:
                 chapters.append(chapter)
             pos = _decode_issue_position(_issue_value(item, "position", ""))
-            positions.append({"chapter": chapter, "offset": int(pos.get("start") or 0)})
+            anchor = pos.get("anchor") or {}
+            page = (pos.get("page_number") or pos.get("page") or pos.get("page_no")
+                    or anchor.get("page") or _issue_value(item, "page_number", None))
+            quote = str(anchor.get("quote") or _issue_value(item, "original_text", "") or "").strip()
+            positions.append({
+                "chapter": chapter,
+                "offset": int(pos.get("start") or 0),
+                "page": page,
+                "quote": quote[:160] or None,
+                "char_start": anchor.get("char_start") or pos.get("char_start"),
+                "char_end": anchor.get("char_end") or pos.get("char_end"),
+            })
         description = str(_issue_value(primary, "description", "") or "").strip()
         chapter_hint = "、".join(chapters[:6]) if chapters else "多处"
         count_text = f"全文共 {len(items)} 处同类问题，建议全文通查；代表性位置：{chapter_hint}"
@@ -705,6 +728,11 @@ def _cluster_merge_issues(issues):
         _set_issue_value(primary, "description",
                          f"{count_text}{evidence_text}。{description}" if description
                          else f"{count_text}{evidence_text}")
+        # 聚合 issue 的 position.start 只指向首条，报告卡片再用它截全文片段会与
+        # description 里的"涉及原文"错位（实测 45 号报告 3/8 条错位）。
+        # 让报告直接展示各处真实原文，与问题说明一致。
+        if len(originals) > 1:
+            _set_issue_value(primary, "original_override", "、".join(originals[:20]))
         _set_issue_value(primary, "count", len(items))
         _set_issue_value(primary, "check_scope", "全文")
         _set_issue_value(primary, "cluster_id", f"C-{index:03d}")
@@ -1468,18 +1496,19 @@ def _review_pdf_visual_verify_enabled():
 
 
 def _review_pdf_visual_verify_limit():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '6'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_layout_limit():
     # 注意：这是页级 issue 的【真实上限】。
     # 生效逻辑是 page_limit = max(remaining_limit, layout_limit)，
     # 只调 LIMIT 不会把页级 issue 压下来（实测 LIMIT=6 / LAYOUT=48 仍是 48 条）。
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '6'))
+    # 默认与 LIMIT 同步放开，避免长文档被 6 条页级候选卡死。
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_page_budget():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '0'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '60'))
 
 
 def _review_pdf_visual_verify_scale():
@@ -4311,6 +4340,21 @@ def _match_known_pdf_false_positive(issue):
     return None
 
 
+def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: bytes) -> str:
+    """把已渲染的页面 PNG 落到运行时目录，供 issue.visual_verification 引用。"""
+    if not png_bytes:
+        return ""
+    try:
+        folder = runtime_root() / "visual_evidence" / str(int(review_id or 0))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"page_{int(page_number or 0):04d}.png"
+        path.write_bytes(png_bytes)
+        return str(path)
+    except Exception as exc:
+        print(f"[视觉] 证据 PNG 落盘失败 page={page_number}: {exc}", flush=True)
+        return ""
+
+
 def _render_pdf_page_png_bytes(file_path: Path, page_number: int, scale: float | None = None):
     if not file_path or not file_path.exists() or int(page_number or 0) <= 0:
         return None
@@ -4612,6 +4656,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             'provider': result.get('provider') or '',
             'attempts': result.get('attempts') or 1,
             'evidence_page': page_number,
+            'evidence_path': _persist_visual_evidence_png(review_id, page_number, png_bytes),
         }
         visual = build_visual_verification(
             status=compact_result['visual_status'],
@@ -4619,6 +4664,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             attempts=compact_result['attempts'],
             error_code=compact_result['reason'],
             evidence_page=page_number,
+            evidence_path=compact_result.get('evidence_path') or "",
             decision=decision,
             reason=compact_result['reason'],
             is_extraction_artifact=compact_result['is_extraction_artifact'],
@@ -8330,14 +8376,69 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
     )
 
 
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"(?:for research use only|not for use in diagnostic|system guide|user manual|"
+    r"version\s*:?\s*\d|document version|part no|版权所有|仅供研究|使用说明书)",
+    re.IGNORECASE,
+)
+
+
+def _toc_page_to_heading(content, page_no: int) -> str:
+    """从目录里找 page_no 所属章节：取页码 ≤ page_no 的最后一个目录标题。
+
+    用于 chapter 字段是垃圾（表格行/数字/长句）时的可靠兜底——目录标题带
+    页码，是按物理页定位章节的最稳来源。解析失败返回空，不猜。
+    """
+    try:
+        page_no = int(page_no)
+    except (TypeError, ValueError):
+        return ""
+    if page_no <= 0:
+        return ""
+    prefix = str(content or '').replace('\f', '\n')[:16000]
+    entries = []
+    for line in prefix.split('\n'):
+        stripped = line.strip()
+        match = re.match(r'^([A-Z(][^\n]{2,70}?)\s+(\d{1,3})$', stripped)
+        if not match:
+            match = re.match(
+                r'^(?:第\s*\d+\s*[章节篇]|\d+(?:\.\d+)*)[\s、.．]*(.+?)\s+(\d{1,3})$',
+                stripped,
+            )
+        if not match:
+            continue
+        title, pg = match.group(1).strip(), int(match.group(2))
+        if 1 <= pg <= 400 and 2 <= len(title) <= 60 and not _BOILERPLATE_HEADING_RE.search(title):
+            entries.append((pg, title))
+    if not entries:
+        return ""
+    entries.sort()
+    candidates = [(pg, title) for pg, title in entries if pg <= page_no]
+    return candidates[-1][1] if candidates else ""
+
+
+def _is_credible_chapter_text(text: str) -> bool:
+    """报告层可展示的章节名：短标题、非表格单元格、非页眉/封面样板文字。
+
+    平台结构化提取的 chapter 常是纯文字标题（"Mechanical safety"、
+    "About the guide"），没有 N.N 编号，旧逻辑一律砍掉导致多数 issue 只剩页码。
+    这里允许这类短标题，但排除页眉样板与表格行，避免误定位。
+    """
+    s = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not s or len(s) > 50 or _is_table_cell_like(s):
+        return False
+    if _BOILERPLATE_HEADING_RE.search(s):
+        return False
+    if s.endswith('.') and len(s.split()) >= 8:  # 完整句子不是标题
+        return False
+    return True
+
+
 def _report_location(issue, content):
     """报告专用位置：章节名 + PDF物理页。
 
-    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
-    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
-      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
-      - 目录（TOC）里真实存在的标题
-    其余一律只显示 PDF 物理页，避免给出错误定位。
+    信任优先级：① 多级编号标题 ② TOC 命中 ③ 平台结构化 chapter 字段
+    （短标题、非表格、非页眉样板）。三者都没有才只显示物理页。
     """
     loc = str(_format_issue_location(issue, content) or '').strip()
     page_no = _issue_page_number(issue, content)
@@ -8345,24 +8446,31 @@ def _report_location(issue, content):
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
+    # ① 编号标题 / TOC 命中（原有严格通道）
     chapter_ok = bool(
         chapter
         and not _is_table_cell_like(chapter)
+        and not _BOILERPLATE_HEADING_RE.search(chapter)
         and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
              or _normalize_toc_title(chapter) in toc
              or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
     )
     if chapter_ok:
         return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
-    # 原始 chapter 字段若本身是可信多级编号，也可用
+    # ② 平台结构化 chapter 字段：允许无编号的纯文字章节名
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
+    if raw and _is_credible_chapter_text(raw) and not re.match(r'^\d+(?:\.\d+)*\s+\S', raw):
         return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
-    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    # ②-b chapter 是垃圾（表格行/数字/长句）时，从目录按页码取真实章节
+    if page_no and content:
+        toc_heading = _toc_page_to_heading(content, page_no)
+        if toc_heading:
+            return f'{html_lib.escape(toc_heading)}（{page_text}）'
+    # ③ 按页兜底：本页/前页的结构标题
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if heading and not _is_table_cell_like(heading) and (
+        if heading and _is_credible_chapter_text(heading) and (
             re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
             or _normalize_toc_title(heading) in toc
         ):
@@ -11130,6 +11238,14 @@ def _run_safety_compliance_audit(content, document_language='en'):
     for match in hazard_pattern.finditer(normalized):
         window = normalized[max(0, match.start() - 80):min(len(normalized), match.end() + 80)]
         if re.search(r'WARNING|CAUTION|DANGER|警告|注意|危险', window, re.IGNORECASE):
+            continue
+        # 风险词后紧跟伤害/防护描述（"Laser radiation can cause eye injury"），
+        # 本身已是警示语句，只是没有 WARNING: 前缀——不再报"缺少警示标题"。
+        # 实测 45 号报告 fatal #0001 即此类误报。
+        after = normalized[match.end(): match.end() + 120]
+        if re.search(r'\b(?:can|may|could|will)\s+(?:cause|result\s+in|lead\s+to|result)\b'
+                     r'|\b(?:injury|burns?|hazard|damage|harm|dangerous)\b'
+                     r'|可能(?:导致|造成|引起)|会(?:造成|导致)', after, re.IGNORECASE):
             continue
         if _hazard_has_enclosing_safety_label(normalized, match.start(), content):
             continue
@@ -14148,6 +14264,7 @@ async def remove_false_positive_memory(
 @router.post("/{review_id}/cancel")
 async def cancel_review_task(
     review_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
@@ -14156,8 +14273,11 @@ async def cancel_review_task(
     if not review or review.status not in ("running", "queued"):
         raise HTTPException(status_code=400, detail="当前审核不在进行中")
 
+    client_ip = request.client.host if request.client else ""
+    operator = getattr(current_user, "username", "") or "unknown"
+    message = f"用户已停止审核（操作人={operator}，IP={client_ip or 'unknown'}）"
     request_review_cancel(review.id)
-    review = _mark_review_as_cancelled(db, review)
+    review = _mark_review_as_cancelled(db, review, message=message)
     return {
         "review_id": review.id,
         "status": "cancelled",
@@ -15574,6 +15694,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
         validation_dropped = _stage_input_counts.get("dedup_and_validation", len(issues)) - len(issues)
         _end_stage("dedup_and_validation", output_count=len(issues), dropped_count=validation_dropped)
 
+        # B1：块级结果落库前做全文聚合，标出"需全文通改"，不新增 issue。
+        try:
+            from app.review_engine.accuracy_upgrades import annotate_cross_chunk_occurrences
+            issues = annotate_cross_chunk_occurrences(issues)
+        except Exception as _agg_exc:
+            print(f"[审核] 全文聚合复核失败(非致命): {_agg_exc}")
+
         if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and not snippet_review:
             # 第二次回填：_finalize_review_issues 会丢弃/重排部分 issue，
             # 过滤后新产生的 issue 需要再补一次；函数本身幂等（已有页码的直接跳过）。
@@ -15721,7 +15848,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             persisted_position = _decode_issue_position(issue.get("position", ""))
             persisted_position.update({
                 key: issue.get(key)
-                for key in ("evidence", "position_object", "visual_verification", "source_format", "target_status", "rejected_reason")
+                for key in ("evidence", "position_object", "visual_verification", "source_format",
+                            "target_status", "rejected_reason", "cross_chunk_pages",
+                            "cross_chunk_group_id", "cross_chunk_count")
                 if issue.get(key) not in (None, "", {}, [])
             })
             if issue.get("check_type"):
@@ -17916,7 +18045,12 @@ async def generate_report(
         html_content = _generate_excel_review_html_content(review, document, issues)
     else:
         html_content = _generate_review_html_content(review, document, issues)
-    return {"content": html_content, "format": "html"}
+    return {
+        "content": html_content,
+        "format": "html",
+        "review_id": review_id,
+        "document_name": getattr(document, "filename", "") or "",
+    }
 
 
 @router.get("/{review_id}/aggregated-report")

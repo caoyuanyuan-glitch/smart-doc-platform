@@ -629,6 +629,17 @@ def _matches_expected_rule(item: HumanAnnotation, issue: dict[str, Any], blob: s
     )
 
 
+_CROSS_REF_RE = re.compile(
+    r"(?:\bpage\s*\d+|第\s*\d+\s*页|[图表表]\s*\d+|section\s*\d+|步骤\s*\d+)",
+    re.IGNORECASE,
+)
+
+
+def _is_cross_reference_fragment(text: str) -> bool:
+    """批注选区本身在讲"Page 66/表 39"时，页码不一致是正常现象。"""
+    return bool(_CROSS_REF_RE.search(str(text or "")))
+
+
 def _matches_annotation_strictly(
     item: HumanAnnotation,
     issue: dict[str, Any],
@@ -677,6 +688,13 @@ def _matches_annotation_strictly(
     if not rule_ok:
         return False
 
+    # 页码冲突先于文本通道：跨页同文不得靠文本片段"命中"。
+    _exp_page = str(item.page or "").strip()
+    _iss_page = _issue_page_from_position(issue)
+    if (_exp_page and _iss_page and _iss_page != _exp_page
+            and not _is_cross_reference_fragment(item.selected_text)):
+        return False
+
     selected = _norm_for_match(item.selected_text)
     comment = _norm_for_match(item.comment)
     context = _norm_for_match(item.context[:160])
@@ -706,13 +724,7 @@ def _matches_annotation_strictly(
         original_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", str(issue.get("original_text", "")).lower())}
         if original_tokens and len(context_tokens & original_tokens) / len(original_tokens) >= 0.5:
             return True
-    # 页码冲突排除：issue 明确标了页码且与批注页不一致 ⇒ 一定不是同一处文本。
-    # 注意这里是"只用来排除、不用来命中"——把页码当独立命中通道会让
-    # 同页不同处的 issue 也算命中（V4 实测会引入 page=69 的跨页错配）。
-    _exp_page = str(item.page or "").strip()
-    _iss_page = _issue_page_from_position(issue)
-    if _exp_page and _iss_page and _iss_page != _exp_page:
-        return False
+    # 页码只做兜底命中，不在这里重复排除（冲突已在文本通道前排除）。
     if _annotation_page_anchor_matches(item, issue):
         return True
     return False
