@@ -5364,9 +5364,9 @@ _PDF_TEXT_CACHE_MAX = 8
 _PRIVATE_USE_RE = re.compile(r"[\uf000-\uf8ff]")
 _DOT_LEADER_RE = re.compile(r"[.·…]{2,}")
 _SENTENCE_END_CHARS = "。！？!?；;"
-_SNIPPET_LEFT = 140
+_SNIPPET_LEFT = 50
 _SNIPPET_RIGHT = 160
-_SNIPPET_MAX = 260
+_SNIPPET_MAX = 320
 
 
 def _build_pdf_page_texts(document):
@@ -5478,6 +5478,11 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
     snippet = re.sub(r"\s+", " ", page_text[left:right]).strip()
     if not snippet:
         return raw_text, "exact"
+    # 自校验：扩出来的句子必须真的包含原片段，否则说明定位跑偏
+    #（实测 p17/p64 出现过扩到相邻段落的情况），宁可只显示原片段。
+    flat_snippet = re.sub(r"\s+", "", snippet).translate(_LOOKUP_TRANS).lower()
+    if key not in flat_snippet:
+        return raw_text, "exact"
     # 扩句预算：目录页、表格密集页会把短引用扩成一大段无关内容，
     # 宁可只显示原片段，也不拿新错误换旧错误。
     # 纯英文/数字的单词型片段（openssl、10GB、Q.G）本身没有语义完整性，必须扩句；
@@ -5568,15 +5573,63 @@ def _snippet_field_html(issue, page_texts=None):
     )
 
 
-# 只做语义改写、人工几乎不会单独标注的类别。实测确认级 841 条「表达与句式」
-# 与 250 条人工批注零命中，不降级会把报告误报率直接顶到八成以上。
+# 只做语义改写、人工几乎不会单独标注的类别。
+# 「信息不完整」「语法与表达」不在此列：实测里缺空格、单复数这类客观错误
+# 会被 AI 归到这两个类别下，按类别一刀切会把真问题一起降级。
 _SUBJECTIVE_STYLE_CATEGORIES = frozenset({
-    '表达与句式', '表达逻辑', '表达准确性', '表述不准确', '语法与表达',
-    '信息完整性', '信息不完整', '结构完整性', '重复内容',
+    '表达与句式', '表达逻辑', '表达准确性', '表述不准确',
 })
 _STYLE_SAFE_RULE_PREFIXES = (
     'SPELL', 'GRAMMAR', 'UNIT', 'PUNCT', 'HR', 'CHECKLIST', 'LOGIC', 'PDF-',
 )
+
+
+def _lcs_ratio(left, right):
+    """两段短文本的最长公共子序列占比，用于判断改动幅度。"""
+    if not left or not right:
+        return 0.0
+    if len(left) * len(right) > 250000:
+        return 0.0
+    prev = [0] * (len(right) + 1)
+    for ch in left:
+        cur = [0]
+        for j, other in enumerate(right, 1):
+            if ch == other:
+                cur.append(prev[j - 1] + 1)
+            else:
+                cur.append(max(prev[j], cur[j - 1]))
+        prev = cur
+    return prev[-1] / float(max(len(left), len(right)))
+
+
+def _is_localised_fix(issue):
+    """建议相对原文只是局部改动（插空格、大小写、单复数、个别词）→ 客观缺陷，不降级。"""
+    original = _normalize_for_lookup(_issue_value(issue, 'original_text', ''))
+    try:
+        suggestion = _normalize_for_lookup(_format_issue_suggestion(issue) or '')
+    except Exception:
+        suggestion = ''
+    if not original or not suggestion or suggestion == '-':
+        return False
+    # 带方括号占位符（"both [某个元素] and ..."）说明没定位到具体改点，属主观。
+    if '[' in suggestion and ']' in suggestion:
+        return False
+    left = re.sub(r"\s+", "", original).lower()
+    right = re.sub(r"\s+", "", suggestion).lower()
+    if not left or not right or len(left) > 500 or len(right) > 500:
+        return False
+    if left == right:
+        return True
+    # 建议里点名了原文的具体词（"'rewrites' 应为 'rewritten'"）也是具体改点。
+    for token in re.findall(r"[A-Za-z]{4,}", original):
+        if re.search(
+            r"['\"‘’“”]" + re.escape(token) + r"['\"‘’“”]",
+            suggestion,
+        ):
+            return True
+    if abs(len(left) - len(right)) <= max(3, int(0.08 * len(left))):
+        return _lcs_ratio(left, right) >= 0.9
+    return False
 
 
 def _is_subjective_style_issue(issue):
@@ -5588,6 +5641,9 @@ def _is_subjective_style_issue(issue):
         return False
     rule = _report_rule(_issue_value(issue, 'rule', ''))
     if rule.startswith(_STYLE_SAFE_RULE_PREFIXES):
+        return False
+    # 建议能落到具体字词上，就是客观缺陷，不该降级。
+    if _is_localised_fix(issue):
         return False
     return True
 
@@ -6948,31 +7004,32 @@ def _report_audit_basis(issue):
 
 
 def _style_suggestion_html(style_issues):
-    """风格类建议单独折叠展示，不计入确认问题统计。"""
+    """表达与句式类建议：完整列出并折叠，不删不改状态。"""
     items = style_issues or []
     if not items:
         return ''
     rows = []
-    for issue in items[:30]:
+    for issue in items:
         location = str(issue.get('location_override') or '').strip() or '-'
-        description = str(
-            issue.get('description_override') or issue.get('description') or '-'
+        original = str(issue.get('original_text') or '').strip()
+        suggestion = str(
+            issue.get('suggestion_override') or issue.get('suggestion') or ''
         ).strip()
-        if len(description) > 120:
-            description = description[:120] + '\u2026'
+        if len(original) > 80:
+            original = original[:80] + '…'
+        if len(suggestion) > 100:
+            suggestion = suggestion[:100] + '…'
         rows.append(
-            f"<li>{html_lib.escape(location)} — {html_lib.escape(description)}</li>"
+            '<li><span class="subtle">' + html_lib.escape(location) + '</span> '
+            + html_lib.escape(original) + ' → ' + html_lib.escape(suggestion) + '</li>'
         )
-    more = ''
-    if len(items) > 30:
-        more = f'<p class="subtle" style="margin:8px 0 0">仅展示前 30 条，共 {len(items)} 条。</p>'
     return (
         '<details class="list-card" style="background:#fafbfc;margin-top:12px">'
         '<summary style="cursor:pointer;font-weight:700;color:#143b68">'
-        f'另有 {len(items)} 条风格改写建议（未计入确认问题，默认折叠，仅供参考）</summary>'
-        '<ul style="margin:12px 0 0;padding-left:20px;line-height:1.8;color:#5b6472">'
+        f'另 {len(items)} 条表达与句式建议（不计入确认问题，展开查看）</summary>'
+        '<ul style="margin:12px 0 0;padding-left:20px;line-height:1.9;color:#5b6472">'
         + ''.join(rows)
-        + '</ul>' + more + '</details>'
+        + '</ul></details>'
     )
 
 
@@ -7208,12 +7265,11 @@ def _prepare_report_issues(issues, content, section_index=None):
                 continue
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
-        # 主观风格类建议（表达与句式等）人工基本不会单独标注，降为待确认：
-        # 不进确认问题清单，报告末尾单列折叠区，既压误报又不丢信息。
+        # 表达与句式类建议：不降级、不删除，只打标记，报告里折叠展示。
+        # 按类别降级会误伤「can be only used」「缺少单位」「图号错误」这类
+        # 被 AI 归到同一类别的客观问题（001409 实测），误报应在 AI 侧解决。
         if not is_hold and _is_subjective_style_issue(item):
-            item['publish_state'] = 'hold'
-            item['hold_reason'] = 'style:subjective_rewrite'
-            is_hold = True
+            item['style_hint'] = True
         item['audit_basis'] = _report_audit_basis(item)
         item['chapter'] = _report_resolve_chapter(item, content, section_index)
         item['location_status'] = _report_location_status(item, content)
@@ -9259,16 +9315,17 @@ def _generate_review_html_content(review, doc, issues):
     all_report_issues = _prepare_report_issues(issues, content, section_index)
     style_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('hold_reason') or '').startswith('style:')
+        if issue.get('style_hint')
     ]
     hold_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() == 'hold'
-        and not str(issue.get('hold_reason') or '').startswith('style:')
+        and not issue.get('style_hint')
     ]
     report_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() != 'hold'
+        and not issue.get('style_hint')
     ]
     summary_rows = sorted(
         _build_problem_summary_rows(report_issues),
@@ -9499,7 +9556,8 @@ def _generate_review_html_content(review, doc, issues):
 
     html += f"""
         </div>
-        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。</div>
+        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。<br>
+        确认问题不含「表达与句式」建议：这类建议全部保留在文末折叠区，需逐条判断是否采纳，因此不计入上方问题总数。</div>
         <div class="footer">审核工具：WorkBuddy（AI 文档审核） | 由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
     </div>
 </body>
