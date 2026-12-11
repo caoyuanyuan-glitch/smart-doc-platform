@@ -5242,13 +5242,17 @@ def _build_pdf_section_index(document):
     entries.sort(key=lambda item: (item[0], item[1]))
 
     cursor = 0
-    current = ""
+    inherited = ""
     for page in range(1, page_count + 1):
-        while cursor < len(entries) and entries[cursor][0] <= page:
-            current = entries[cursor][2]
+        titles = []
+        while cursor < len(entries) and entries[cursor][0] == page:
+            titles.append(entries[cursor][2])
+            inherited = entries[cursor][2]
             cursor += 1
-        if current:
-            index[page] = current
+        if titles:
+            index[page] = titles
+        elif inherited:
+            index[page] = [inherited]
     return index
 
 
@@ -5259,11 +5263,56 @@ def _chapter_title_usable(title):
         return False
     if re.match(r"^(?:contents|table of contents|目录|index|索引)$", text, re.IGNORECASE):
         return False
+    if re.search(
+        r"for research use only|research use only|for in vitro diagnostic|"
+        r"all rights reserved|版权所有|仅供科研|印刷|printed in",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
     if re.fullmatch(r"[\d\s.．]+", text):
         return False
     if _is_table_cell_like(text):
         return False
     return True
+
+
+def _pick_section_title(titles, issue, content, page_no):
+    """一页存在多个大纲标题时，选与被指出原文在版面上最接近的那个。
+
+    没有坐标时无法比较纵坐标，这里退而比较「标题与原文在本页文本中的字符距离」。
+    实测 001409 第 17 页同时挂着 Mechanical / Component / Biological safety，
+    机械地取最后一个会把生物安全问题标成 Biological safety（碰巧对），
+    但也会把机械安全问题标错；按距离选择才能各自归位。
+    """
+    candidates = [str(t).strip() for t in (titles or []) if _chapter_title_usable(t)]
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        return candidates[0]
+    pages = str(content or "").split("\f")
+    if not (1 <= page_no <= len(pages)):
+        return candidates[0]
+    # PDF 抽取的页面文本换行位置不可预测，原文常跨行；先折叠空白再定位，
+    # 否则 find 失败会退回「该页第一个标题」，在多标题页产生系统性偏差。
+    page_text = re.sub(r"\s+", " ", str(pages[page_no - 1] or ""))
+    anchor = re.sub(r"\s+", " ", str(_issue_value(issue, "original_text", "") or "")).strip()
+    if not anchor:
+        return candidates[0]
+    anchor_pos = page_text.find(anchor)
+    if anchor_pos < 0 and len(anchor) > 16:
+        anchor_pos = page_text.find(anchor[:16])
+    if anchor_pos < 0:
+        return candidates[0]
+    best_title, best_distance = candidates[0], None
+    for title in candidates:
+        title_pos = page_text.find(title)
+        if title_pos < 0:
+            continue
+        distance = abs(title_pos - anchor_pos)
+        if best_distance is None or distance < best_distance:
+            best_title, best_distance = title, distance
+    return best_title
 
 
 def _page_offsets_from_pages(content) -> list[tuple[int, int]]:
@@ -6657,7 +6706,7 @@ def _location_status_html(issue):
         return ''
     return (
         '<div class="issue-field"><span class="issue-label">定位状态:</span>'
-        ' <span style="color:#c45656">原文未能在文档中精确找到，本条定位不可信，请人工核对</span></div>'
+        ' <span style="color:#c45656">原文未在文本层找到，可能位于图片或表格中，请对照原文人工核对</span></div>'
     )
 
 
@@ -6684,8 +6733,8 @@ def _report_resolve_chapter(issue, content, section_index=None):
     if section_index:
         page_no = _issue_page_number(issue, content)
         if page_no:
-            toc_title = section_index.get(int(page_no))
-            if toc_title and _chapter_title_usable(toc_title):
+            toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
+            if toc_title:
                 return toc_title
     original = str(_issue_value(issue, 'original_text', '') or '').strip()
     if rule == 'CHECKLIST-TRADEMARK' and original.upper() == 'DNBSEQ':
@@ -8435,8 +8484,8 @@ def _report_location(issue, content, section_index=None):
     page_no = _issue_page_number(issue, content)
     page_text = f'第{page_no}页' if page_no else ''
     if section_index and page_no:
-        toc_title = section_index.get(int(page_no))
-        if toc_title and _chapter_title_usable(toc_title):
+        toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
+        if toc_title:
             return f'{toc_title}（{page_text}）' if page_text else toc_title
 
     loc = str(_format_issue_location(issue, content) or '').strip()
