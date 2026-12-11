@@ -728,6 +728,11 @@ def _cluster_merge_issues(issues):
         _set_issue_value(primary, "description",
                          f"{count_text}{evidence_text}。{description}" if description
                          else f"{count_text}{evidence_text}")
+        # 聚合 issue 的 position.start 只指向首条，报告卡片再用它截全文片段会与
+        # description 里的"涉及原文"错位（实测 45 号报告 3/8 条错位）。
+        # 让报告直接展示各处真实原文，与问题说明一致。
+        if len(originals) > 1:
+            _set_issue_value(primary, "original_override", "、".join(originals[:20]))
         _set_issue_value(primary, "count", len(items))
         _set_issue_value(primary, "check_scope", "全文")
         _set_issue_value(primary, "cluster_id", f"C-{index:03d}")
@@ -8371,14 +8376,69 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
     )
 
 
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"(?:for research use only|not for use in diagnostic|system guide|user manual|"
+    r"version\s*:?\s*\d|document version|part no|版权所有|仅供研究|使用说明书)",
+    re.IGNORECASE,
+)
+
+
+def _toc_page_to_heading(content, page_no: int) -> str:
+    """从目录里找 page_no 所属章节：取页码 ≤ page_no 的最后一个目录标题。
+
+    用于 chapter 字段是垃圾（表格行/数字/长句）时的可靠兜底——目录标题带
+    页码，是按物理页定位章节的最稳来源。解析失败返回空，不猜。
+    """
+    try:
+        page_no = int(page_no)
+    except (TypeError, ValueError):
+        return ""
+    if page_no <= 0:
+        return ""
+    prefix = str(content or '').replace('\f', '\n')[:16000]
+    entries = []
+    for line in prefix.split('\n'):
+        stripped = line.strip()
+        match = re.match(r'^([A-Z(][^\n]{2,70}?)\s+(\d{1,3})$', stripped)
+        if not match:
+            match = re.match(
+                r'^(?:第\s*\d+\s*[章节篇]|\d+(?:\.\d+)*)[\s、.．]*(.+?)\s+(\d{1,3})$',
+                stripped,
+            )
+        if not match:
+            continue
+        title, pg = match.group(1).strip(), int(match.group(2))
+        if 1 <= pg <= 400 and 2 <= len(title) <= 60 and not _BOILERPLATE_HEADING_RE.search(title):
+            entries.append((pg, title))
+    if not entries:
+        return ""
+    entries.sort()
+    candidates = [(pg, title) for pg, title in entries if pg <= page_no]
+    return candidates[-1][1] if candidates else ""
+
+
+def _is_credible_chapter_text(text: str) -> bool:
+    """报告层可展示的章节名：短标题、非表格单元格、非页眉/封面样板文字。
+
+    平台结构化提取的 chapter 常是纯文字标题（"Mechanical safety"、
+    "About the guide"），没有 N.N 编号，旧逻辑一律砍掉导致多数 issue 只剩页码。
+    这里允许这类短标题，但排除页眉样板与表格行，避免误定位。
+    """
+    s = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not s or len(s) > 50 or _is_table_cell_like(s):
+        return False
+    if _BOILERPLATE_HEADING_RE.search(s):
+        return False
+    if s.endswith('.') and len(s.split()) >= 8:  # 完整句子不是标题
+        return False
+    return True
+
+
 def _report_location(issue, content):
     """报告专用位置：章节名 + PDF物理页。
 
-    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
-    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
-      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
-      - 目录（TOC）里真实存在的标题
-    其余一律只显示 PDF 物理页，避免给出错误定位。
+    信任优先级：① 多级编号标题 ② TOC 命中 ③ 平台结构化 chapter 字段
+    （短标题、非表格、非页眉样板）。三者都没有才只显示物理页。
     """
     loc = str(_format_issue_location(issue, content) or '').strip()
     page_no = _issue_page_number(issue, content)
@@ -8386,24 +8446,31 @@ def _report_location(issue, content):
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
+    # ① 编号标题 / TOC 命中（原有严格通道）
     chapter_ok = bool(
         chapter
         and not _is_table_cell_like(chapter)
+        and not _BOILERPLATE_HEADING_RE.search(chapter)
         and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
              or _normalize_toc_title(chapter) in toc
              or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
     )
     if chapter_ok:
         return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
-    # 原始 chapter 字段若本身是可信多级编号，也可用
+    # ② 平台结构化 chapter 字段：允许无编号的纯文字章节名
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
+    if raw and _is_credible_chapter_text(raw) and not re.match(r'^\d+(?:\.\d+)*\s+\S', raw):
         return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
-    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    # ②-b chapter 是垃圾（表格行/数字/长句）时，从目录按页码取真实章节
+    if page_no and content:
+        toc_heading = _toc_page_to_heading(content, page_no)
+        if toc_heading:
+            return f'{html_lib.escape(toc_heading)}（{page_text}）'
+    # ③ 按页兜底：本页/前页的结构标题
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if heading and not _is_table_cell_like(heading) and (
+        if heading and _is_credible_chapter_text(heading) and (
             re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
             or _normalize_toc_title(heading) in toc
         ):
@@ -11171,6 +11238,14 @@ def _run_safety_compliance_audit(content, document_language='en'):
     for match in hazard_pattern.finditer(normalized):
         window = normalized[max(0, match.start() - 80):min(len(normalized), match.end() + 80)]
         if re.search(r'WARNING|CAUTION|DANGER|警告|注意|危险', window, re.IGNORECASE):
+            continue
+        # 风险词后紧跟伤害/防护描述（"Laser radiation can cause eye injury"），
+        # 本身已是警示语句，只是没有 WARNING: 前缀——不再报"缺少警示标题"。
+        # 实测 45 号报告 fatal #0001 即此类误报。
+        after = normalized[match.end(): match.end() + 120]
+        if re.search(r'\b(?:can|may|could|will)\s+(?:cause|result\s+in|lead\s+to|result)\b'
+                     r'|\b(?:injury|burns?|hazard|damage|harm|dangerous)\b'
+                     r'|可能(?:导致|造成|引起)|会(?:造成|导致)', after, re.IGNORECASE):
             continue
         if _hazard_has_enclosing_safety_label(normalized, match.start(), content):
             continue
