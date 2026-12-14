@@ -7095,9 +7095,12 @@ def _report_resolve_chapter(issue, content, section_index=None):
     start, _ = _report_issue_span(issue)
     if content and start is not None:
         chapter = extract_chapter(content, start)
-        if chapter and not re.search(r'\btable of contents\b|目录', chapter, re.IGNORECASE):
+        # 与 _report_location 同一口径：页眉/版权/图注/书名式文本不是章节，
+        # 否则「1.0 For Research Use Only」会从这条文本启发式路径再漏进报告。
+        if (chapter and _chapter_title_usable(chapter)
+                and not re.search(r'\btable of contents\b|目录', chapter, re.IGNORECASE)):
             return chapter
-    if existing != '-':
+    if existing != '-' and _chapter_title_usable(existing):
         return existing
     return ''
 
