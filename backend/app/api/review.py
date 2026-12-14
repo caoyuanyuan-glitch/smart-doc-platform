@@ -7563,6 +7563,34 @@ def _aggregate_report_issues(issues, content, section_index=None):
     return sorted(aggregated, key=_issue_sort_key)
 
 
+
+def _is_prose_chapter_text(text):
+    """章节字段是否是正文句子/图注，而非真章节标题。
+
+    实测 15 条假章节全部来自 issue.chapter（AI 把图注编号行/描述句当章节），
+    共同特征：句尾标点、描述动词短语、纯代号编号。真大纲标题 925 条中 0 条
+    带句尾标点，FAQ 例外标题走 PDF 大纲路径返回、不进本过滤。
+    """
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return False
+    # 句尾标点：真章节标题不带（925 真大纲 0 例外）；FAQ 问句走大纲路径。
+    if re.search(r"[。！？!?；;.!]$", s):
+        return True
+    # 描述句/图注：正文说明文字被当成章节。
+    if re.search(
+        r"图中标\S*部件|参考第\s*\d+\s*页|按下此按钮|连接电源电缆|"
+        r"可打开或关闭|均为\S+部件|详细说明参考",
+        s,
+    ):
+        return True
+    # 纯代号编号行（"3 FUSE2 FUSE1 ON"）：编号后全大写代号。
+    m = re.match(r"^\d{1,2}\s+(.+)$", s)
+    if m and len(s) <= 25 and re.fullmatch(r"[A-Z0-9\s]+", m.group(1)):
+        return True
+    return False
+
+
 def _report_location_status(issue, content):
     """原文片段能否在文档正文中精确找到：located / unlocated / no_original。"""
     original = re.sub(r"\s+", "", str(_issue_value(issue, 'original_text', '') or "")).lower()
@@ -9209,6 +9237,7 @@ def _report_location(issue, content, section_index=None):
         chapter
         and not _is_table_cell_like(chapter)
         and _chapter_title_usable(chapter)
+        and not _is_prose_chapter_text(chapter)
         and _chapter_form_trusted(chapter, toc)
         and _chapter_outline_consistent(chapter, outline_titles)
     )
@@ -9218,8 +9247,7 @@ def _report_location(issue, content, section_index=None):
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
     raw = re.sub(r'\s+\d{1,3}$', '', raw).strip()
     if (raw and raw != chapter and not _is_table_cell_like(raw)
-            and _chapter_title_usable(raw) and _chapter_form_trusted(raw, toc)
-            and _chapter_outline_consistent(raw, outline_titles)):
+            and _chapter_title_usable(raw) and _chapter_form_trusted(raw, toc) and not _is_prose_chapter_text(raw)            and _chapter_outline_consistent(raw, outline_titles)):
         return f'{raw}（{page_text}）' if page_text else raw
     # 正文目录按页码兜底（大纲存在但该页无条目时）
     if page_no and content:
@@ -9231,8 +9259,7 @@ def _report_location(issue, content, section_index=None):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
         if (heading and not _is_table_cell_like(heading)
-                and _chapter_title_usable(heading) and _chapter_form_trusted(heading, toc)
-                and _chapter_outline_consistent(heading, outline_titles)):
+                and _chapter_title_usable(heading) and _chapter_form_trusted(heading, toc) and not _is_prose_chapter_text(heading)                and _chapter_outline_consistent(heading, outline_titles)):
             return f'{heading}（{page_text}）' if page_text else heading
     return page_text or '-'
 
