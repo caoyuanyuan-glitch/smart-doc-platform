@@ -106,20 +106,45 @@ _REVIEW_NOTIFICATION_TITLES = {
 _REVIEW_TERMINAL_STATUSES = set(_REVIEW_NOTIFICATION_TITLES)
 
 
+def _humanize_review_summary(status: str, summary: str) -> str:
+    """把后台排障用的 summary 转成用户能看懂的通知文案。
+
+    review.summary / error_message 保持原值供排障，这里只改通知展示。
+    实测线上通知全是「审核任务心跳超时，已回收」「用户已停止审核（操作人=...，
+    IP=...）」这类术语/内部字段，用户看不懂是哪份文档、要做什么。
+    """
+    text = str(summary or "").strip()
+    if status == "failed":
+        if "心跳超时" in text or "回收" in text:
+            return "任务长时间无响应，已自动停止，请重新发起审核。"
+        if text:
+            return f"审核未完成：{text}。请查看任务详情或重新发起审核。"
+        return "审核未完成，请查看任务详情或重新发起审核。"
+    if status == "cancelled":
+        # 去掉操作人/IP 等内部字段，避免暴露给用户也避免看不懂
+        return "你已停止本次审核，如需继续请重新发起。"
+    if status == "completed":
+        return "审核已完成，可查看审核报告。"
+    return text or "任务状态已更新。"
+
+
 def _write_review_notification(db: Session, review, status: str, summary: str) -> None:
     """审核终态唯一写入口：一条任务只通知一次。"""
     try:
+        document = db.query(Document).filter(Document.id == review.document_id).first()
         user_id = getattr(review, "requested_by", None)
         if not user_id:
-            document = db.query(Document).filter(Document.id == review.document_id).first()
             user_id = getattr(document, "user_id", None)
         if not user_id:
             return
+        doc_name = getattr(document, "filename", "") or "该文档"
+        # 文档名 + 人话说明，让通知一眼能看懂是哪份、发生了什么
+        content = f"《{doc_name}》{_humanize_review_summary(status, summary)}"
         db.add(Notification(
             user_id=user_id,
             type="review",
             title=_REVIEW_NOTIFICATION_TITLES.get(status, "审核任务通知"),
-            content=(summary or "")[:500],
+            content=content[:500],
             related_review_id=review.id,
             is_read=False,
         ))
