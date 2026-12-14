@@ -5554,7 +5554,6 @@ _PDF_TEXT_CACHE = {}
 _PDF_TEXT_CACHE_MAX = 8
 _PRIVATE_USE_RE = re.compile(r"[\uf000-\uf8ff]")
 _DOT_LEADER_RE = re.compile(r"[.·…]{2,}")
-_SENTENCE_END_CHARS = "。！？!?；;"
 _SNIPPET_LEFT = 50
 _SNIPPET_RIGHT = 160
 _SNIPPET_MAX = 320
@@ -5604,6 +5603,70 @@ _SNIPPET_BUDGET_RATIO = 4
 _SNIPPET_BUDGET_WORD = 200
 
 
+
+# 括写句末尾判定：英文句号仅在「非小数/编号、非缩写」时才视为句末。
+_WORD_INTERNAL_ABBREVIATIONS = {
+    "e.g", "i.e", "etc", "vs", "cf", "al", "fig", "no", "dr", "mr", "mrs",
+    "ms", "st", "approx", "ref", "eq", "sec", "vol", "max", "min",
+}
+
+
+def _is_word_char(ch):
+    return bool(ch) and (ch.isalnum() or ch == "_")
+
+
+def _is_sentence_end_at(text, index):
+    """判断 text[index] 是否为真正的句末。
+
+    中文标点与 !?; 直接视为句末；英文句号需排除小数/编号（3.1、v1.2）与
+    常见缩写（e.g.、i.e.、etc.），并要求其后紧跟空白或结尾，避免把
+    "3.1 Setup"、"e.g. the" 这类词内点号误当句界而把片段切碎。
+    """
+    if index < 0 or index >= len(text):
+        return False
+    ch = text[index]
+    if ch in "。！？!?；;":
+        return True
+    if ch != ".":
+        return False
+    prev = text[index - 1] if index > 0 else ""
+    nxt = text[index + 1] if index + 1 < len(text) else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    j = index - 1
+    token_chars = []
+    while j >= 0 and (_is_word_char(text[j]) or text[j] == "."):
+        token_chars.append(text[j])
+        j -= 1
+    token = "".join(reversed(token_chars)).strip(".").lower()
+    if token in _WORD_INTERNAL_ABBREVIATIONS:
+        return False
+    if len(token) == 1 and token.isalpha():
+        return False
+    if nxt and not (nxt.isspace() or nxt in "\"'”’"):
+        return False
+    return True
+
+
+def _running_header_end(page_text):
+    """识别页首「页码 + 章节名」运行页眉，返回其结束下标；无页眉返回 0。
+
+    真实说明书每页顶部常是「01\\nSafety\\n」这类页眉，扩句时若越过它会
+    把页码与章节名拼进原文片段（"01 Safety This chapter ..."）。只在
+    「首行纯页码 + 次行短标题」时判定为页眉，避免误伤以数字或表头开头的正文页。
+    """
+    match = re.match(r"\s*(\d{1,3})\s*\n\s*([^\n]{1,80})\n", str(page_text or ""))
+    if not match:
+        return 0
+    title = match.group(2).strip()
+    if not title or title.isdigit():
+        return 0
+    if title[-1:] in "。！？!?；;.":
+        return 0
+    return match.end()
+
+
+
 def _flatten_page_text(page_text):
     """返回 (去空白、等长归一化并转小写的文本, 每个字符回指原文的下标)。"""
     flat_chars = []
@@ -5644,8 +5707,18 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
     if pos < 0:
         return "", "missing"
 
+    # 若命中落在页首运行页眉（页码+章节名）里，跳过页眉后在正文重新定位，
+    # 否则片段会被扩成 "01 Safety This chapter ..."。
+    header_end = _running_header_end(page_text)
+    if header_end:
+        while pos >= 0 and flat_index[pos] < header_end:
+            pos = flat.find(key, pos + len(key))
+        if pos < 0:
+            # 正文里找不到，说明该引用本身就是页眉标题：直接原样展示，不扩句。
+            return raw_text, "exact"
+
     # 原文本身已经是完整句：页面里确认存在后原样展示，不去改写它。
-    if len(raw_text) >= 20 and raw_text[-1] in _SENTENCE_END_CHARS:
+    if len(raw_text) >= 20 and _is_sentence_end_at(raw_text, len(raw_text) - 1):
         return raw_text, "exact"
 
     start = flat_index[pos]
@@ -5653,18 +5726,34 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
 
     left = start
     left_limit = max(0, start - _SNIPPET_LEFT)
+    # 页首运行页眉（页码+章节名）不应拼进正文片段：把左扩下限钳到页眉之后。
+    if header_end and start >= header_end:
+        left_limit = max(left_limit, header_end)
     while left > left_limit:
-        if page_text[left - 1] in _SENTENCE_END_CHARS:
+        if _is_sentence_end_at(page_text, left - 1):
             break
         left -= 1
+    # 左扩若停在预算上限（没遇到句界），说明句子过长；此时退到最近的空白，
+    # 避免从单词中间截断（"Open" 被切成 "en"/"Op"）。
+    if left == left_limit and left > 0:
+        while left < start and not page_text[left - 1].isspace():
+            left += 1
+        while left < start and page_text[left].isspace():
+            left += 1
 
     right = end
     right_limit = min(len(page_text), end + _SNIPPET_RIGHT)
     while right < right_limit:
         ch = page_text[right]
         right += 1
-        if ch in _SENTENCE_END_CHARS:
+        if _is_sentence_end_at(page_text, right - 1):
             break
+    # 右扩若停在预算上限，退到最近的词边界，避免截断单词。
+    if right == right_limit and right < len(page_text):
+        while right > end and not page_text[right - 1].isspace():
+            right -= 1
+        if right <= end:
+            right = min(len(page_text), right_limit)
 
     snippet = re.sub(r"\s+", " ", page_text[left:right]).strip()
     if not snippet:
@@ -5686,12 +5775,7 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
     if len(snippet) > budget:
         return raw_text, "exact"
     if len(snippet) > max_len:
-        # 左扩的上文不该挤掉被指出的原文：去掉左扩后重取，只有原文本身
-        # 仍超预算时才从右侧截断（此时至少保证原文首部完整可见）。
-        if left < start:
-            snippet = re.sub(r"\s+", " ", page_text[start:right]).strip()
-        if len(snippet) > max_len:
-            snippet = snippet[:max_len].rstrip() + "\u2026"
+        snippet = snippet[:max_len].rstrip() + "\u2026"
     status = "exact" if snippet == raw_text else "ok"
     return snippet, status
 
@@ -7239,6 +7323,41 @@ def _location_status_html(issue):
     )
 
 
+def _unlocated_issue_html(unlocated_issues):
+    """原文在正文定位不到的问题：不计入确认问题，折叠保留待人工核对。
+
+    这类条目多为 AI 幻觉片段或落在图片/表格文本层之外的引用，直接计入
+    问题总数会放大误报。这里保留原文与建议可追溯，但不污染确认问题口径。
+    """
+    items = unlocated_issues or []
+    if not items:
+        return ''
+    rows = []
+    for issue in items:
+        location = str(issue.get('location_override') or '').strip() or '-'
+        original = str(issue.get('original_text') or '').strip()
+        suggestion = str(
+            issue.get('suggestion_override') or issue.get('suggestion') or ''
+        ).strip()
+        if len(original) > 80:
+            original = original[:80] + '…'
+        if len(suggestion) > 100:
+            suggestion = suggestion[:100] + '…'
+        rows.append(
+            '<li><span class="subtle">' + html_lib.escape(location) + '</span> '
+            + html_lib.escape(original) + ' → ' + html_lib.escape(suggestion) + '</li>'
+        )
+    return (
+        '<details class="list-card" style="background:#fff8f0;margin-top:12px">'
+        '<summary style="cursor:pointer;font-weight:700;color:#a15c00">'
+        f'另 {len(items)} 条原文未在正文定位到（疑似误报，不计入确认问题，展开核对）</summary>'
+        '<ul style="margin:12px 0 0;padding-left:20px;line-height:1.9;color:#7a5a2e">'
+        + ''.join(rows)
+        + '</ul></details>'
+    )
+
+
+
 def _report_issue_is_keeped_duplicate(left, right):
     left_text = f"{_issue_value(left, 'original_text', '')} {_issue_value(left, 'suggestion', '')}".lower()
     right_text = f"{_issue_value(right, 'original_text', '')} {_issue_value(right, 'suggestion', '')}".lower()
@@ -7453,6 +7572,34 @@ def _report_location_status(issue, content):
     return 'located' if original in haystack else 'unlocated'
 
 
+
+def _is_spelling_like_original(issue):
+    """原文看起来是拼写错误/单词粘连/重复词 → 定位不到是问题本身，不是误报。
+
+    unlocated 折叠的本意是"原文在正文找不到，疑似误报"，但拼写类问题的
+    original_text 本来就是错的（Stereoseq / widebore / selfcheck / 重复词），
+    自然找不到。折叠这些会因果倒置，把真缺陷藏进折叠区。
+    """
+    original = str(_issue_value(issue, "original_text", "") or "").strip()
+    if not original:
+        return False
+    compact = re.sub(r"\s+", "", original)
+    # 单个紧凑词/代号（无空格）：拼写或粘连候选，如 Stereoseq / widebore /
+    # selfcheck / Stereoseq。纯数字编号（"1"）不算。
+    if " " not in original and len(compact) >= 3 and re.search(r"[A-Za-z]", compact):
+        return True
+    # 重复词：首词在后面再次出现（"Conventions used ... Conventions used"）
+    words = re.findall(r"[A-Za-z]{3,}", original)
+    if len(words) >= 5:
+        first = words[0].lower()
+        if first in [w.lower() for w in words[2:]]:
+            return True
+    # 词内粘连：两个以上小写词被拼在一起（wastecontainer / enzymesolution）
+    if re.search(r"[a-z]{4,}[A-Z][a-z]{3,}", original):
+        return True
+    return False
+
+
 def _prepare_report_issues(issues, content, section_index=None):
     issues = pipeline_select_review_issues(issues, status_filter=False)
     prepared = []
@@ -7468,14 +7615,20 @@ def _prepare_report_issues(issues, content, section_index=None):
                 continue
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
-        # 表达与句式类建议：不降级、不删除，只打标记，报告里折叠展示。
-        # 按类别降级会误伤「can be only used」「缺少单位」「图号错误」这类
-        # 被 AI 归到同一类别的客观问题（001409 实测），误报应在 AI 侧解决。
-        if not is_hold and _is_subjective_style_issue(item):
-            item['style_hint'] = True
         item['audit_basis'] = _report_audit_basis(item)
         item['chapter'] = _report_resolve_chapter(item, content, section_index)
         item['location_status'] = _report_location_status(item, content)
+        # 原文在正文里根本定位不到，属更强的疑似误报证据：优先归入
+        # 「未定位」折叠区，不再走风格折叠，避免两条折叠口径互相吞并。
+        # 拼写错误/粘连类问题原文本身就是错的、自然定位不到，必须保留在
+        # 确认清单——这是问题本身，不是误报。
+        if (
+            not is_hold
+            and str(item.get('location_status') or '').lower() != 'unlocated'
+            and not _is_spelling_like_original(item)
+            and _is_subjective_style_issue(item)
+        ):
+            item['style_hint'] = True
         if not is_hold and _should_drop_low_value_ai_report_issue(item):
             continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
@@ -9538,6 +9691,13 @@ def _generate_review_html_content(review, doc, issues):
         issue for issue in all_report_issues
         if issue.get('style_hint')
     ]
+    unlocated_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() != 'hold'
+        and not issue.get('style_hint')
+        and str(issue.get('location_status') or '').lower() == 'unlocated'
+        and not _is_spelling_like_original(issue)
+    ]
     hold_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() == 'hold'
@@ -9547,6 +9707,8 @@ def _generate_review_html_content(review, doc, issues):
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() != 'hold'
         and not issue.get('style_hint')
+        and not (str(issue.get('location_status') or '').lower() == 'unlocated'
+                 and not _is_spelling_like_original(issue))
     ]
     summary_rows = sorted(
         _build_problem_summary_rows(report_issues),
@@ -9728,6 +9890,7 @@ def _generate_review_html_content(review, doc, issues):
 """
     html += _hold_note_html(hold_issues)
     html += _style_suggestion_html(style_issues)
+    html += _unlocated_issue_html(unlocated_issues)
 
     if not report_issues:
         html += '<div class="empty">未发现任何问题</div>'
@@ -17039,6 +17202,16 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
 
     # 问题明细样本：位置/页码/原文与审核报告同源，确保三处口径一致。
     doc_content_map = {review.id: (getattr(doc, 'content', '') or '') for review, doc, _ in rows}
+    doc_obj_map = {review.id: doc for review, doc, _ in rows}
+    section_index_cache = {}
+
+    def _section_index_for(review_id):
+        if review_id not in section_index_cache:
+            _doc = doc_obj_map.get(review_id)
+            section_index_cache[review_id] = (
+                _build_pdf_section_index(_doc) if _doc is not None else {}
+            )
+        return section_index_cache[review_id]
     doc_name_map = {
         review.id: str(getattr(doc, 'filename', '') or '') for review, doc, _ in rows
     }
@@ -17060,7 +17233,12 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
             continue
         sample_keys.add(key)
         report_issue = _report_issue_to_dict(issue)
-        location = _report_location(report_issue, doc_content_map.get(issue.review_id, ''))
+        # 与审核报告同源：传入 PDF 大纲索引，避免仪表盘退回纯页码、丢失章节名。
+        location = _report_location(
+            report_issue,
+            doc_content_map.get(issue.review_id, ''),
+            _section_index_for(issue.review_id),
+        )
         issue_samples.append({
             'review_id': issue.review_id,
             'document_name': doc_name_map.get(issue.review_id, ''),
