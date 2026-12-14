@@ -70,6 +70,16 @@ class TocFallbackTest(unittest.TestCase):
         content = pages("封面", "正文一", "正文二")
         self.assertEqual(_toc_page_to_heading(content, 3), "")
 
+    def test_dot_leader_title_is_cleaned(self):
+        """正文目录「标题......页码」不能把点导引符带进报告章节名。"""
+        content = pages(
+            "封面",
+            "目录\nSafety .......... 1\nInstallation ...... 2\nOperation ....... 3",
+            "Safety", "Installation", "Operation",
+        )
+        self.assertEqual(_toc_page_to_heading(content, 3), "Safety")
+        self.assertEqual(_toc_page_to_heading(content, 4), "Installation")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5490,6 +5490,12 @@ def _toc_entries(content):
                 continue
             if not _chapter_title_usable(title):
                 continue
+            # 正文目录常用点导引符连接标题与页码（"Safety .......... 6"），
+            # 正则只剥到"空格+页码"，title 会残留 "Safety .........."。
+            # 存之前清掉尾部点导引符，否则无大纲+点导引目录的文档会显示脏标题。
+            title = re.sub(r"[.·…]{2,}\s*$", "", title).strip()
+            if len(title) < 2:
+                continue
             local.append((pg, title))
         if len(local) >= 3:
             entries.extend(local)
