@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 
@@ -414,6 +415,10 @@ def check_fulltext_punctuation_spacing(text: str, *, parsed: bool = True) -> lis
 
     只报两类人工高频、可确定性判定的写法，带上下文白名单防误报。
     """
+    # 方案第5节边界：确定性规则对 recall 贡献实测=0（历史新增 53 条规则 issue，matched 净增 0）。
+    # 默认关闭；仅显式开启时作为实验候选，避免默认污染 issue 数与误报率。
+    if os.getenv("REVIEW_DET_SPACE_PUNCT", "0") != "1":
+        return []
     source = str(text or "")
     if not parsed or not source.strip():
         return []
