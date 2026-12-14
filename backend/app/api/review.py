@@ -5300,6 +5300,197 @@ def _chapter_title_usable(title):
     return True
 
 
+
+_CHAPTER_STANDARD_WORDS = (
+    # 只用多词短语或中文词，避免 operation/storage 这类泛词把正文行当标题。
+    "intended use", "intended purpose", "instructions for use", "revision history",
+    "ordering information", "troubleshooting", "technical specification",
+    "system overview", "about this guide", "about the manual", "symbols and conventions",
+    "预期用途", "预期使用", "预期目的", "注意事项", "警示说明", "主要组成", "组成清单",
+    "故障排除", "故障诊断", "技术参数", "性能参数", "规格参数", "符号说明", "符号定义",
+    "修订记录", "版本记录", "订购信息", "免责声明", "常见问题", "使用说明", "操作说明",
+    "安装说明", "维护保养", "储存条件", "运输条件", "废弃处理", "安全须知", "安全信息",
+)
+
+_CHAPTER_EXACT_TITLES = (
+    "introduction", "overview", "preface", "appendix", "contents", "index",
+    "maintenance", "installation", "operation", "storage", "transport", "disposal",
+    "safety", "specifications", "principle", "materials", "equipment", "limitations",
+    "前言", "概述", "简介", "附录", "目录", "安全", "安装", "操作", "维护", "保养",
+    "储存", "存储", "运输", "废弃", "规格", "原理", "材料", "设备", "限制", "术语",
+)
+
+
+def _chapter_form_trusted(text, toc):
+    """章节标题的形态是否可信。
+
+    只判形态，不判样板：样板性由 _chapter_title_usable 负责，两者叠加使用。
+    覆盖多级编号、TOC 命中、Chapter/Section、第N章、Step N、【小节名】、
+    单级编号标题与标准章节词，避免把 Step 3.1.1 / 【Intended use】 一类
+    合法标题砍成纯页码。
+    """
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s or len(s) > 80:
+        return False
+    # 正文句子不是标题：含逗号/分号且英文词数偏多，或短串里夹表格符号。
+    if len(s) <= 12 and re.search(r"[×%‰]", s):
+        return False
+    if re.search(r"[,;，；]", s) and len(re.findall(r"[A-Za-z]+", s)) >= 4:
+        return False
+    # 带页码尾巴的脏值（"7 软件激活 9"）：剥掉尾巴再判形态。
+    s = re.sub(r"\s+\d{1,3}$", "", s).strip()
+    if not s:
+        return False
+    if re.match(r"^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S", s):
+        return True
+    if _normalize_toc_title(s) in (toc or set()):
+        return True
+    if re.match(r"^(?:Chapter|Section)\b", s, re.IGNORECASE):
+        return True
+    if re.match(r"^第\s*\d+\s*[章节篇]", s):
+        return True
+    if re.match(r"^Step\s*\d+(?:\.\d+)*\b", s, re.IGNORECASE):
+        return True
+    if re.fullmatch(r"[【\[]([^】\]]{2,40})[】\]]", s):
+        return True
+    # 单级编号标题（"9 命令速查"）：排除单位行（"1 EA 1 EA"）与物料号行
+    m = re.match(r"^(\d{1,2})[\s、.．]+(\S.*)$", s)
+    if m and len(s) <= 40:
+        token = m.group(2).strip()
+        first = token.split(" ")[0] if token else ""
+        if (first and not re.fullmatch(r"[A-Za-z]{1,3}", first)
+                and not re.search(r"Test/Kit|Cat\.?\s*No|\d{3}-\d{6}", s, re.IGNORECASE)
+                and (re.match(r"[\u4e00-\u9fff]", token) or len(first) >= 4)):
+            return True
+    low = s.lower().strip(" :：-—")
+    if low in _CHAPTER_EXACT_TITLES:
+        return True
+    if len(s) <= 50 and len(re.findall(r"[A-Za-z]+", s)) <= 8:
+        lowered = s.lower()
+        for word in _CHAPTER_STANDARD_WORDS:
+            if word in lowered:
+                return True
+    return False
+
+
+def _chapter_outline_consistent(text, outline_titles):
+    """有大纲时，短编号标题必须出现在大纲里。
+
+    形如「1.0 Address」的页眉也像编号标题，但它不是章节；有大纲的情况下
+    短编号标题应以大纲为准。长标题放宽（大纲常省略副标题）。
+    """
+    if not outline_titles:
+        return True
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s or len(s) > 24 or not re.match(r"^\d+\.\d+\s+\S", s):
+        return True
+    # 三级以上编号（3.2.2 xxx）本身信息够强，不因大纲缺项被砍
+    if re.match(r"^\d+\.\d+\.\d+", s):
+        return True
+    return _normalize_toc_title(s) in outline_titles
+
+
+_TOC_ENTRY_CACHE = {}
+_TOC_ENTRY_CACHE_MAX = 8
+
+
+def _norm_toc_key(text):
+    s = re.sub(r"[\uf000-\uf8ff]", "", str(text or ""))
+    s = re.sub(r"[.·…]{2,}", "", s)
+    return re.sub(r"\s+", "", s).lower()
+
+
+def _toc_entries(content):
+    """解析正文目录，返回 ([(页码, 标题)], 页码偏移)。
+
+    兼容「标题+页码同行」与「页码单独一行」两种排布；解析完用标题在正文页
+    的实际出现位置校正偏移——中文说明书目录里的页码是正文页码，物理页还要
+    加上封面/目录页数。校正失败按 0 处理。
+    """
+    cache_key = (len(content or ""), hash(content or "") & 0xFFFFFF)
+    cached = _TOC_ENTRY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    entries = []
+    pages = str(content or "").split("\f")
+    for page_text in pages[:10]:
+        lines = [line.strip() for line in str(page_text or "").split("\n")]
+        local = []
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx]
+            idx += 1
+            if not stripped or len(stripped) > 90:
+                continue
+            match = re.match(r"^([A-Z(][^\n]{2,70}?)\s+(\d{1,3})$", stripped)
+            if not match:
+                match = re.match(
+                    r"^(?:第\s*\d+\s*[章节篇]|\d+(?:\.\d+)*)[\s、.．]*(.+?)\s+(\d{1,3})$",
+                    stripped,
+                )
+            if match:
+                title, pg = match.group(1).strip(), int(match.group(2))
+            elif idx < len(lines) and re.fullmatch(r"\d{1,3}", lines[idx]) and (
+                    re.match(r"^第\s*\d+\s*[章节篇]\s*\S", stripped)
+                    or re.match(r"^\d+(?:\.\d+)+\s+\S", stripped)
+                    or re.match(r"^\d{1,2}\s+\S", stripped)):
+                title, pg = stripped, int(lines[idx])
+                idx += 1
+            else:
+                continue
+            if not (1 <= pg <= 400 and 2 <= len(title) <= 60):
+                continue
+            if re.search(r"[,;，；]", title) and len(re.findall(r"[A-Za-z]+", title)) >= 4:
+                continue
+            if not _chapter_title_usable(title):
+                continue
+            local.append((pg, title))
+        if len(local) >= 3:
+            entries.extend(local)
+    offset = 0
+    if entries:
+        page_keys = [_norm_toc_key(p) for p in pages]
+        best_hit, best_offset = -1, 0
+        for cand in range(0, min(len(pages), 20)):
+            hit = 0
+            for pg, title in entries[:80]:
+                target = pg + cand
+                if 1 <= target <= len(page_keys) and _norm_toc_key(title) in page_keys[target - 1]:
+                    hit += 1
+            if hit > best_hit:
+                best_hit, best_offset = hit, cand
+        # 偏移说不清就不启用目录：用错偏移比只给页码更糟。
+        if best_hit < 2:
+            entries = []
+        offset = best_offset if best_hit >= 2 else 0
+    result = (entries, offset)
+    if len(_TOC_ENTRY_CACHE) < _TOC_ENTRY_CACHE_MAX:
+        _TOC_ENTRY_CACHE[cache_key] = result
+    return result
+
+
+def _toc_page_to_heading(content, page_no, min_entries=3):
+    """从正文目录按物理页取章节：取校正页码 <= page_no 的最后一条目录项。
+
+    只在目录条目足够多（默认 3 条）时才启用，避免正文零散「... 5」行被当成
+    目录；解析失败返回空，不猜。
+    """
+    try:
+        page_no = int(page_no)
+    except (TypeError, ValueError):
+        return ""
+    if page_no <= 0 or not content:
+        return ""
+    entries, offset = _toc_entries(content)
+    if len(entries) < max(3, int(min_entries or 3)):
+        return ""
+    candidates = [(pg, title) for pg, title in entries if pg + offset <= page_no]
+    if not candidates:
+        return ""
+    candidates.sort()
+    return candidates[-1][1]
+
+
 def _pick_section_title(titles, issue, content, page_no):
     """一页存在多个大纲标题时，选与被指出原文在版面上最接近的那个。
 
@@ -8826,56 +9017,69 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
 def _report_location(issue, content, section_index=None):
     """报告专用位置：章节名 + PDF物理页。
 
-    若提供了 PDF 大纲索引，优先用「物理页 -> 大纲标题」，这是最权威的章节来源；
-    否则再走文本启发式。
-
-    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
-    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
-      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
-      - 目录（TOC）里真实存在的标题
-    其余一律只显示 PDF 物理页，避免给出错误定位。
+    章节来源优先级：
+      ① PDF 大纲（物理页 -> 大纲标题），最权威；
+      ② 正文目录按页码兜底（大纲缺失或该页无条目时）；
+      ③ 可信形态的章节名（多级编号 / Step / 【】/ 单级编号 / 标准章节词），
+         且必须通过样板过滤，避免「1.0 For Research Use Only」这类假章节。
+    都没有时只显示 PDF 物理页。
     """
     page_no = _issue_page_number(issue, content)
     page_text = f'第{page_no}页' if page_no else ''
-    if section_index is None:
-        # 该文档明确没有可用大纲：只给 PDF 物理页，不用 AI 猜的章节名兜底，
-        # 否则会产出「1.0 For Research Use Only（第3页）」这类假章节。
-        return page_text or '-'
     if section_index and page_no:
         toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
         if toc_title:
             return f'{toc_title}（{page_text}）' if page_text else toc_title
+    if section_index is None:
+        # 该文档明确没有可用大纲：只用正文目录兜底，不信 AI 猜的章节名，
+        # 否则会产出「1.0 For Research Use Only（第3页）」这类假章节。
+        toc_heading = _toc_page_to_heading(content, page_no) if (page_no and content) else ""
+        if toc_heading:
+            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
+        return page_text or '-'
 
     loc = str(_format_issue_location(issue, content) or '').strip()
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
+    chapter = re.sub(r'\s+\d{1,3}$', '', chapter).strip()
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
+    outline_titles = set()
+    if isinstance(section_index, dict):
+        for items in section_index.values():
+            for item in items:
+                if isinstance(item, (tuple, list)) and len(item) == 2:
+                    outline_titles.add(_normalize_toc_title(str(item[1])))
     # 多级编号只是"像章节"的必要条件，不是充分条件：页眉
     # "1.0 For Research Use Only" 也匹配 ^\d+\.\d+，必须再过样板标题过滤，
-    # 否则报告会显示假章节。TOC 命中路径本来就来自真实目录，无需重复过滤。
+    # 否则报告会显示假章节。
     chapter_ok = bool(
         chapter
         and not _is_table_cell_like(chapter)
         and _chapter_title_usable(chapter)
-        and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
-             or _normalize_toc_title(chapter) in toc
-             or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
+        and _chapter_form_trusted(chapter, toc)
+        and _chapter_outline_consistent(chapter, outline_titles)
     )
     if chapter_ok:
         return f'{chapter}（{page_text}）' if page_text else chapter
-    # 原始 chapter 字段若本身是可信多级编号，也可用
+    # 原始 chapter 字段：可信形态同样放行（含无编号的标准章节名）
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    if (raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw)
-            and not _is_table_cell_like(raw) and _chapter_title_usable(raw)):
+    raw = re.sub(r'\s+\d{1,3}$', '', raw).strip()
+    if (raw and raw != chapter and not _is_table_cell_like(raw)
+            and _chapter_title_usable(raw) and _chapter_form_trusted(raw, toc)
+            and _chapter_outline_consistent(raw, outline_titles)):
         return f'{raw}（{page_text}）' if page_text else raw
-    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    # 正文目录按页码兜底（大纲存在但该页无条目时）
+    if page_no and content:
+        toc_heading = _toc_page_to_heading(content, page_no)
+        if toc_heading:
+            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
+    # 按页兜底：取本页/前页的结构标题
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if heading and not _is_table_cell_like(heading) and _chapter_title_usable(heading) and (
-            re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
-            or _normalize_toc_title(heading) in toc
-        ):
+        if (heading and not _is_table_cell_like(heading)
+                and _chapter_title_usable(heading) and _chapter_form_trusted(heading, toc)
+                and _chapter_outline_consistent(heading, outline_titles)):
             return f'{heading}（{page_text}）' if page_text else heading
     return page_text or '-'
 
