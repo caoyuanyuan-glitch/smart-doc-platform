@@ -1,4 +1,5 @@
 import logging
+import json
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -9,6 +10,38 @@ from app.models.false_positive_memory import FalsePositiveMemory
 from app.models.notification import Notification
 from app.schemas.review import ReviewCreate, IssueCreate, IssueUpdate
 from datetime import datetime
+
+
+# 只校验来自审核管线的问题；对比审核/人工补录没有统一的页面锚点口径。
+ANCHORED_ISSUE_SOURCES = {"ai", "rule", "spellcheck", "visual", ""}
+
+
+def issue_anchor_missing_reasons(issue: IssueCreate) -> list[str]:
+    """返回缺失的锚点字段：page / quote。不硬拒绝，调用方转 HOLD。"""
+    source = str(getattr(issue, "source", "") or "").strip().lower()
+    if source not in ANCHORED_ISSUE_SOURCES:
+        return []
+    reasons: list[str] = []
+    raw_position = getattr(issue, "position", "") or ""
+    position: dict = {}
+    if isinstance(raw_position, dict):
+        position = raw_position
+    elif isinstance(raw_position, str) and raw_position.strip().startswith("{"):
+        try:
+            position = json.loads(raw_position)
+        except Exception:
+            position = {}
+    page = getattr(issue, "page_number", None)
+    if page in (None, "", 0):
+        page = position.get("page_number") or position.get("page")
+    if page in (None, "", 0):
+        reasons.append("page")
+    quote = str(getattr(issue, "anchor_text", "") or "").strip()
+    if not quote:
+        quote = str(getattr(issue, "original_text", "") or "").strip()
+    if len(quote) < 4:
+        reasons.append("quote")
+    return reasons
 
 
 PRESET_FALSE_POSITIVE_MEMORY_ENTRIES = [
@@ -106,20 +139,45 @@ _REVIEW_NOTIFICATION_TITLES = {
 _REVIEW_TERMINAL_STATUSES = set(_REVIEW_NOTIFICATION_TITLES)
 
 
+def _humanize_review_summary(status: str, summary: str) -> str:
+    """把后台排障用的 summary 转成用户能看懂的通知文案。
+
+    review.summary / error_message 保持原值供排障，这里只改通知展示。
+    实测线上通知全是「审核任务心跳超时，已回收」「用户已停止审核（操作人=...，
+    IP=...）」这类术语/内部字段，用户看不懂是哪份文档、要做什么。
+    """
+    text = str(summary or "").strip()
+    if status == "failed":
+        if "心跳超时" in text or "回收" in text:
+            return "任务长时间无响应，已自动停止，请重新发起审核。"
+        if text:
+            return f"审核未完成：{text}。请查看任务详情或重新发起审核。"
+        return "审核未完成，请查看任务详情或重新发起审核。"
+    if status == "cancelled":
+        # 去掉操作人/IP 等内部字段，避免暴露给用户也避免看不懂
+        return "你已停止本次审核，如需继续请重新发起。"
+    if status == "completed":
+        return "审核已完成，可查看审核报告。"
+    return text or "任务状态已更新。"
+
+
 def _write_review_notification(db: Session, review, status: str, summary: str) -> None:
     """审核终态唯一写入口：一条任务只通知一次。"""
     try:
+        document = db.query(Document).filter(Document.id == review.document_id).first()
         user_id = getattr(review, "requested_by", None)
         if not user_id:
-            document = db.query(Document).filter(Document.id == review.document_id).first()
             user_id = getattr(document, "user_id", None)
         if not user_id:
             return
+        doc_name = getattr(document, "filename", "") or "该文档"
+        # 文档名 + 人话说明，让通知一眼能看懂是哪份、发生了什么
+        content = f"《{doc_name}》{_humanize_review_summary(status, summary)}"
         db.add(Notification(
             user_id=user_id,
             type="review",
             title=_REVIEW_NOTIFICATION_TITLES.get(status, "审核任务通知"),
-            content=(summary or "")[:500],
+            content=content[:500],
             related_review_id=review.id,
             is_read=False,
         ))
@@ -145,7 +203,50 @@ def update_review_status(db: Session, review_id: int, status: str, total_issues:
         db.refresh(review)
     return review
 
+def normalize_issue_position_anchor(issue: IssueCreate) -> dict:
+    """把 page/quote/char 区间/bbox 规范化写入 position，不新增 DB 列。"""
+    raw = getattr(issue, "position", "") or "{}"
+    if isinstance(raw, dict):
+        payload = dict(raw)
+    elif isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            payload = {}
+    else:
+        payload = {}
+    page = getattr(issue, "page_number", None)
+    if page in (None, "", 0):
+        page = payload.get("page_number") or payload.get("page") or payload.get("page_no")
+    quote = str(getattr(issue, "anchor_text", "") or "").strip()
+    if not quote:
+        quote = str(getattr(issue, "original_text", "") or "").strip()
+    bbox = getattr(issue, "anchor_bbox", "") or payload.get("bbox") or payload.get("rect") or None
+    anchor_payload = {
+        "page": page or None,
+        "quote": quote or None,
+        "char_start": payload.get("char_start"),
+        "char_end": payload.get("char_end"),
+        "bbox": bbox,
+        "quality": "ok" if page and len(quote) >= 4 else "unlocated",
+    }
+    payload["anchor"] = anchor_payload
+    if page:
+        payload["page_number"] = page
+    return payload
+
+
 def create_issue(db: Session, issue: IssueCreate):
+    publish_state = issue.publish_state or "confirmed"
+    hold_reason = issue.hold_reason or ""
+    missing = issue_anchor_missing_reasons(issue)
+    if missing:
+        # 不硬拒绝：无锚点条目进 HOLD 待人工裁定，避免规则族/页级问题被静默丢弃。
+        publish_state = "hold"
+        tag = "anchor_missing:" + ",".join(missing)
+        hold_reason = f"{tag}|{hold_reason}" if hold_reason else tag
+    position_payload = normalize_issue_position_anchor(issue)
+    position_json = json.dumps(position_payload, ensure_ascii=False) if position_payload else "{}"
     db_issue = Issue(
         review_id=issue.review_id,
         severity=issue.severity,
@@ -159,11 +260,11 @@ def create_issue(db: Session, issue: IssueCreate):
         audit_basis=issue.audit_basis,
         confidence=issue.confidence,
         source=issue.source,
-        position=issue.position,
+        position=position_json,
         status=issue.status,
         providers=issue.providers,
-        publish_state=issue.publish_state or "confirmed",
-        hold_reason=issue.hold_reason or None,
+        publish_state=publish_state,
+        hold_reason=hold_reason or None,
         page_number=issue.page_number,
         anchor_text=issue.anchor_text or None,
         anchor_bbox=issue.anchor_bbox or None,

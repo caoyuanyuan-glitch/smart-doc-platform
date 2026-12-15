@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form
+from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, File, UploadFile, Form, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -47,6 +47,7 @@ from app.schemas.document import DocumentCreate
 from app.models.review import Review as ReviewModel
 from app.models.issue import Issue as IssueModel
 from app.models.document import Document as DocumentModel
+from app.utils.runtime_paths import runtime_root
 from app.models.user import User as UserModel
 from app.rules.reference_integrity_rule import ReferenceIntegrityRule
 from app.services.terminology import load_terminology, resolve_terminology_path, run_term_check_v2
@@ -340,6 +341,17 @@ def set_progress(review_id: int, status: str, step: str, progress: int, message:
 
 def _mark_review_as_failed(db: Session, review, message: str):
     review = update_review_status(db, review.id, "failed", review.total_issues or 0, message)
+    # 失败原因落库：原来只写 progress.message，任务列表三个字段全为空。
+    try:
+        review.error_message = str(message or "")[:1000]
+        review.worker_id = os.getenv("REVIEW_WORKER_ID") or os.getenv("HOSTNAME") or "unknown"
+        # retry_count 语义化：每被失败回收一次 +1，标识同一 review 实例的失败次数。
+        # 正常重试会新建 review，故此值稳定停留在 1；重复回收可累加，不再恒为 0。
+        review.retry_count = (getattr(review, "retry_count", 0) or 0) + 1
+        db.commit()
+        db.refresh(review)
+    except Exception:
+        db.rollback()
     set_progress(review.id, 'failed', '失败', 0, message, allow_when_cancelled=True)
     return review
 
@@ -683,7 +695,18 @@ def _cluster_merge_issues(issues):
             if chapter and chapter not in chapters:
                 chapters.append(chapter)
             pos = _decode_issue_position(_issue_value(item, "position", ""))
-            positions.append({"chapter": chapter, "offset": int(pos.get("start") or 0)})
+            anchor = pos.get("anchor") or {}
+            page = (pos.get("page_number") or pos.get("page") or pos.get("page_no")
+                    or anchor.get("page") or _issue_value(item, "page_number", None))
+            quote = str(anchor.get("quote") or _issue_value(item, "original_text", "") or "").strip()
+            positions.append({
+                "chapter": chapter,
+                "offset": int(pos.get("start") or 0),
+                "page": page,
+                "quote": quote[:160] or None,
+                "char_start": anchor.get("char_start") or pos.get("char_start"),
+                "char_end": anchor.get("char_end") or pos.get("char_end"),
+            })
         description = str(_issue_value(primary, "description", "") or "").strip()
         chapter_hint = "、".join(chapters[:6]) if chapters else "多处"
         count_text = f"全文共 {len(items)} 处同类问题，建议全文通查；代表性位置：{chapter_hint}"
@@ -705,6 +728,11 @@ def _cluster_merge_issues(issues):
         _set_issue_value(primary, "description",
                          f"{count_text}{evidence_text}。{description}" if description
                          else f"{count_text}{evidence_text}")
+        # 聚合 issue 的 position.start 只指向首条，报告卡片再用它截全文片段会与
+        # description 里的"涉及原文"错位（实测 45 号报告 3/8 条错位）。
+        # 让报告直接展示各处真实原文，与问题说明一致。
+        if len(originals) > 1:
+            _set_issue_value(primary, "original_override", "、".join(originals[:20]))
         _set_issue_value(primary, "count", len(items))
         _set_issue_value(primary, "check_scope", "全文")
         _set_issue_value(primary, "cluster_id", f"C-{index:03d}")
@@ -1468,18 +1496,19 @@ def _review_pdf_visual_verify_enabled():
 
 
 def _review_pdf_visual_verify_limit():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '6'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_layout_limit():
     # 注意：这是页级 issue 的【真实上限】。
     # 生效逻辑是 page_limit = max(remaining_limit, layout_limit)，
     # 只调 LIMIT 不会把页级 issue 压下来（实测 LIMIT=6 / LAYOUT=48 仍是 48 条）。
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '6'))
+    # 默认与 LIMIT 同步放开，避免长文档被 6 条页级候选卡死。
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_LAYOUT_LIMIT', '24'))
 
 
 def _review_pdf_visual_verify_page_budget():
-    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '0'))
+    return max(0, _review_env_int('REVIEW_PDF_VISUAL_VERIFY_PAGE_BUDGET', '60'))
 
 
 def _review_pdf_visual_verify_scale():
@@ -4311,6 +4340,21 @@ def _match_known_pdf_false_positive(issue):
     return None
 
 
+def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: bytes) -> str:
+    """把已渲染的页面 PNG 落到运行时目录，供 issue.visual_verification 引用。"""
+    if not png_bytes:
+        return ""
+    try:
+        folder = runtime_root() / "visual_evidence" / str(int(review_id or 0))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"page_{int(page_number or 0):04d}.png"
+        path.write_bytes(png_bytes)
+        return str(path)
+    except Exception as exc:
+        print(f"[视觉] 证据 PNG 落盘失败 page={page_number}: {exc}", flush=True)
+        return ""
+
+
 def _render_pdf_page_png_bytes(file_path: Path, page_number: int, scale: float | None = None):
     if not file_path or not file_path.exists() or int(page_number or 0) <= 0:
         return None
@@ -4612,6 +4656,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             'provider': result.get('provider') or '',
             'attempts': result.get('attempts') or 1,
             'evidence_page': page_number,
+            'evidence_path': _persist_visual_evidence_png(review_id, page_number, png_bytes),
         }
         visual = build_visual_verification(
             status=compact_result['visual_status'],
@@ -4619,6 +4664,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             attempts=compact_result['attempts'],
             error_code=compact_result['reason'],
             evidence_page=page_number,
+            evidence_path=compact_result.get('evidence_path') or "",
             decision=decision,
             reason=compact_result['reason'],
             is_extraction_artifact=compact_result['is_extraction_artifact'],
@@ -5205,6 +5251,733 @@ def _get_document_upload_path(document):
     except ReviewPathError:
         return None
     return candidate if candidate.exists() else None
+
+
+def _build_pdf_section_index(document):
+    """按 PDF 大纲构建「物理页 -> 章节标题」映射。
+
+    实测 15 份样本中 14 份带完整大纲（46-219 项），这是最可靠的章节来源。
+    无大纲（或解析失败）时返回空字典，调用方回退到文本启发式，不影响原有行为。
+    """
+    index = {}
+    try:
+        source_path = _get_document_upload_path(document)
+        if not source_path:
+            return index
+        import fitz  # PyMuPDF
+        with fitz.open(str(source_path)) as doc:
+            toc = doc.get_toc(simple=True) or []
+            page_count = int(doc.page_count or 0)
+    except Exception:
+        return index
+    if not page_count:
+        return index
+    if not toc:
+        # 能打开但没有大纲：明确判定为「无可用章节」，调用方不再用章节名兜底。
+        return None
+
+    entries = []
+    for level, title, page in toc:
+        try:
+            page_no = int(page)
+        except (TypeError, ValueError):
+            continue
+        text = re.sub(r"\s+", " ", str(title or "")).strip()
+        if page_no <= 0 or not text:
+            continue
+        entries.append((page_no, int(level or 1), text))
+    if not entries:
+        return index
+    entries.sort(key=lambda item: (item[0], item[1]))
+
+    cursor = 0
+    inherited = None
+    for page in range(1, page_count + 1):
+        titles = []
+        while cursor < len(entries) and entries[cursor][0] == page:
+            titles.append((entries[cursor][1], entries[cursor][2]))
+            inherited = (entries[cursor][1], entries[cursor][2])
+            cursor += 1
+        if titles:
+            index[page] = titles
+        elif inherited:
+            index[page] = [inherited]
+    # 全书标题种类太少（实测 H-T-163/H-T-164 的大纲只有 2 项，全是封面书名），
+    # 说明这份大纲不是章节结构。宁可退回纯页码，也不把书名当章节。
+    distinct = {t for items in index.values() for _, t in items if _chapter_title_usable(t)}
+    if len(distinct) < 5:
+        return None
+    return index
+
+
+def _chapter_title_usable(title):
+    """判定一个章节标题是否适合直接展示给用户。"""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or len(text) > 80:
+        return False
+    if re.match(r"^(?:contents|table of contents|目录|index|索引)$", text, re.IGNORECASE):
+        return False
+    if re.search(
+        r"for research use only|research use only|for in vitro diagnostic|"
+        r"all rights reserved|版权所有|仅供科研|印刷|printed in",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.fullmatch(r"[\d\s.．]+", text):
+        return False
+    if _is_table_cell_like(text):
+        return False
+    # 图注式标题：厂商常把插图名也挂进 PDF 大纲（Top view / 前视图），不是章节。
+    if re.match(
+        r"^(?:top|front|rear|back|left|right|side|bottom|exploded|axonometric)\s+view"
+        r"|^(?:前视图|后视图|俯视图|仰视图|左视图|右视图|爆炸图|轴测图|结构示意图)",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    # 封面/书名式标题：带版本号的说明书名，不是章节。
+    if len(text) >= 10 and re.search(
+        r"使用说明书|操作手册|产品说明书|user manual|user guide|instruction manual",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return True
+
+
+
+_CHAPTER_STANDARD_WORDS = (
+    # 只用多词短语或中文词，避免 operation/storage 这类泛词把正文行当标题。
+    "intended use", "intended purpose", "instructions for use", "revision history",
+    "ordering information", "troubleshooting", "technical specification",
+    "system overview", "about this guide", "about the manual", "symbols and conventions",
+    "预期用途", "预期使用", "预期目的", "注意事项", "警示说明", "主要组成", "组成清单",
+    "故障排除", "故障诊断", "技术参数", "性能参数", "规格参数", "符号说明", "符号定义",
+    "修订记录", "版本记录", "订购信息", "免责声明", "常见问题", "使用说明", "操作说明",
+    "安装说明", "维护保养", "储存条件", "运输条件", "废弃处理", "安全须知", "安全信息",
+)
+
+_CHAPTER_EXACT_TITLES = (
+    "introduction", "overview", "preface", "appendix", "contents", "index",
+    "maintenance", "installation", "operation", "storage", "transport", "disposal",
+    "safety", "specifications", "principle", "materials", "equipment", "limitations",
+    "前言", "概述", "简介", "附录", "目录", "安全", "安装", "操作", "维护", "保养",
+    "储存", "存储", "运输", "废弃", "规格", "原理", "材料", "设备", "限制", "术语",
+)
+
+
+def _chapter_form_trusted(text, toc):
+    """章节标题的形态是否可信。
+
+    只判形态，不判样板：样板性由 _chapter_title_usable 负责，两者叠加使用。
+    覆盖多级编号、TOC 命中、Chapter/Section、第N章、Step N、【小节名】、
+    单级编号标题与标准章节词，避免把 Step 3.1.1 / 【Intended use】 一类
+    合法标题砍成纯页码。
+    """
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s or len(s) > 80:
+        return False
+    # 正文句子不是标题：含逗号/分号且英文词数偏多，或短串里夹表格符号。
+    if len(s) <= 12 and re.search(r"[×%‰]", s):
+        return False
+    if re.search(r"[,;，；]", s) and len(re.findall(r"[A-Za-z]+", s)) >= 4:
+        return False
+    # 带页码尾巴的脏值（"7 软件激活 9"）：剥掉尾巴再判形态。
+    s = re.sub(r"\s+\d{1,3}$", "", s).strip()
+    if not s:
+        return False
+    if re.match(r"^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S", s):
+        return True
+    if _normalize_toc_title(s) in (toc or set()):
+        return True
+    if re.match(r"^(?:Chapter|Section)\b", s, re.IGNORECASE):
+        return True
+    if re.match(r"^第\s*\d+\s*[章节篇]", s):
+        return True
+    if re.match(r"^Step\s*\d+(?:\.\d+)*\b", s, re.IGNORECASE):
+        return True
+    if re.fullmatch(r"[【\[]([^】\]]{2,40})[】\]]", s):
+        return True
+    # 单级编号标题（"9 命令速查"）：排除单位行（"1 EA 1 EA"）与物料号行
+    m = re.match(r"^(\d{1,2})[\s、.．]+(\S.*)$", s)
+    if m and len(s) <= 40:
+        token = m.group(2).strip()
+        first = token.split(" ")[0] if token else ""
+        if (first and not re.fullmatch(r"[A-Za-z]{1,3}", first)
+                and not re.search(r"Test/Kit|Cat\.?\s*No|\d{3}-\d{6}", s, re.IGNORECASE)
+                and (re.match(r"[\u4e00-\u9fff]", token) or len(first) >= 4)):
+            return True
+    low = s.lower().strip(" :：-—")
+    if low in _CHAPTER_EXACT_TITLES:
+        return True
+    if len(s) <= 50 and len(re.findall(r"[A-Za-z]+", s)) <= 8:
+        lowered = s.lower()
+        for word in _CHAPTER_STANDARD_WORDS:
+            if word in lowered:
+                return True
+    return False
+
+
+def _chapter_outline_consistent(text, outline_titles):
+    """有大纲时，短编号标题必须出现在大纲里。
+
+    形如「1.0 Address」的页眉也像编号标题，但它不是章节；有大纲的情况下
+    短编号标题应以大纲为准。长标题放宽（大纲常省略副标题）。
+    """
+    if not outline_titles:
+        return True
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s or len(s) > 24 or not re.match(r"^\d+\.\d+\s+\S", s):
+        return True
+    # 三级以上编号（3.2.2 xxx）本身信息够强，不因大纲缺项被砍
+    if re.match(r"^\d+\.\d+\.\d+", s):
+        return True
+    return _normalize_toc_title(s) in outline_titles
+
+
+_TOC_ENTRY_CACHE = {}
+_TOC_ENTRY_CACHE_MAX = 8
+
+
+def _norm_toc_key(text):
+    s = re.sub(r"[\uf000-\uf8ff]", "", str(text or ""))
+    s = re.sub(r"[.·…]{2,}", "", s)
+    return re.sub(r"\s+", "", s).lower()
+
+
+def _toc_entries(content):
+    """解析正文目录，返回 ([(页码, 标题)], 页码偏移)。
+
+    兼容「标题+页码同行」与「页码单独一行」两种排布；解析完用标题在正文页
+    的实际出现位置校正偏移——中文说明书目录里的页码是正文页码，物理页还要
+    加上封面/目录页数。校正失败按 0 处理。
+    """
+    cache_key = (len(content or ""), hash(content or "") & 0xFFFFFF)
+    cached = _TOC_ENTRY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    entries = []
+    pages = str(content or "").split("\f")
+    for page_text in pages[:10]:
+        lines = [line.strip() for line in str(page_text or "").split("\n")]
+        local = []
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx]
+            idx += 1
+            if not stripped or len(stripped) > 90:
+                continue
+            match = re.match(r"^([A-Z(][^\n]{2,70}?)\s+(\d{1,3})$", stripped)
+            if not match:
+                match = re.match(
+                    r"^(?:第\s*\d+\s*[章节篇]|\d+(?:\.\d+)*)[\s、.．]*(.+?)\s+(\d{1,3})$",
+                    stripped,
+                )
+            if match:
+                title, pg = match.group(1).strip(), int(match.group(2))
+            elif idx < len(lines) and re.fullmatch(r"\d{1,3}", lines[idx]) and (
+                    re.match(r"^第\s*\d+\s*[章节篇]\s*\S", stripped)
+                    or re.match(r"^\d+(?:\.\d+)+\s+\S", stripped)
+                    or re.match(r"^\d{1,2}\s+\S", stripped)):
+                title, pg = stripped, int(lines[idx])
+                idx += 1
+            else:
+                continue
+            if not (1 <= pg <= 400 and 2 <= len(title) <= 60):
+                continue
+            if re.search(r"[,;，；]", title) and len(re.findall(r"[A-Za-z]+", title)) >= 4:
+                continue
+            if not _chapter_title_usable(title):
+                continue
+            # 正文目录常用点导引符连接标题与页码（"Safety .......... 6"），
+            # 正则只剥到"空格+页码"，title 会残留 "Safety .........."。
+            # 存之前清掉尾部点导引符，否则无大纲+点导引目录的文档会显示脏标题。
+            title = re.sub(r"[.·…]{2,}\s*$", "", title).strip()
+            if len(title) < 2:
+                continue
+            local.append((pg, title))
+        if len(local) >= 3:
+            entries.extend(local)
+    offset = 0
+    if entries:
+        page_keys = [_norm_toc_key(p) for p in pages]
+        best_hit, best_offset = -1, 0
+        for cand in range(0, min(len(pages), 20)):
+            hit = 0
+            for pg, title in entries[:80]:
+                target = pg + cand
+                if 1 <= target <= len(page_keys) and _norm_toc_key(title) in page_keys[target - 1]:
+                    hit += 1
+            if hit > best_hit:
+                best_hit, best_offset = hit, cand
+        # 偏移说不清就不启用目录：用错偏移比只给页码更糟。
+        if best_hit < 2:
+            entries = []
+        offset = best_offset if best_hit >= 2 else 0
+    result = (entries, offset)
+    if len(_TOC_ENTRY_CACHE) < _TOC_ENTRY_CACHE_MAX:
+        _TOC_ENTRY_CACHE[cache_key] = result
+    return result
+
+
+def _toc_page_to_heading(content, page_no, min_entries=3):
+    """从正文目录按物理页取章节：取校正页码 <= page_no 的最后一条目录项。
+
+    只在目录条目足够多（默认 3 条）时才启用，避免正文零散「... 5」行被当成
+    目录；解析失败返回空，不猜。
+    """
+    try:
+        page_no = int(page_no)
+    except (TypeError, ValueError):
+        return ""
+    if page_no <= 0 or not content:
+        return ""
+    entries, offset = _toc_entries(content)
+    if len(entries) < max(3, int(min_entries or 3)):
+        return ""
+    candidates = [(pg, title) for pg, title in entries if pg + offset <= page_no]
+    if not candidates:
+        return ""
+    candidates.sort()
+    return candidates[-1][1]
+
+
+def _pick_section_title(titles, issue, content, page_no):
+    """一页存在多个大纲标题时，选与被指出原文在版面上最接近的那个。
+
+    没有坐标时无法比较纵坐标，这里退而比较「标题与原文在本页文本中的字符距离」。
+    实测 001409 第 17 页同时挂着 Mechanical / Component / Biological safety，
+    机械地取最后一个会把生物安全问题标成 Biological safety（碰巧对），
+    但也会把机械安全问题标错；按距离选择才能各自归位。
+    """
+    raw_items = list(titles or [])
+    if not raw_items:
+        return ""
+    pairs = []
+    for item in raw_items:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            try:
+                pairs.append((int(item[0] or 1), str(item[1])))
+            except (TypeError, ValueError):
+                pairs.append((1, str(item[1])))
+        else:
+            pairs.append((1, str(item)))
+    # 只取 level<=2：PDF 大纲常把图注（前视图、Top view of operation deck）
+    # 和界面页签一起列进去，层级是区分章节与图注的唯一可用信号。
+    primary = [text for level, text in pairs if level <= 2]
+    pool = primary or [text for _, text in pairs]
+    candidates = [str(t).strip() for t in pool if _chapter_title_usable(t)]
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        return candidates[0]
+    pages = str(content or "").split("\f")
+    if not (1 <= page_no <= len(pages)):
+        return candidates[0]
+    # PDF 抽取的页面文本换行位置不可预测，原文常跨行；先折叠空白再定位，
+    # 否则 find 失败会退回「该页第一个标题」，在多标题页产生系统性偏差。
+    page_text = re.sub(r"\s+", " ", str(pages[page_no - 1] or ""))
+    anchor = re.sub(r"\s+", " ", str(_issue_value(issue, "original_text", "") or "")).strip()
+    if not anchor:
+        return candidates[0]
+    anchor_pos = page_text.find(anchor)
+    if anchor_pos < 0 and len(anchor) > 16:
+        anchor_pos = page_text.find(anchor[:16])
+    if anchor_pos < 0:
+        return candidates[0]
+    best_title, best_distance = candidates[0], None
+    for title in candidates:
+        title_pos = page_text.find(title)
+        if title_pos < 0:
+            continue
+        distance = abs(title_pos - anchor_pos)
+        if best_distance is None or distance < best_distance:
+            best_title, best_distance = title, distance
+    return best_title
+
+
+# ---------------------------------------------------------------------------
+# 原文片段回填：报告里的「原文片段」必须能在该页文本层找到，否则不显示。
+# 15 份实测里 21% 的片段在该页找不到、20.9% 短于 12 个字符（q.g / c -v / openssl），
+# 这是"原文片段大部分都不对"的直接原因。只换显示字段解决不了，必须回填校验。
+# ---------------------------------------------------------------------------
+_PDF_TEXT_CACHE = {}
+_PDF_TEXT_CACHE_MAX = 8
+_PRIVATE_USE_RE = re.compile(r"[\uf000-\uf8ff]")
+_DOT_LEADER_RE = re.compile(r"[.·…]{2,}")
+_SNIPPET_LEFT = 50
+_SNIPPET_RIGHT = 160
+_SNIPPET_MAX = 320
+
+
+def _build_pdf_page_texts(document):
+    """返回 {物理页号: 该页纯文本}，供原文片段回填与校验使用。"""
+    path = ""
+    try:
+        source_path = _get_document_upload_path(document)
+        path = str(source_path or "")
+    except Exception:
+        path = ""
+    if not path:
+        return {}
+    cached = _PDF_TEXT_CACHE.get(path)
+    if cached is not None:
+        return cached
+    texts = {}
+    try:
+        import fitz  # PyMuPDF
+        with fitz.open(path) as doc:
+            for i in range(int(doc.page_count or 0)):
+                texts[i + 1] = doc[i].get_text("text") or ""
+    except Exception:
+        texts = {}
+    if len(_PDF_TEXT_CACHE) >= _PDF_TEXT_CACHE_MAX:
+        _PDF_TEXT_CACHE.clear()
+    _PDF_TEXT_CACHE[path] = texts
+    return texts
+
+
+def _normalize_for_lookup(text):
+    value = _PRIVATE_USE_RE.sub("", str(text or ""))
+    value = value.replace("\u00a0", " ").replace("\u3000", " ")
+    value = _DOT_LEADER_RE.sub(" ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+_LOOKUP_TRANS = str.maketrans({
+    "\uff5e": "~", "\uff0d": "-", "\u2014": "-", "\u2013": "-",
+    "\uff05": "%", "\uff0c": ",", "\uff1a": ":", "\uff1b": ";",
+    "\uff08": "(", "\uff09": ")", "\u3001": ",",
+})
+_SNIPPET_BUDGET_BASE = 60
+_SNIPPET_BUDGET_RATIO = 4
+_SNIPPET_BUDGET_WORD = 200
+
+
+
+# 括写句末尾判定：英文句号仅在「非小数/编号、非缩写」时才视为句末。
+_WORD_INTERNAL_ABBREVIATIONS = {
+    "e.g", "i.e", "etc", "vs", "cf", "al", "fig", "no", "dr", "mr", "mrs",
+    "ms", "st", "approx", "ref", "eq", "sec", "vol", "max", "min",
+}
+
+
+def _is_word_char(ch):
+    return bool(ch) and (ch.isalnum() or ch == "_")
+
+
+def _is_sentence_end_at(text, index):
+    """判断 text[index] 是否为真正的句末。
+
+    中文标点与 !?; 直接视为句末；英文句号需排除小数/编号（3.1、v1.2）与
+    常见缩写（e.g.、i.e.、etc.），并要求其后紧跟空白或结尾，避免把
+    "3.1 Setup"、"e.g. the" 这类词内点号误当句界而把片段切碎。
+    """
+    if index < 0 or index >= len(text):
+        return False
+    ch = text[index]
+    if ch in "。！？!?；;":
+        return True
+    if ch != ".":
+        return False
+    prev = text[index - 1] if index > 0 else ""
+    nxt = text[index + 1] if index + 1 < len(text) else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    j = index - 1
+    token_chars = []
+    while j >= 0 and (_is_word_char(text[j]) or text[j] == "."):
+        token_chars.append(text[j])
+        j -= 1
+    token = "".join(reversed(token_chars)).strip(".").lower()
+    if token in _WORD_INTERNAL_ABBREVIATIONS:
+        return False
+    if len(token) == 1 and token.isalpha():
+        return False
+    if nxt and not (nxt.isspace() or nxt in "\"'”’"):
+        return False
+    return True
+
+
+def _running_header_end(page_text):
+    """识别页首「页码 + 章节名」运行页眉，返回其结束下标；无页眉返回 0。
+
+    真实说明书每页顶部常是「01\\nSafety\\n」这类页眉，扩句时若越过它会
+    把页码与章节名拼进原文片段（"01 Safety This chapter ..."）。只在
+    「首行纯页码 + 次行短标题」时判定为页眉，避免误伤以数字或表头开头的正文页。
+    """
+    match = re.match(r"\s*(\d{1,3})\s*\n\s*([^\n]{1,80})\n", str(page_text or ""))
+    if not match:
+        return 0
+    title = match.group(2).strip()
+    if not title or title.isdigit():
+        return 0
+    if title[-1:] in "。！？!?；;.":
+        return 0
+    return match.end()
+
+
+
+def _flatten_page_text(page_text):
+    """返回 (去空白、等长归一化并转小写的文本, 每个字符回指原文的下标)。"""
+    flat_chars = []
+    flat_index = []
+    for i, ch in enumerate(str(page_text or "")):
+        if ch.isspace():
+            continue
+        flat_chars.append(ch.translate(_LOOKUP_TRANS).lower())
+        flat_index.append(i)
+    return "".join(flat_chars), flat_index
+
+
+def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
+    """在该页文本里定位 raw 并扩展成完整句。
+
+    返回 (片段, 状态)：ok / exact / uncontrolled / missing
+    - exact：页面里确实有这个片段，但扩句不可靠（短引用、目录页、超预算），只显示原片段
+    - missing：该页文本层找不到，报告不显示原文
+    """
+    raw_text = _normalize_for_lookup(raw)
+    if not raw_text:
+        return "", "missing"
+    if not page_text:
+        return raw_text, "uncontrolled"
+    flat, flat_index = _flatten_page_text(page_text)
+    key = re.sub(r"\s+", "", raw_text).translate(_LOOKUP_TRANS).lower()
+    if not key or not flat_index:
+        return raw_text, "uncontrolled"
+
+    pos = flat.find(key)
+    if pos < 0 and len(key) > 20:
+        pos = flat.find(key[:20])
+    if pos < 0:
+        core = key.strip(".,;:()[]{}\"'")
+        if core and core != key:
+            pos = flat.find(core)
+            key = core
+    if pos < 0:
+        return "", "missing"
+
+    # 若命中落在页首运行页眉（页码+章节名）里，跳过页眉后在正文重新定位，
+    # 否则片段会被扩成 "01 Safety This chapter ..."。
+    header_end = _running_header_end(page_text)
+    if header_end:
+        while pos >= 0 and flat_index[pos] < header_end:
+            pos = flat.find(key, pos + len(key))
+        if pos < 0:
+            # 正文里找不到，说明该引用本身就是页眉标题：直接原样展示，不扩句。
+            return raw_text, "exact"
+
+    # 原文本身已经是完整句：页面里确认存在后原样展示，不去改写它。
+    if len(raw_text) >= 20 and _is_sentence_end_at(raw_text, len(raw_text) - 1):
+        return raw_text, "exact"
+
+    start = flat_index[pos]
+    end = flat_index[min(pos + len(key) - 1, len(flat_index) - 1)] + 1
+
+    left = start
+    left_limit = max(0, start - _SNIPPET_LEFT)
+    # 页首运行页眉（页码+章节名）不应拼进正文片段：把左扩下限钳到页眉之后。
+    if header_end and start >= header_end:
+        left_limit = max(left_limit, header_end)
+    while left > left_limit:
+        if _is_sentence_end_at(page_text, left - 1):
+            break
+        left -= 1
+    # 左扩若停在预算上限（没遇到句界），说明句子过长；此时退到最近的空白，
+    # 避免从单词中间截断（"Open" 被切成 "en"/"Op"）。
+    if left == left_limit and left > 0:
+        while left < start and not page_text[left - 1].isspace():
+            left += 1
+        while left < start and page_text[left].isspace():
+            left += 1
+
+    right = end
+    right_limit = min(len(page_text), end + _SNIPPET_RIGHT)
+    while right < right_limit:
+        ch = page_text[right]
+        right += 1
+        if _is_sentence_end_at(page_text, right - 1):
+            break
+    # 右扩若停在预算上限，退到最近的词边界，避免截断单词。
+    if right == right_limit and right < len(page_text):
+        while right > end and not page_text[right - 1].isspace():
+            right -= 1
+        if right <= end:
+            right = min(len(page_text), right_limit)
+
+    snippet = re.sub(r"\s+", " ", page_text[left:right]).strip()
+    if not snippet:
+        return raw_text, "exact"
+    # 自校验：扩出来的句子必须真的包含原片段，否则说明定位跑偏
+    #（实测 p17/p64 出现过扩到相邻段落的情况），宁可只显示原片段。
+    flat_snippet = re.sub(r"\s+", "", snippet).translate(_LOOKUP_TRANS).lower()
+    if key not in flat_snippet:
+        return raw_text, "exact"
+    # 扩句预算：目录页、表格密集页会把短引用扩成一大段无关内容，
+    # 宁可只显示原片段，也不拿新错误换旧错误。
+    # 纯英文/数字的单词型片段（openssl、10GB、Q.G）本身没有语义完整性，必须扩句；
+    # 中文短引用（表 11）在目录页会被扩成整段目录，保持收紧。
+    compact = re.sub(r"\s+", "", raw_text)
+    if re.fullmatch(r"[A-Za-z0-9._\-/]{2,12}", compact):
+        budget = _SNIPPET_BUDGET_WORD
+    else:
+        budget = max(_SNIPPET_BUDGET_BASE, len(raw_text) * _SNIPPET_BUDGET_RATIO + 40)
+    if len(snippet) > budget:
+        return raw_text, "exact"
+    if len(snippet) > max_len:
+        snippet = snippet[:max_len].rstrip() + "\u2026"
+    status = "exact" if snippet == raw_text else "ok"
+    return snippet, status
+
+
+def _mark_original_in_snippet(escaped_snippet, raw):
+    """在回填出的整句里把被指出的原片段标红。"""
+    needle = html_lib.escape(re.sub(r"\s+", " ", _normalize_for_lookup(raw)))
+    if not needle:
+        return escaped_snippet
+    parts = [re.escape(piece) for piece in needle.split(" ") if piece]
+    if not parts:
+        return escaped_snippet
+    pattern = r"\s*".join(parts)
+    # 片段被吞进更长的词里（c -v 落在 zarc -v、Q.G 落在 FASTQ.GZ）时不标红，
+    # 否则读者会以为标错了位置；此时整句照常展示。
+    guarded = "(?<![A-Za-z0-9])(" + pattern + ")(?![A-Za-z0-9])"
+    try:
+        marked = re.sub(
+            guarded,
+            r'<span class="problem-highlight">\1</span>',
+            escaped_snippet,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        return marked
+    except re.error:
+        return escaped_snippet
+
+
+def _highlight_issue_context(issue, page_texts=None):
+    """渲染「原文片段」：一律用该页文本层回填校验，定位不到就不显示。"""
+    raw_values = []
+    grouped_original = _issue_value(issue, 'original_override', '')
+    if grouped_original:
+        raw_values = [v.strip() for v in re.split(r"[、\n]", str(grouped_original)) if v.strip()]
+    else:
+        single = str(_issue_value(issue, 'original_text', '') or '').strip()
+        if single:
+            raw_values = [single]
+    if not raw_values:
+        return ''
+
+    page_no = _issue_page_number(issue, None)
+    page_text = ''
+    if page_texts and page_no:
+        try:
+            page_text = page_texts.get(int(page_no), '')
+        except (TypeError, ValueError):
+            page_text = ''
+
+    rendered = []
+    for raw in raw_values:
+        snippet, status = _backfill_snippet_from_page(raw, page_text)
+        if status == 'missing':
+            continue
+        if status == 'uncontrolled':
+            rendered.append(html_lib.escape(snippet))
+            continue
+        escaped = html_lib.escape(snippet).replace('\n', ' ')
+        rendered.append(_mark_original_in_snippet(escaped, raw))
+    return '<br>'.join(rendered)
+
+
+def _snippet_field_html(issue, page_texts=None):
+    """原文片段整行：拿不到可信片段时明确说明，而不是摆一段假原文。"""
+    snippet = _highlight_issue_context(issue, page_texts)
+    if snippet:
+        return (
+            '<div class="issue-field"><span class="issue-label">原文片段:</span>'
+            f' <span class="context">{snippet}</span></div>'
+        )
+    return (
+        '<div class="issue-field"><span class="issue-label">原文片段:</span>'
+        ' <span class="context subtle">该页文本层未找到对应原文，可能位于图片或表格中</span></div>'
+    )
+
+
+# 只做语义改写、人工几乎不会单独标注的类别。
+# 「信息不完整」「语法与表达」不在此列：实测里缺空格、单复数这类客观错误
+# 会被 AI 归到这两个类别下，按类别一刀切会把真问题一起降级。
+_SUBJECTIVE_STYLE_CATEGORIES = frozenset({
+    '表达与句式', '表达逻辑', '表达准确性', '表述不准确',
+})
+_STYLE_SAFE_RULE_PREFIXES = (
+    'SPELL', 'GRAMMAR', 'UNIT', 'PUNCT', 'HR', 'CHECKLIST', 'LOGIC', 'PDF-',
+)
+
+
+def _lcs_ratio(left, right):
+    """两段短文本的最长公共子序列占比，用于判断改动幅度。"""
+    if not left or not right:
+        return 0.0
+    if len(left) * len(right) > 250000:
+        return 0.0
+    prev = [0] * (len(right) + 1)
+    for ch in left:
+        cur = [0]
+        for j, other in enumerate(right, 1):
+            if ch == other:
+                cur.append(prev[j - 1] + 1)
+            else:
+                cur.append(max(prev[j], cur[j - 1]))
+        prev = cur
+    return prev[-1] / float(max(len(left), len(right)))
+
+
+def _is_localised_fix(issue):
+    """建议相对原文只是局部改动（插空格、大小写、单复数、个别词）→ 客观缺陷，不降级。"""
+    original = _normalize_for_lookup(_issue_value(issue, 'original_text', ''))
+    try:
+        suggestion = _normalize_for_lookup(_format_issue_suggestion(issue) or '')
+    except Exception:
+        suggestion = ''
+    if not original or not suggestion or suggestion == '-':
+        return False
+    # 带方括号占位符（"both [某个元素] and ..."）说明没定位到具体改点，属主观。
+    if '[' in suggestion and ']' in suggestion:
+        return False
+    left = re.sub(r"\s+", "", original).lower()
+    right = re.sub(r"\s+", "", suggestion).lower()
+    if not left or not right or len(left) > 500 or len(right) > 500:
+        return False
+    if left == right:
+        return True
+    # 建议里点名了原文的具体词（"'rewrites' 应为 'rewritten'"）也是具体改点。
+    for token in re.findall(r"[A-Za-z]{4,}", original):
+        if re.search(
+            r"['\"‘’“”]" + re.escape(token) + r"['\"‘’“”]",
+            suggestion,
+        ):
+            return True
+    if abs(len(left) - len(right)) <= max(3, int(0.08 * len(left))):
+        return _lcs_ratio(left, right) >= 0.9
+    return False
+
+
+def _is_subjective_style_issue(issue):
+    """是不是「只能靠语义判断、改法可商量」的风格建议。"""
+    category = str(_issue_value(issue, 'category', '') or '').strip()
+    if category not in _SUBJECTIVE_STYLE_CATEGORIES:
+        return False
+    if _is_deterministic_review_rule(issue):
+        return False
+    rule = _report_rule(_issue_value(issue, 'rule', ''))
+    if rule.startswith(_STYLE_SAFE_RULE_PREFIXES):
+        return False
+    # 建议能落到具体字词上，就是客观缺陷，不该降级。
+    if _is_localised_fix(issue):
+        return False
+    return True
 
 
 def _page_offsets_from_pages(content) -> list[tuple[int, int]]:
@@ -5917,31 +6690,6 @@ def _format_report_datetime(value=None):
     return dt.strftime('%Y-%m-%d %H:%M:%S (UTC+8)')
 
 
-def _highlight_issue_context(issue):
-    grouped_original = _issue_value(issue, 'original_override', '')
-    if grouped_original:
-        return html_lib.escape(str(grouped_original)).replace('、', '<br>')
-
-    content = ''
-    if isinstance(issue, dict):
-        content = issue.get('_document_content', '')
-    else:
-        content = getattr(issue, '_document_content', '')
-    context = _extract_issue_snippet(issue, content)
-    original = str(getattr(issue, "original_text", "") or "") if not isinstance(issue, dict) else str(issue.get('original_text', '') or '')
-    if not context or context == '-':
-        return "-"
-
-    escaped_context = html_lib.escape(context)
-    if not original:
-        return escaped_context.replace("\n", "<br>")
-
-    escaped_original = html_lib.escape(original)
-    pattern = re.compile(re.escape(escaped_original), re.IGNORECASE)
-    highlighted = pattern.sub('<span class="problem-highlight">\\g<0></span>', escaped_context, count=1)
-    return highlighted.replace("\n", "<br>")
-
-
 def _content_page_separator(content):
     text = str(content or "")
     if "\n\f\n" in text:
@@ -6587,6 +7335,85 @@ def _report_audit_basis(issue):
     return mapping.get(rule) or str(_issue_value(issue, 'audit_basis', '') or '-')
 
 
+def _style_suggestion_html(style_issues):
+    """表达与句式类建议：完整列出并折叠，不删不改状态。"""
+    items = style_issues or []
+    if not items:
+        return ''
+    rows = []
+    for issue in items:
+        location = str(issue.get('location_override') or '').strip() or '-'
+        original = str(issue.get('original_text') or '').strip()
+        suggestion = str(
+            issue.get('suggestion_override') or issue.get('suggestion') or ''
+        ).strip()
+        if len(original) > 80:
+            original = original[:80] + '…'
+        if len(suggestion) > 100:
+            suggestion = suggestion[:100] + '…'
+        rows.append(
+            '<li><span class="subtle">' + html_lib.escape(location) + '</span> '
+            + html_lib.escape(original) + ' → ' + html_lib.escape(suggestion) + '</li>'
+        )
+    return (
+        '<details class="list-card" style="background:#fafbfc;margin-top:12px">'
+        '<summary style="cursor:pointer;font-weight:700;color:#143b68">'
+        f'另 {len(items)} 条表达与句式建议（不计入确认问题，展开查看）</summary>'
+        '<ul style="margin:12px 0 0;padding-left:20px;line-height:1.9;color:#5b6472">'
+        + ''.join(rows)
+        + '</ul></details>'
+    )
+
+
+def _location_status_html(issue):
+    status = str(_issue_value(issue, 'location_status', '') or '').lower()
+    if status != 'unlocated':
+        return ''
+    # 拼写/粘连类问题的原文本就是错的，定位不到是问题本身，不是幻觉；
+    # 这类问题保留在确认清单，不应再给出「原文未找到」的误导性提示。
+    if _is_spelling_like_original(issue):
+        return ''
+    return (
+        '<div class="issue-field"><span class="issue-label">定位状态:</span>'
+        ' <span style="color:#c45656">原文未在文本层找到，可能位于图片或表格中，请对照原文人工核对</span></div>'
+    )
+
+
+def _unlocated_issue_html(unlocated_issues):
+    """原文在正文定位不到的问题：不计入确认问题，折叠保留待人工核对。
+
+    这类条目多为 AI 幻觉片段或落在图片/表格文本层之外的引用，直接计入
+    问题总数会放大误报。这里保留原文与建议可追溯，但不污染确认问题口径。
+    """
+    items = unlocated_issues or []
+    if not items:
+        return ''
+    rows = []
+    for issue in items:
+        location = str(issue.get('location_override') or '').strip() or '-'
+        original = str(issue.get('original_text') or '').strip()
+        suggestion = str(
+            issue.get('suggestion_override') or issue.get('suggestion') or ''
+        ).strip()
+        if len(original) > 80:
+            original = original[:80] + '…'
+        if len(suggestion) > 100:
+            suggestion = suggestion[:100] + '…'
+        rows.append(
+            '<li><span class="subtle">' + html_lib.escape(location) + '</span> '
+            + html_lib.escape(original) + ' → ' + html_lib.escape(suggestion) + '</li>'
+        )
+    return (
+        '<details class="list-card" style="background:#fff8f0;margin-top:12px">'
+        '<summary style="cursor:pointer;font-weight:700;color:#a15c00">'
+        f'另 {len(items)} 条原文未在正文定位到（疑似误报，不计入确认问题，展开核对）</summary>'
+        '<ul style="margin:12px 0 0;padding-left:20px;line-height:1.9;color:#7a5a2e">'
+        + ''.join(rows)
+        + '</ul></details>'
+    )
+
+
+
 def _report_issue_is_keeped_duplicate(left, right):
     left_text = f"{_issue_value(left, 'original_text', '')} {_issue_value(left, 'suggestion', '')}".lower()
     right_text = f"{_issue_value(right, 'original_text', '')} {_issue_value(right, 'suggestion', '')}".lower()
@@ -6605,15 +7432,27 @@ def _prefer_report_issue(left, right):
     return right if _issue_sort_key(right) < _issue_sort_key(left) else left
 
 
-def _report_resolve_chapter(issue, content):
+def _report_resolve_chapter(issue, content, section_index=None):
     rule = _report_rule(_issue_value(issue, 'rule', ''))
     original = str(_issue_value(issue, 'original_text', '') or '').strip()
+    # 确定性规则与大纲无关，必须先于 section_index 短路：视觉 issue 用 meta
+    # 里的物理页码、DNBSEQ 商标映射固定章节。否则外部直接调用本函数（不传
+    # section_index）时会被早返回吞掉，位置退化成空（PR223 引入的回归）。
     if rule == 'CHECKLIST-TRADEMARK' and original.upper() == 'DNBSEQ':
         return '1. Introduction'
     if rule == 'PDF-VISUAL-001':
         page_no = _issue_page_number(issue, content)
         if page_no:
             return f'第{page_no}页'
+    # 无可用大纲时不再用文本启发式猜章节（会产出假章节），只留上面的确定性规则。
+    if section_index is None:
+        return ''
+    if section_index:
+        page_no = _issue_page_number(issue, content)
+        if page_no:
+            toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
+            if toc_title:
+                return toc_title
 
     raw_existing = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
     existing = _format_issue_chapter(issue)
@@ -6622,9 +7461,12 @@ def _report_resolve_chapter(issue, content):
     start, _ = _report_issue_span(issue)
     if content and start is not None:
         chapter = extract_chapter(content, start)
-        if chapter and not re.search(r'\btable of contents\b|目录', chapter, re.IGNORECASE):
+        # 与 _report_location 同一口径：页眉/版权/图注/书名式文本不是章节，
+        # 否则「1.0 For Research Use Only」会从这条文本启发式路径再漏进报告。
+        if (chapter and _chapter_title_usable(chapter)
+                and not re.search(r'\btable of contents\b|目录', chapter, re.IGNORECASE)):
             return chapter
-    if existing != '-':
+    if existing != '-' and _chapter_title_usable(existing):
         return existing
     return ''
 
@@ -6729,7 +7571,7 @@ def _report_aggregate_suggestion(rule, suggestion):
     return suggestion or '-'
 
 
-def _aggregate_report_issues(issues, content):
+def _aggregate_report_issues(issues, content, section_index=None):
     buckets = {}
     passthrough = []
     for issue in sorted(issues, key=_issue_sort_key):
@@ -6751,7 +7593,7 @@ def _aggregate_report_issues(issues, content):
         rule = _report_rule(_issue_value(first, 'rule', ''))
         originals = _report_unique_values(_issue_value(member, 'original_text', '') for member in members)
         suggestions = _report_unique_values(_format_issue_suggestion(member) for member in members)
-        locations = _report_unique_values(_compact_report_location_text(_format_issue_location(member, content)) for member in members)
+        locations = _report_unique_values(_compact_report_location_text(_report_location(member, content, section_index)) for member in members)
         suggestion = suggestions[0] if len(suggestions) == 1 else '、'.join(suggestions)
         location_text = '、'.join(locations)
         if len(members) > len(locations) and location_text:
@@ -6777,7 +7619,72 @@ def _aggregate_report_issues(issues, content):
     return sorted(aggregated, key=_issue_sort_key)
 
 
-def _prepare_report_issues(issues, content):
+
+def _is_prose_chapter_text(text):
+    """章节字段是否是正文句子/图注，而非真章节标题。
+
+    实测 15 条假章节全部来自 issue.chapter（AI 把图注编号行/描述句当章节），
+    共同特征：句尾标点、描述动词短语、纯代号编号。真大纲标题 925 条中 0 条
+    带句尾标点，FAQ 例外标题走 PDF 大纲路径返回、不进本过滤。
+    """
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return False
+    # 句尾标点：真章节标题不带（925 真大纲 0 例外）；FAQ 问句走大纲路径。
+    if re.search(r"[。！？!?；;.!]$", s):
+        return True
+    # 描述句/图注：正文说明文字被当成章节。
+    if re.search(
+        r"图中标\S*部件|参考第\s*\d+\s*页|按下此按钮|连接电源电缆|"
+        r"可打开或关闭|均为\S+部件|详细说明参考",
+        s,
+    ):
+        return True
+    # 纯代号编号行（"3 FUSE2 FUSE1 ON"）：编号后全大写代号。
+    m = re.match(r"^\d{1,2}\s+(.+)$", s)
+    if m and len(s) <= 25 and re.fullmatch(r"[A-Z0-9\s]+", m.group(1)):
+        return True
+    return False
+
+
+def _report_location_status(issue, content):
+    """原文片段能否在文档正文中精确找到：located / unlocated / no_original。"""
+    original = re.sub(r"\s+", "", str(_issue_value(issue, 'original_text', '') or "")).lower()
+    if not original:
+        return 'no_original'
+    haystack = re.sub(r"\s+", "", str(content or "")).lower()
+    return 'located' if original in haystack else 'unlocated'
+
+
+
+def _is_spelling_like_original(issue):
+    """原文看起来是拼写错误/单词粘连/重复词 → 定位不到是问题本身，不是误报。
+
+    unlocated 折叠的本意是"原文在正文找不到，疑似误报"，但拼写类问题的
+    original_text 本来就是错的（Stereoseq / widebore / selfcheck / 重复词），
+    自然找不到。折叠这些会因果倒置，把真缺陷藏进折叠区。
+    """
+    original = str(_issue_value(issue, "original_text", "") or "").strip()
+    if not original:
+        return False
+    compact = re.sub(r"\s+", "", original)
+    # 单个紧凑词/代号（无空格）：拼写或粘连候选，如 Stereoseq / widebore /
+    # selfcheck / Stereoseq。纯数字编号（"1"）不算。
+    if " " not in original and len(compact) >= 3 and re.search(r"[A-Za-z]", compact):
+        return True
+    # 重复词：首词在后面再次出现（"Conventions used ... Conventions used"）
+    words = re.findall(r"[A-Za-z]{3,}", original)
+    if len(words) >= 5:
+        first = words[0].lower()
+        if first in [w.lower() for w in words[2:]]:
+            return True
+    # 词内粘连：两个以上小写词被拼在一起（wastecontainer / enzymesolution）
+    if re.search(r"[a-z]{4,}[A-Z][a-z]{3,}", original):
+        return True
+    return False
+
+
+def _prepare_report_issues(issues, content, section_index=None):
     issues = pipeline_select_review_issues(issues, status_filter=False)
     prepared = []
     for issue in issues:
@@ -6793,7 +7700,19 @@ def _prepare_report_issues(issues, content):
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
         item['audit_basis'] = _report_audit_basis(item)
-        item['chapter'] = _report_resolve_chapter(item, content)
+        item['chapter'] = _report_resolve_chapter(item, content, section_index)
+        item['location_status'] = _report_location_status(item, content)
+        # 原文在正文里根本定位不到，属更强的疑似误报证据：优先归入
+        # 「未定位」折叠区，不再走风格折叠，避免两条折叠口径互相吞并。
+        # 拼写错误/粘连类问题原文本身就是错的、自然定位不到，必须保留在
+        # 确认清单——这是问题本身，不是误报。
+        if (
+            not is_hold
+            and str(item.get('location_status') or '').lower() != 'unlocated'
+            and not _is_spelling_like_original(item)
+            and _is_subjective_style_issue(item)
+        ):
+            item['style_hint'] = True
         if not is_hold and _should_drop_low_value_ai_report_issue(item):
             continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
@@ -6813,7 +7732,7 @@ def _prepare_report_issues(issues, content):
                 break
         if not merged:
             prepared.append(item)
-    return _aggregate_report_issues(prepared, content)
+    return _aggregate_report_issues(prepared, content, section_index)
 
 
 def _should_drop_low_value_ai_report_issue(issue):
@@ -6847,6 +7766,7 @@ _HOLD_REASON_LABELS = {
     'pipeline:deterministic_rule_dropped': '确定性规则已拦截，保留留痕供复核',
     'visual:provider_unavailable': '需看页面渲染才能判定，视觉通道未配置',
     'ruled_fp:soft_filter': '命中已知误报特征，降权保留，待人工确认',
+    'style:subjective_rewrite': '风格改写建议，未计入确认问题',
 }
 
 
@@ -6857,6 +7777,7 @@ def _hold_reason_label(issue):
     if raw in _HOLD_REASON_LABELS:
         return _HOLD_REASON_LABELS[raw]
     for prefix, label in (
+        ('style:', '风格改写建议，未计入确认问题'),
         ('evidence:', '证据不足，待人工复核'),
         ('visual:', '需页面渲染核实，视觉通道未配置'),
         ('ruled_fp:', '命中已知误报特征，待人工确认'),
@@ -8326,48 +9247,93 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
         f'<tr><td>放行结论</td><td><span class="{verdict_class}">{html_lib.escape(str(verdict))}</span></td></tr>'
         '</tbody></table>'
         '<div class="summary-table-note">分级占比分母为已确认问题，维度分布见第四节汇总表。'
-        '待裁定疑点（HOLD）不进入本报告，在审核详情页逐项复核。</div>'
+        '待裁定疑点（HOLD）不计入问题总数与分级占比，仅在报告底部以注记提示条数，可在审核详情页逐项复核。</div>'
     )
 
 
-def _report_location(issue, content):
+def _report_location(issue, content, section_index=None):
     """报告专用位置：章节名 + PDF物理页。
 
-    普通 _format_issue_location 的章节启发式会把表格行（如 "1 EA 1 EA"、
-    "5 M NaCl solution"）误当章节。报告层只信任两类章节：
-      - 多级编号标题（N.N 及更深，如 3.2.2 Denaturation）
-      - 目录（TOC）里真实存在的标题
-    其余一律只显示 PDF 物理页，避免给出错误定位。
+    章节来源优先级：
+      ① PDF 大纲（物理页 -> 大纲标题），最权威；
+      ② 正文目录按页码兜底（大纲缺失或该页无条目时）；
+      ③ 可信形态的章节名（多级编号 / Step / 【】/ 单级编号 / 标准章节词），
+         且必须通过样板过滤，避免「1.0 For Research Use Only」这类假章节。
+    都没有时只显示 PDF 物理页。
     """
-    loc = str(_format_issue_location(issue, content) or '').strip()
     page_no = _issue_page_number(issue, content)
     page_text = f'第{page_no}页' if page_no else ''
+    if section_index and page_no:
+        toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
+        if toc_title:
+            return f'{toc_title}（{page_text}）' if page_text else toc_title
+    if section_index is None:
+        # 该文档明确没有可用大纲：只用正文目录兜底，不信 AI 猜的章节名，
+        # 否则会产出「1.0 For Research Use Only（第3页）」这类假章节。
+        toc_heading = _toc_page_to_heading(content, page_no) if (page_no and content) else ""
+        if toc_heading:
+            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
+        return page_text or '-'
+
+    loc = str(_format_issue_location(issue, content) or '').strip()
     m = re.match(r'^(.+?)（第\d+页）$', loc)
     chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
+    chapter = re.sub(r'\s+\d{1,3}$', '', chapter).strip()
     toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
+    outline_titles = set()
+    if isinstance(section_index, dict):
+        for items in section_index.values():
+            for item in items:
+                if isinstance(item, (tuple, list)) and len(item) == 2:
+                    outline_titles.add(_normalize_toc_title(str(item[1])))
+    # 多级编号只是"像章节"的必要条件，不是充分条件：页眉
+    # "1.0 For Research Use Only" 也匹配 ^\d+\.\d+，必须再过样板标题过滤，
+    # 否则报告会显示假章节。
     chapter_ok = bool(
         chapter
         and not _is_table_cell_like(chapter)
-        and (re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', chapter)
-             or _normalize_toc_title(chapter) in toc
-             or re.match(r'^(?:Chapter|Section)\b', chapter, re.IGNORECASE))
+        and _chapter_title_usable(chapter)
+        and not _is_prose_chapter_text(chapter)
+        and _chapter_form_trusted(chapter, toc)
+        and _chapter_outline_consistent(chapter, outline_titles)
     )
     if chapter_ok:
-        return f'{html_lib.escape(chapter)}（{page_text}）' if page_text else html_lib.escape(chapter)
-    # 原始 chapter 字段若本身是可信多级编号，也可用
+        return f'{chapter}（{page_text}）' if page_text else chapter
+    # 原始 chapter 字段：可信形态同样放行（含无编号的标准章节名）
     raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    if raw and re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', raw) and not _is_table_cell_like(raw):
-        return f'{html_lib.escape(raw)}（{page_text}）' if page_text else html_lib.escape(raw)
-    # 按页兜底：取本页/前页的结构标题，仍要求多级编号或 TOC 命中
+    raw = re.sub(r'\s+\d{1,3}$', '', raw).strip()
+    if (raw and raw != chapter and not _is_table_cell_like(raw)
+            and _chapter_title_usable(raw) and _chapter_form_trusted(raw, toc) and not _is_prose_chapter_text(raw)            and _chapter_outline_consistent(raw, outline_titles)):
+        return f'{raw}（{page_text}）' if page_text else raw
+    # 正文目录按页码兜底（大纲存在但该页无条目时）
+    if page_no and content:
+        toc_heading = _toc_page_to_heading(content, page_no)
+        if toc_heading:
+            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
+    # 按页兜底：取本页/前页的结构标题
     for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
         heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
         heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if heading and not _is_table_cell_like(heading) and (
-            re.match(r'^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S', heading)
-            or _normalize_toc_title(heading) in toc
-        ):
-            return f'{html_lib.escape(heading)}（{page_text}）' if page_text else html_lib.escape(heading)
+        if (heading and not _is_table_cell_like(heading)
+                and _chapter_title_usable(heading) and _chapter_form_trusted(heading, toc) and not _is_prose_chapter_text(heading)                and _chapter_outline_consistent(heading, outline_titles)):
+            return f'{heading}（{page_text}）' if page_text else heading
     return page_text or '-'
+
+
+def _hold_note_html(hold_issues):
+    total = len(hold_issues or [])
+    if not total:
+        return ''
+    quota = sum(
+        1 for issue in hold_issues
+        if str(_issue_value(issue, 'hold_reason', '') or '') == 'page_quota'
+    )
+    extra = f"，其中 {quota} 条因每页问题配额未展开" if quota else ""
+    return (
+        f'<div class="summary-table-note" style="margin-bottom:14px">'
+        f'另有 {total} 条问题处于待确认（HOLD）状态{extra}，'
+        f'不计入下方详细列表；可在平台待确认清单中人工复核。</div>'
+    )
 
 
 def _build_severity_standard_html():
@@ -8801,14 +9767,31 @@ def _generate_review_html_content(review, doc, issues):
     doc_name = doc.filename if doc else f"文档{review.document_id}"
     content = getattr(doc, 'content', '') if doc else ''
     metadata = _extract_document_metadata(doc, content)
-    all_report_issues = _prepare_report_issues(issues, content)
+    section_index = _build_pdf_section_index(doc)
+    page_texts = _build_pdf_page_texts(doc)
+    all_report_issues = _prepare_report_issues(issues, content, section_index)
+    style_issues = [
+        issue for issue in all_report_issues
+        if issue.get('style_hint')
+    ]
+    unlocated_issues = [
+        issue for issue in all_report_issues
+        if str(issue.get('publish_state') or '').lower() != 'hold'
+        and not issue.get('style_hint')
+        and str(issue.get('location_status') or '').lower() == 'unlocated'
+        and not _is_spelling_like_original(issue)
+    ]
     hold_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() == 'hold'
+        and not issue.get('style_hint')
     ]
     report_issues = [
         issue for issue in all_report_issues
         if str(issue.get('publish_state') or '').lower() != 'hold'
+        and not issue.get('style_hint')
+        and not (str(issue.get('location_status') or '').lower() == 'unlocated'
+                 and not _is_spelling_like_original(issue))
     ]
     summary_rows = sorted(
         _build_problem_summary_rows(report_issues),
@@ -8857,10 +9840,12 @@ def _generate_review_html_content(review, doc, issues):
         .card-hold {{ background: linear-gradient(135deg, #7c3aed, #a78bfa); }}
         .callout {{ border: 1px solid #cfe0f5; border-radius: 18px; padding: 18px 20px; background: linear-gradient(180deg, #f8fbff, #f1f6fc); line-height: 1.8; color: #2a4365; }}
         .issue {{ border: 1px solid #e4e7ed; border-radius: 18px; padding: 18px 20px; margin: 12px 0; background: #fff; box-shadow: 0 6px 18px rgba(15, 35, 60, 0.04); }}
-        .issue.confirmed {{ border-left: 5px solid #67c23a; background: #f0f9eb; }}
-        .issue.false_positive {{ border-left: 5px solid #909399; background: #f4f4f5; opacity: 0.7; }}
-        .issue.ignored {{ border-left: 5px solid #c0c4cc; background: #fafafa; opacity: 0.6; }}
-        .issue.pending {{ border-left: 5px solid var(--serious); }}
+        /* 去掉 issue 卡片左侧的彩色竖条（pending 时为橙色，像大括号，
+           且只在部分状态出现，容易被误读为额外标记）。统一用普通边框，
+           状态仍由右上角 badge 表达。 */
+        .issue.confirmed {{ background: #f0f9eb; }}
+        .issue.false_positive {{ background: #f4f4f5; opacity: 0.7; }}
+        .issue.ignored {{ background: #fafafa; opacity: 0.6; }}
         .issue-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
         .issue-title {{ font-weight: bold; color: #303133; }}
         .badge-dimension {{ display: inline-block; padding: 2px 8px; border-radius: 10px; background: #eef6ff; color: #174e83; font-size: 12px; font-weight: 700; }}
@@ -8988,6 +9973,9 @@ def _generate_review_html_content(review, doc, issues):
         </table>
         <h3>详细问题列表</h3>
 """
+    html += _hold_note_html(hold_issues)
+    html += _style_suggestion_html(style_issues)
+    html += _unlocated_issue_html(unlocated_issues)
 
     if not report_issues:
         html += '<div class="empty">未发现任何问题</div>'
@@ -9026,8 +10014,9 @@ def _generate_review_html_content(review, doc, issues):
                     <span class="badge {status_class}">{status_text}</span>{manual_badge}
                 </div>
             </div>
-            <div class="issue-field"><span class="issue-label">位置:</span> {_report_location(issue, content)}</div>
-            <div class="issue-field"><span class="issue-label">原文片段:</span> <span class="context">{_highlight_issue_context(issue)}</span></div>
+            <div class="issue-field"><span class="issue-label">位置:</span> {html_lib.escape(_report_location(issue, content, section_index))}</div>
+            {_snippet_field_html(issue, page_texts)}
+            {_location_status_html(issue)}
             <div class="issue-field"><span class="issue-label">问题说明:</span> {html_lib.escape(_format_issue_description(issue))}</div>
             <div class="issue-field"><span class="issue-label">审核依据:</span> {html_lib.escape(_issue_value(issue, 'audit_basis', '-') or '-')}</div>
             {example_html}
@@ -9036,7 +10025,8 @@ def _generate_review_html_content(review, doc, issues):
 
     html += f"""
         </div>
-        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。</div>
+        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。<br>
+        上方问题总数不含两类折叠区：①「表达与句式」建议，需逐条判断是否采纳；②「原文未在正文定位到」的疑似误报，需展开核对。两类均保留在文末折叠区，均不计入上方问题总数。</div>
         <div class="footer">审核工具：WorkBuddy（AI 文档审核） | 由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
     </div>
 </body>
@@ -11130,6 +12120,14 @@ def _run_safety_compliance_audit(content, document_language='en'):
     for match in hazard_pattern.finditer(normalized):
         window = normalized[max(0, match.start() - 80):min(len(normalized), match.end() + 80)]
         if re.search(r'WARNING|CAUTION|DANGER|警告|注意|危险', window, re.IGNORECASE):
+            continue
+        # 风险词后紧跟伤害/防护描述（"Laser radiation can cause eye injury"），
+        # 本身已是警示语句，只是没有 WARNING: 前缀——不再报"缺少警示标题"。
+        # 实测 45 号报告 fatal #0001 即此类误报。
+        after = normalized[match.end(): match.end() + 120]
+        if re.search(r'\b(?:can|may|could|will)\s+(?:cause|result\s+in|lead\s+to|result)\b'
+                     r'|\b(?:injury|burns?|hazard|damage|harm|dangerous)\b'
+                     r'|可能(?:导致|造成|引起)|会(?:造成|导致)', after, re.IGNORECASE):
             continue
         if _hazard_has_enclosing_safety_label(normalized, match.start(), content):
             continue
@@ -14148,6 +15146,7 @@ async def remove_false_positive_memory(
 @router.post("/{review_id}/cancel")
 async def cancel_review_task(
     review_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
@@ -14156,8 +15155,11 @@ async def cancel_review_task(
     if not review or review.status not in ("running", "queued"):
         raise HTTPException(status_code=400, detail="当前审核不在进行中")
 
+    client_ip = request.client.host if request.client else ""
+    operator = getattr(current_user, "username", "") or "unknown"
+    message = f"用户已停止审核（操作人={operator}，IP={client_ip or 'unknown'}）"
     request_review_cancel(review.id)
-    review = _mark_review_as_cancelled(db, review)
+    review = _mark_review_as_cancelled(db, review, message=message)
     return {
         "review_id": review.id,
         "status": "cancelled",
@@ -15574,6 +16576,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
         validation_dropped = _stage_input_counts.get("dedup_and_validation", len(issues)) - len(issues)
         _end_stage("dedup_and_validation", output_count=len(issues), dropped_count=validation_dropped)
 
+        # B1：块级结果落库前做全文聚合，标出"需全文通改"，不新增 issue。
+        try:
+            from app.review_engine.accuracy_upgrades import annotate_cross_chunk_occurrences
+            issues = annotate_cross_chunk_occurrences(issues)
+        except Exception as _agg_exc:
+            print(f"[审核] 全文聚合复核失败(非致命): {_agg_exc}")
+
         if str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and not snippet_review:
             # 第二次回填：_finalize_review_issues 会丢弃/重排部分 issue，
             # 过滤后新产生的 issue 需要再补一次；函数本身幂等（已有页码的直接跳过）。
@@ -15721,7 +16730,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             persisted_position = _decode_issue_position(issue.get("position", ""))
             persisted_position.update({
                 key: issue.get(key)
-                for key in ("evidence", "position_object", "visual_verification", "source_format", "target_status", "rejected_reason")
+                for key in ("evidence", "position_object", "visual_verification", "source_format",
+                            "target_status", "rejected_reason", "cross_chunk_pages",
+                            "cross_chunk_group_id", "cross_chunk_count")
                 if issue.get(key) not in (None, "", {}, [])
             })
             if issue.get("check_type"):
@@ -16297,6 +17308,16 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
 
     # 问题明细样本：位置/页码/原文与审核报告同源，确保三处口径一致。
     doc_content_map = {review.id: (getattr(doc, 'content', '') or '') for review, doc, _ in rows}
+    doc_obj_map = {review.id: doc for review, doc, _ in rows}
+    section_index_cache = {}
+
+    def _section_index_for(review_id):
+        if review_id not in section_index_cache:
+            _doc = doc_obj_map.get(review_id)
+            section_index_cache[review_id] = (
+                _build_pdf_section_index(_doc) if _doc is not None else {}
+            )
+        return section_index_cache[review_id]
     doc_name_map = {
         review.id: str(getattr(doc, 'filename', '') or '') for review, doc, _ in rows
     }
@@ -16318,7 +17339,12 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
             continue
         sample_keys.add(key)
         report_issue = _report_issue_to_dict(issue)
-        location = _report_location(report_issue, doc_content_map.get(issue.review_id, ''))
+        # 与审核报告同源：传入 PDF 大纲索引，避免仪表盘退回纯页码、丢失章节名。
+        location = _report_location(
+            report_issue,
+            doc_content_map.get(issue.review_id, ''),
+            _section_index_for(issue.review_id),
+        )
         issue_samples.append({
             'review_id': issue.review_id,
             'document_name': doc_name_map.get(issue.review_id, ''),
@@ -17916,7 +18942,12 @@ async def generate_report(
         html_content = _generate_excel_review_html_content(review, document, issues)
     else:
         html_content = _generate_review_html_content(review, document, issues)
-    return {"content": html_content, "format": "html"}
+    return {
+        "content": html_content,
+        "format": "html",
+        "review_id": review_id,
+        "document_name": getattr(document, "filename", "") or "",
+    }
 
 
 @router.get("/{review_id}/aggregated-report")

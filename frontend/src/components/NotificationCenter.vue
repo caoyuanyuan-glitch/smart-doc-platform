@@ -97,16 +97,25 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* 与顶栏 .ai-status-chip / .ai-token-chip 保持同一胶囊样式，避免通知按钮像裸文字 */
 .notification-chip {
+  height: 30px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  background: transparent;
-  border: 0;
-  color: inherit;
+  gap: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  padding: 0 12px;
+  margin-right: 14px;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 12px;
+  font-weight: 700;
   cursor: pointer;
-  font-size: 13px;
-  padding: 4px 6px;
+  white-space: nowrap;
+}
+.notification-chip:hover {
+  background: rgba(255, 255, 255, 0.22);
 }
 .notification-panel { max-height: 420px; overflow: auto; }
 .notification-header {
@@ -140,9 +149,12 @@ onUnmounted(() => {
 .notification-content {
   font-size: 12px;
   color: #606266;
+  line-height: 1.5;
+  /* 通知含文档名+说明，单行会被文档名挤掉后半句；允许两行 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .notification-time { font-size: 11px; color: #a8abb2; margin-top: 2px; }
 </style>
