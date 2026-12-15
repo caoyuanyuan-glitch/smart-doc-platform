@@ -3326,14 +3326,70 @@ function issuePageLabel(issue) {
   return page ? `第${page}页` : ''
 }
 
+// 章节字段是否像正文句子/图注（不是真章节标题）——与报告 _is_prose_chapter_text 对齐。
+function isProseChapterText(text) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!s) return false
+  // 句尾标点：真章节标题不带；FAQ 问句走大纲路径不经过这里。
+  if (/[。！？!?；;.!]$/.test(s)) return true
+  if (/图中标\S*部件|参考第\s*\d+\s*页|按下此按钮|连接电源电缆|可打开或关闭|均为\S+部件|详细说明参考/.test(s)) return true
+  // 纯代号编号行（"3 FUSE2 FUSE1 ON"）：编号后全大写代号。
+  const m = s.match(/^\d{1,2}\s+(.+)$/)
+  if (m && s.length <= 25 && /^[A-Z0-9\s]+$/.test(m[1])) return true
+  return false
+}
+
+// 章节标题形态是否可信——与报告 _chapter_form_trusted / _chapter_title_usable 对齐。
+// 放行：多级编号、Chapter/Section、第N章、Step N、【小节】、单级编号标题、标准章节词。
+// 拒绝：样板句（For Research Use Only 等）、表格行、图注视图、正文句子。
+function chapterFormTrusted(text) {
+  let s = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!s || s.length > 80) return false
+  if (/^(?:contents|table of contents|目录|index|索引)$/i.test(s)) return false
+  if (/for research use only|research use only|for in vitro diagnostic|all rights reserved|版权所有|仅供科研|印刷|printed in/i.test(s)) return false
+  if (/^[\d\s.．]+$/.test(s)) return false
+  if (/^(?:top|front|rear|back|left|right|side|bottom|exploded|axonometric)\s+view|^(?:前视图|后视图|俯视图|仰视图|左视图|右视图|爆炸图|轴测图|结构示意图)/i.test(s)) return false
+  if (s.length >= 10 && /使用说明书|操作手册|产品说明书|user manual|user guide|instruction manual/i.test(s)) return false
+  if (isProseChapterText(s)) return false
+  if (s.length <= 12 && /[×%‰]/.test(s)) return false
+  if (/[,;，；]/.test(s) && (s.match(/[A-Za-z]+/g) || []).length >= 4) return false
+  // 带页码尾巴的脏值（"7 软件激活 9"）：剥掉尾巴再判形态。
+  s = s.replace(/\s+\d{1,3}$/, '').trim()
+  if (!s) return false
+  if (/^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S/.test(s)) return true
+  if (/^(?:Chapter|Section)\b/i.test(s)) return true
+  if (/^第\s*\d+\s*[章节篇]/.test(s)) return true
+  if (/^Step\s*\d+(?:\.\d+)*\b/i.test(s)) return true
+  if (/^[【\[]([^】\]]{2,40})[】\]]$/.test(s)) return true
+  // 单级编号标题（"9 命令速查"）：排除单位行（"1 EA 1 EA"）与物料号行。
+  const m = s.match(/^(\d{1,2})[\s、.．]+(\S.*)$/)
+  if (m && s.length <= 40) {
+    const token = m[2].trim()
+    const first = token ? token.split(' ')[0] : ''
+    if (first
+      && !/^[A-Za-z]{1,3}$/.test(first)
+      && !/Test\/Kit|Cat\.?\s*No|\d{3}-\d{6}/i.test(s)
+      && (/^[\u4e00-\u9fff]/.test(token) || first.length >= 4)) {
+      return true
+    }
+  }
+  const exactTitles = ['introduction', 'overview', 'preface', 'appendix', 'contents', 'index', 'maintenance', 'installation', 'operation', 'storage', 'transport', 'disposal', 'safety', 'specifications', 'principle', 'materials', 'equipment', 'limitations', '前言', '概述', '简介', '附录', '目录', '安全', '安装', '操作', '维护', '保养', '储存', '存储', '运输', '废弃', '规格', '原理', '材料', '设备', '限制', '术语']
+  const low = s.toLowerCase().replace(/^[\s:：\-—]+|[\s:：\-—]+$/g, '')
+  if (exactTitles.includes(low)) return true
+  if (s.length <= 50 && (s.match(/[A-Za-z]+/g) || []).length <= 8) {
+    const standardWords = ['intended use', 'intended purpose', 'instructions for use', 'revision history', 'ordering information', 'troubleshooting', 'technical specification', 'system overview', 'about this guide', 'about the manual', 'symbols and conventions', '预期用途', '预期使用', '预期目的', '注意事项', '警示说明', '主要组成', '组成清单', '故障排除', '故障诊断', '技术参数', '性能参数', '规格参数', '符号说明', '符号定义', '修订记录', '版本记录', '订购信息', '免责声明', '常见问题', '使用说明', '操作说明', '安装说明', '维护保养', '储存条件', '运输条件', '废弃处理', '安全须知', '安全信息']
+    const lowered = s.toLowerCase()
+    if (standardWords.some((w) => lowered.includes(w))) return true
+  }
+  return false
+}
+
 function issueChapterLabel(issue) {
   const chapter = String(issue?.chapter || '').trim()
   const pageText = issuePageLabel(issue)
-  // 只信任多级编号标题（N.N+）或 Chapter/Section；表格片段（1 EA 1 EA、
-  // 5 M NaCl solution、200 µL/tube×1）不能当章节名。与报告口径一致。
-  const trustworthy = chapter
-    && /^\d+\.\d+(?:\.\d+)*(?:[\).])?\s+\S/.test(chapter)
-    || /^(?:Chapter|Section)\b/i.test(chapter)
+  // 与报告 _report_location 同口径：多级编号 / Chapter / 标准章节词（Safety 等）都可信，
+  // 仅过滤表格片段、图注、正文句子与样板句，避免详情页把合法章节砍成纯页码。
+  const trustworthy = chapter && chapterFormTrusted(chapter)
   if (trustworthy) return pageText ? `${chapter}（${pageText}）` : chapter
   return pageText || '-'
 }
