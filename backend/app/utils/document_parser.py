@@ -1,11 +1,14 @@
 import os
 import re
+import shutil
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from docx import Document as DocxDocument
 import markdown
 from app.utils.file_utils import read_file_safe as _read_file_safe
+from app.utils.office_convert import LEGACY_OFFICE_TO_OOXML, legacy_bytes_to_ooxml
 
 
 @dataclass
@@ -405,16 +408,28 @@ def parse_markdown(file_path):
         raise ValueError(f"MD解析失败: {str(e)}")
 
 def parse_dita_zip(file_path):
+    """Read text from a DITA/XLIFF package, skipping non-translatable members."""
     try:
-        text = ""
+        chunks = []
         with zipfile.ZipFile(file_path, 'r') as zip_ref:
             for name in zip_ref.namelist():
-                if name.endswith('.dita') or name.endswith('.xml'):
-                    with zip_ref.open(name) as f:
-                        content = f.read().decode('utf-8')
-                        root = ET.fromstring(content)
-                        text += ' '.join(root.itertext()) + "\n"
-        return text.strip()
+                if name.endswith("/"):
+                    continue
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in {'.dita', '.ditamap', '.xml', '.xlf', '.xliff'}:
+                    continue
+                try:
+                    raw = zip_ref.read(name)
+                    root = ET.fromstring(raw)
+                except Exception:
+                    continue
+                root_name = str(getattr(root, "tag", "")).rsplit("}", 1)[-1]
+                if root_name == "xliff":
+                    # Read only <source> so existing <target> text is excluded.
+                    chunks.extend(_iter_xliff_source_texts(root))
+                elif ext in {'.dita', '.ditamap'} or root_name in DITA_ROOT_ELEMENTS:
+                    chunks.append(' '.join(root.itertext()).strip())
+        return "\n".join(chunk for chunk in chunks if chunk).strip()
     except Exception as e:
         raise ValueError(f"DITA ZIP解析失败: {str(e)}")
 
@@ -581,38 +596,64 @@ def parse_pptx(file_path):
     except Exception as e:
         raise ValueError(f"PPTX解析失败: {str(e)}")
 
+_XLIFF_NAMESPACES = (
+    "urn:oasis:names:tc:xliff:document:1.2",
+    "urn:oasis:names:tc:xliff:document:2.0",
+)
+
+DITA_ROOT_ELEMENTS = {
+    "topic",
+    "concept",
+    "task",
+    "reference",
+    "map",
+    "bookmap",
+    "glossary",
+    "troubleshooting",
+    "subjectScheme",
+    "learningAssessment",
+    "learningOverview",
+    "learningContent",
+    "learningSummary",
+}
+
+
+def _xliff_namespace_of(root) -> str:
+    tag = getattr(root, "tag", "")
+    if isinstance(tag, str) and tag.startswith("{"):
+        namespace = tag[1:].split("}", 1)[0]
+        if namespace in _XLIFF_NAMESPACES:
+            return namespace
+        raise ValueError(f"无法识别 XLIFF 命名空间: {namespace}")
+    if isinstance(tag, str) and tag.rsplit("}", 1)[-1] == "xliff":
+        # Tools such as PTC megalink emit XLIFF without xmlns; the elements
+        # really have no namespace, so match them unqualified.
+        return ""
+    version = str(root.get("version") or "").strip()
+    if version.startswith("2"):
+        return "urn:oasis:names:tc:xliff:document:2.0"
+    return "urn:oasis:names:tc:xliff:document:1.2"
+
+
+def _iter_xliff_source_texts(root):
+    namespace = _xliff_namespace_of(root)
+    source_tag = f"{{{namespace}}}source" if namespace else "source"
+    texts = []
+    for source in root.iter(source_tag):
+        if source.text and source.text.strip():
+            texts.append(source.text.strip())
+    return texts
+
+
 def parse_xlf(file_path):
     try:
         tree = ET.parse(file_path)
-        root = tree.getroot()
-        ns = {"xliff": "urn:oasis:names:tc:xliff:document:1.2"}
-
-        texts = []
-        for tu in root.iter("{urn:oasis:names:tc:xliff:document:1.2}trans-unit"):
-            source = tu.find("{urn:oasis:names:tc:xliff:document:1.2}source")
-            if source is not None and source.text:
-                texts.append(source.text.strip())
-
-        if not texts:
-            for source in root.iter("{urn:oasis:names:tc:xliff:document:1.2}source"):
-                if source.text and source.text.strip():
-                    texts.append(source.text.strip())
-        
+        texts = _iter_xliff_source_texts(tree.getroot())
         return "\n".join(texts) if texts else ""
     except Exception as e:
         try:
             content = _read_file_safe(file_path)
-            root = ET.fromstring(content)
-            texts = []
-            xliff_ns = "urn:oasis:names:tc:xliff:document:1.2"
-            for tu in root.iter(f"{{{xliff_ns}}}trans-unit"):
-                source = tu.find(f"{{{xliff_ns}}}source")
-                if source is not None and source.text:
-                    texts.append(source.text.strip())
-            if not texts:
-                for source in root.iter(f"{{{xliff_ns}}}source"):
-                    if source.text and source.text.strip():
-                        texts.append(source.text.strip())
+            texts = _iter_xliff_source_texts(ET.fromstring(content))
             return "\n".join(texts) if texts else ""
         except Exception:
             raise ValueError(f"XLF解析失败: {str(e)}")
@@ -620,6 +661,8 @@ def parse_xlf(file_path):
 def parse_file(file_path):
     ext = os.path.splitext(file_path)[1].lower()
     
+    if ext in LEGACY_OFFICE_TO_OOXML:
+        return _parse_legacy_office(file_path, ext)
     if ext == '.pdf':
         return parse_pdf(file_path)
     elif ext == '.docx':
@@ -628,7 +671,7 @@ def parse_file(file_path):
         return parse_markdown(file_path)
     elif ext == '.zip':
         return parse_dita_zip(file_path)
-    elif ext == '.dita':
+    elif ext in {'.dita', '.ditamap', '.xml'}:
         return parse_dita(file_path)
     elif ext == '.xls':
         return parse_xls(file_path)
@@ -636,7 +679,7 @@ def parse_file(file_path):
         return parse_xlsx(file_path)
     elif ext == '.pptx':
         return parse_pptx(file_path)
-    elif ext == '.xlf':
+    elif ext in {'.xlf', '.xliff'}:
         return parse_xlf(file_path)
     elif ext == '.txt':
         return parse_text(file_path)
@@ -647,8 +690,25 @@ def parse_file(file_path):
     else:
         raise ValueError(f"不支持的文件格式: {ext}")
 
+
+def _parse_legacy_office(file_path, ext):
+    """Read legacy .doc/.ppt/.xls by converting to OOXML first."""
+    with open(file_path, 'rb') as handle:
+        raw = handle.read()
+    converted = legacy_bytes_to_ooxml(raw, ext, LEGACY_OFFICE_TO_OOXML[ext])
+    work_dir = tempfile.mkdtemp(prefix="legacy_parse_")
+    try:
+        staged = os.path.join(work_dir, f"document.{LEGACY_OFFICE_TO_OOXML[ext]}")
+        with open(staged, 'wb') as handle:
+            handle.write(converted)
+        return parse_file(staged)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
 def get_file_type(file_path):
     ext = os.path.splitext(file_path)[1].lower()
+    if ext in LEGACY_OFFICE_TO_OOXML:
+        return ext.replace('.', '')
     if ext == '.pdf':
         return 'pdf'
     elif ext == '.docx':
@@ -659,13 +719,17 @@ def get_file_type(file_path):
         return 'dita'
     elif ext == '.dita':
         return 'dita'
+    elif ext == '.ditamap':
+        return 'ditamap'
+    elif ext == '.xml':
+        return 'xml'
     elif ext == '.xls':
         return 'xlsx'
     elif ext == '.xlsx':
         return 'xlsx'
     elif ext == '.pptx':
         return 'pptx'
-    elif ext == '.xlf':
+    elif ext in {'.xlf', '.xliff'}:
         return 'xlf'
     elif ext == '.txt':
         return 'txt'

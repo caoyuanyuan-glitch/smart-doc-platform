@@ -209,6 +209,16 @@ class TranslationBilingualExportTest(unittest.TestCase):
         doc = next(item for item in response.json() if item["id"] == doc_id)
         self.assertTrue(doc["bilingual_available"])
 
+    def test_list_docs_hides_bilingual_for_unsupported_types(self):
+        doc_id = self._create_doc(filename="notes.txt", file_type="txt")
+        response = self.client.get(
+            "/api/translation/docs",
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(response.status_code, 200)
+        doc = next(item for item in response.json() if item["id"] == doc_id)
+        self.assertFalse(doc["bilingual_available"])
+
     def test_list_docs_exposes_usage_counts_and_memory_matches(self):
         memory_matches = [
             {

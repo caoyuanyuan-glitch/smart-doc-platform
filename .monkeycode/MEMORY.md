@@ -72,6 +72,8 @@ Git 与自检工作流
   - 当前工作区前端预览启动使用 `cd /workspace/frontend && npm run dev -- --host 0.0.0.0 --port 5173`
   - 当前工作区后端语法校验使用 `cd /workspace/backend && python3 -m compileall app`
   - 后台终端（`background_terminal_create`）的 shell 里没有 `python`，需使用 `python3`；前端 `npm run build` 必须先跑过一次 `npm ci`，否则报 `vite: not found`
+  - 本机直连 pypi.org 与 registry.npmjs.org 会被 TLS 阻断，安装依赖改用镜像：`pip3 install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt pytest httpx`、`npm ci --registry=https://registry.npmmirror.com`
+  - 文档翻译的旧版 Office 格式（`.doc/.ppt/.xls`）依赖 LibreOffice 做 OOXML 双向转换，安装命令：`DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress libreoffice-calc`；转换通过 `soffice --headless --convert-to <ext>`，可用环境变量 `SOFFICE_BIN` 覆盖可执行文件路径
 
 产品型号与编号空格规则
 - Date: 2026-06-24

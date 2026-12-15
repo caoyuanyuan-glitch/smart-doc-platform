@@ -2,6 +2,8 @@ from sqlalchemy import Column, Integer, String, DateTime, Text
 from app.database import Base
 from datetime import datetime
 
+BILINGUAL_FILE_TYPES = {"docx", "doc", "xlsx", "xls", "xlsm", "xltx", "xltm", "pptx", "ppt"}
+
 
 class TranslationDoc(Base):
     __tablename__ = "translation_docs"
@@ -40,6 +42,11 @@ class TranslationDoc(Base):
 
     @property
     def bilingual_available(self) -> bool:
+        file_type = str(self.file_type or "").replace(".", "").strip().lower()
+        if not file_type:
+            file_type = str(self.filename or "").rsplit(".", 1)[-1].strip().lower()
+        if file_type not in BILINGUAL_FILE_TYPES:
+            return False
         if str(self.bilingual_pairs or "").strip():
             return True
         return bool(str(self.original_content or "").strip() and str(self.translated_content or "").strip())

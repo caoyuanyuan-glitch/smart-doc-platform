@@ -49,6 +49,12 @@ from app.models.knowledge import KnowledgeFile
 from app.models.memory import MemoryBank
 from app.models.translation_doc import TranslationDoc
 from app.utils.document_parser import parse_file, parse_xlsx_textual_content
+from app.utils.office_convert import (
+    LEGACY_OFFICE_TO_OOXML,
+    OOXML_TO_LEGACY_OFFICE,
+    convert_with_soffice,
+    ooxml_bytes_to_legacy,
+)
 from app.utils.ai_client import ai_client
 from app.utils.file_utils import read_file_safe
 from app.utils.runtime_paths import runtime_memory_seed_dir, repo_seed_dir
@@ -61,9 +67,15 @@ router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
 UPLOAD_DIR = "./static/uploads/translation"
 TRANSLATION_OUTPUT_DIR = "./static/translations"
-UNSUPPORTED_TRANSLATION_EXTENSIONS = {".dita", ".zip"}
+# DITA topics/maps and DITA packages are handled by _translate_dita_xml; nothing
+# is blocked here. Keeping the (empty) set lets new formats fall through to the
+# explicit dispatch below instead of being rejected at upload time.
+UNSUPPORTED_TRANSLATION_EXTENSIONS: set[str] = set()
+DITA_TRANSLATION_EXTENSIONS = {".dita", ".ditamap", ".xml"}
+XLIFF_TRANSLATION_EXTENSIONS = {".xlf", ".xliff"}
 IMAGE_TRANSLATION_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 WRITABLE_MEMORY_FILE_TYPES = {"xlsx", "xlsm", "xltx", "xltm", "csv", "tsv"}
+
 
 _translate_tasks = {}
 _translate_tasks_lock = threading.Lock()
@@ -207,13 +219,29 @@ def _read_translation_file_preview(doc: TranslationDoc, variant: str = "monoling
     if not os.path.exists(output_path):
         return ""
 
+    ext = os.path.splitext(output_path)[1].lower()
+    preview_path = output_path
+    preview_cleanup = ""
+    if ext in LEGACY_OFFICE_TO_OOXML:
+        try:
+            preview_cleanup = tempfile.mkdtemp(prefix="legacy_preview_")
+            preview_path = _convert_office_format(
+                output_path, LEGACY_OFFICE_TO_OOXML[ext], preview_cleanup
+            )
+        except Exception:
+            if preview_cleanup:
+                shutil.rmtree(preview_cleanup, ignore_errors=True)
+            return str(doc.translated_preview or "")
     try:
-        return parse_file(output_path)
+        return parse_file(preview_path)
     except Exception:
         try:
-            return read_file_safe(output_path)
+            return read_file_safe(preview_path)
         except Exception:
             return str(doc.translated_preview or "")
+    finally:
+        if preview_cleanup:
+            shutil.rmtree(preview_cleanup, ignore_errors=True)
 
 
 def _docx_bytes_text(content: bytes) -> str:
@@ -294,6 +322,19 @@ def _translation_source_entries(doc: TranslationDoc) -> list[dict]:
     file_type = _translation_doc_file_type(doc)
     if not path:
         return []
+    legacy_ooxml = LEGACY_OFFICE_TO_OOXML.get(f".{file_type}")
+    legacy_workdir = ""
+    if legacy_ooxml:
+        # Legacy binary Office formats must be converted before their text can
+        # be read by python-docx/openpyxl, keeping self-check coverage accurate.
+        try:
+            legacy_workdir = tempfile.mkdtemp(prefix="legacy_selfcheck_")
+            path = _convert_office_format(path, legacy_ooxml, legacy_workdir)
+            file_type = legacy_ooxml
+        except Exception as exc:
+            logger.warning("旧格式自检转换失败: %s", exc)
+            shutil.rmtree(legacy_workdir, ignore_errors=True)
+            return []
     try:
         if file_type == "docx":
             from docx import Document
@@ -341,6 +382,10 @@ def _translation_source_entries(doc: TranslationDoc) -> list[dict]:
             return entries
     except Exception as exc:
         logger.warning("自检收集原文段落失败: %s", exc)
+        return []
+    finally:
+        if legacy_workdir:
+            shutil.rmtree(legacy_workdir, ignore_errors=True)
     return []
 
 
@@ -1028,8 +1073,38 @@ def _render_bilingual_export(
 ) -> tuple[bytes, str]:
     """Export bilingual output in the source format, keeping its layout intact."""
     file_type = _translation_doc_file_type(doc)
+    source_path = _translation_source_path(doc)
+    working_type = LEGACY_OFFICE_TO_OOXML.get(f".{file_type}", file_type)
+    working_source = source_path
+    legacy_workdir = ""
+    if working_type != file_type and source_path:
+        try:
+            legacy_workdir = tempfile.mkdtemp(prefix="legacy_bilingual_")
+            working_source = _convert_office_format(source_path, working_type, legacy_workdir)
+        except Exception as exc:
+            logger.warning("旧格式转 OOXML 失败，回退为纯文本对照: %s", exc)
+            shutil.rmtree(legacy_workdir, ignore_errors=True)
+            return _build_bilingual_text_docx(doc, pairs, order)
+    try:
+        content, filename = _render_bilingual_export_inner(
+            doc, pairs, order, working_type, working_source
+        )
+    finally:
+        if legacy_workdir:
+            shutil.rmtree(legacy_workdir, ignore_errors=True)
+    if working_type != file_type and content:
+        content = _office_bytes_to_legacy(content, working_type, f".{file_type}")
+    return content, filename
+
+
+def _render_bilingual_export_inner(
+    doc: TranslationDoc,
+    pairs: list[dict],
+    order: str,
+    file_type: str,
+    source_path: str,
+) -> tuple[bytes, str]:
     if file_type == "docx":
-        source_path = _translation_source_path(doc)
         translated_path = _translation_output_path(doc)
         if source_path:
             try:
@@ -1039,7 +1114,6 @@ def _render_bilingual_export(
             except Exception as exc:
                 logger.warning("双语对照按原格式导出失败，回退为纯文本对照: %s", exc)
     if file_type in {"xlsx", "xlsm", "xltx", "xltm"}:
-        source_path = _translation_source_path(doc)
         if source_path:
             try:
                 translation_map = {}
@@ -1053,6 +1127,20 @@ def _render_bilingual_export(
                     return content, _bilingual_output_filename(doc, order)
             except Exception as exc:
                 logger.warning("Excel 双语对照导出失败，回退为纯文本对照: %s", exc)
+    if file_type == "pptx":
+        if source_path:
+            try:
+                translation_map = {}
+                for item in pairs or []:
+                    source_text = str(item.get("source") or "")
+                    target_text = str(item.get("target") or "")
+                    if source_text and target_text:
+                        translation_map.setdefault(source_text.strip(), target_text)
+                if translation_map:
+                    content = _build_bilingual_pptx(source_path, translation_map, order)
+                    return content, _bilingual_output_filename(doc, order)
+            except Exception as exc:
+                logger.warning("PPT 双语对照导出失败，回退为纯文本对照: %s", exc)
     return _build_bilingual_text_docx(doc, pairs, order)
 
 
@@ -3694,43 +3782,474 @@ def _do_translate(text: str, engine: str, model: str, source_lang: str, target_l
     return localize_chinese_enumeration(text, translated, target_lang)
 
 
+# A block/inline-aware translation engine.
+#
+# A generic XML DOM only exposes "element + text node". Translating every text
+# node in isolation splits one sentence into fragments around inline tags, which
+# is what produced scrambled DITA/XLF output. Instead, a whole block is flattened
+# into one translatable string where inline markup becomes positional tokens
+# ([[T0]]text[[/T0]] / [[S0]]), the full segment is translated once, and the markup
+# is rebuilt from the tokens. This mirrors how CAT tools use XLIFF inline tags.
+_SEGMENT_TOKEN_RE = re.compile(r"\[\[\s*(/?)\s*([TS])\s*(\d+)\s*\]\]")
+
+# DITA inline elements that stay inside the sentence; their text is translated
+# while the markup is preserved by positional tokens.
+DITA_INLINE_ELEMENTS = {
+    "b", "i", "u", "em", "strong", "sup", "sub", "tt", "ph", "term",
+    "cite", "q", "keyword", "wintitle", "uicontrol", "menucascade", "shortcut",
+    "xref", "link", "image", "state", "fn", "abbreviated-form", "boolean",
+    "text", "synph", "delim", "sep", "oper",
+}
+
+# Elements preserved verbatim: code, technical tokens and metadata.
+DITA_OPAQUE_ELEMENTS = {
+    "codeblock", "pre", "screen", "msgblock", "lines", "codeph", "literal",
+    "cmdname", "msgnum", "msgph", "filepath", "userinput", "systemoutput",
+    "varname", "option", "parmname", "apiname", "kwd", "draft-comment",
+    "required-cleanup", "metadata", "indexterm", "indextermref", "object",
+    "foreign", "data", "data-about", "sort-as", "author", "source", "publisher",
+    "copyyear", "permissions", "critdates", "category", "prodinfo", "brand",
+    "keywords",
+}
+
+
+def _strip_segment_tokens(text: str) -> str:
+    return _SEGMENT_TOKEN_RE.sub("", text or "").strip()
+
+
+def _segment_has_text(text: str) -> bool:
+    return bool(_strip_segment_tokens(text))
+
+
+def _shallow_clone_element(node):
+    try:
+        return node.makeelement(node.tag, dict(node.attrib), nsmap=node.nsmap)
+    except TypeError:
+        return node.makeelement(node.tag, dict(node.attrib))
+
+
+def _clone_without_tail(node):
+    """Copy a node verbatim but drop its tail.
+
+    The tail text is emitted separately while flattening, so keeping it on the
+    clone too would duplicate it in the rebuilt segment.
+    """
+    clone = deepcopy(node)
+    clone.tail = None
+    return clone
+
+
+def _flatten_inline_node(node, parts, tokens, counter, inline_tags, opaque_tags, all_other_inline):
+    """Append translated text and open/close tokens for the inline subtree of ``node``."""
+    if node.text:
+        parts.append(node.text)
+    for child in node:
+        name = _xml_local_name(child.tag)
+        index = counter[0]
+        counter[0] += 1
+        tokens[index] = child
+        is_inline = all_other_inline or name in inline_tags
+        if name in opaque_tags or not is_inline or not "".join(child.itertext()).strip():
+            parts.append(f"[[S{index}]]")
+        else:
+            parts.append(f"[[T{index}]]")
+            _flatten_inline_node(child, parts, tokens, counter, inline_tags, opaque_tags, all_other_inline)
+            parts.append(f"[[/T{index}]]")
+        if child.tail:
+            parts.append(child.tail)
+
+
+def _apply_translated_segment(element, translated, tokens):
+    """Rebuild ``element`` content from a translated template and its token map."""
+    container = element.makeelement("__segment__", {})
+    stack = [container]
+    used = set()
+
+    def _current():
+        return stack[-1]
+
+    def _append_text(raw):
+        if not raw:
+            return
+        current = _current()
+        if len(current):
+            last = current[-1]
+            last.tail = (last.tail or "") + raw
+        else:
+            current.text = (current.text or "") + raw
+
+    cursor = 0
+    for match in _SEGMENT_TOKEN_RE.finditer(translated):
+        _append_text(translated[cursor:match.start()])
+        cursor = match.end()
+        closing, kind, raw_index = match.group(1), match.group(2), int(match.group(3))
+        node = tokens.get(raw_index)
+        if node is None:
+            continue
+        if kind == "S":
+            if raw_index in used:
+                continue
+            used.add(raw_index)
+            _current().append(_clone_without_tail(node))
+            continue
+        if closing:
+            if len(stack) > 1:
+                stack.pop()
+            continue
+        if raw_index in used:
+            continue
+        used.add(raw_index)
+        rebuilt = _shallow_clone_element(node)
+        _current().append(rebuilt)
+        stack.append(rebuilt)
+    _append_text(translated[cursor:])
+
+    # Never drop inline markup just because the model omitted a token.
+    for index, node in tokens.items():
+        if index not in used:
+            _current().append(_clone_without_tail(node))
+
+    element.text = container.text
+    for child in list(element):
+        element.remove(child)
+    for child in list(container):
+        element.append(child)
+
+
+def _segment_tokens_balanced(translated: str, tokens) -> bool:
+    """True when every inline token survives exactly once and opens/closes pair up."""
+    if not tokens:
+        return True
+    opened = set()
+    depth = 0
+    for match in _SEGMENT_TOKEN_RE.finditer(translated or ""):
+        closing, kind, raw_index = match.group(1), match.group(2), int(match.group(3))
+        if raw_index not in tokens:
+            return False
+        if kind == "S":
+            if raw_index in opened:
+                return False
+            opened.add(raw_index)
+            continue
+        if closing:
+            if depth == 0:
+                return False
+            depth -= 1
+        else:
+            if raw_index in opened:
+                return False
+            depth += 1
+            opened.add(raw_index)
+    return depth == 0 and opened == set(tokens)
+
+
+def _translate_in_place(node, translate, inline_tags, opaque_tags, all_other_inline, original_parts, translated_parts):
+    """Fallback: translate each text/tail node where it sits, never moving markup."""
+
+    def _translate_text(raw: str) -> str:
+        stripped = raw.strip()
+        if not stripped:
+            return raw
+        translated = translate(stripped)
+        if not translated or not translated.strip():
+            return raw
+        original_parts.append(stripped)
+        translated_parts.append(translated)
+        return raw.replace(stripped, translated, 1)
+
+    name = _xml_local_name(node.tag)
+    if name in opaque_tags:
+        # Opaque content is kept verbatim; its tail is still ordinary prose.
+        if node.tail:
+            node.tail = _translate_text(node.tail)
+        return
+    if node.text:
+        node.text = _translate_text(node.text)
+    for child in node:
+        _translate_in_place(
+            child, translate, inline_tags, opaque_tags, all_other_inline, original_parts, translated_parts
+        )
+    if node.tail:
+        node.tail = _translate_text(node.tail)
+
+
+def _translate_structured_content(
+    element,
+    translate,
+    inline_tags,
+    opaque_tags,
+    all_other_inline,
+    original_parts,
+    translated_parts,
+):
+    """Translate block by block, keeping one sentence inside one translation call."""
+    for child in list(element):
+        name = _xml_local_name(child.tag)
+        if name in opaque_tags:
+            continue
+        if all_other_inline or name in inline_tags:
+            continue
+        _translate_structured_content(
+            child, translate, inline_tags, opaque_tags, all_other_inline, original_parts, translated_parts
+        )
+
+    parts = []
+    tokens = {}
+    counter = [0]
+    if element.text:
+        parts.append(element.text)
+    for child in list(element):
+        name = _xml_local_name(child.tag)
+        index = counter[0]
+        counter[0] += 1
+        tokens[index] = child
+        is_inline = all_other_inline or name in inline_tags
+        if name in opaque_tags or not is_inline or not "".join(child.itertext()).strip():
+            parts.append(f"[[S{index}]]")
+        else:
+            parts.append(f"[[T{index}]]")
+            _flatten_inline_node(
+                child, parts, tokens, counter, inline_tags, opaque_tags, all_other_inline
+            )
+            parts.append(f"[[/T{index}]]")
+        if child.tail:
+            parts.append(child.tail)
+
+    template = "".join(parts)
+    if not _segment_has_text(template):
+        return
+    translated = translate(template)
+    if not translated or not translated.strip():
+        return
+    if not _segment_tokens_balanced(translated, tokens):
+        # The model dropped or mangled a positional token. Translating node by node
+        # keeps every tag where it was, which beats a structurally wrong sentence.
+        _translate_in_place(
+            element, translate, inline_tags, opaque_tags, all_other_inline, original_parts, translated_parts
+        )
+        return
+    original_parts.append(_strip_segment_tokens(template))
+    translated_parts.append(_strip_segment_tokens(translated))
+    _apply_translated_segment(element, translated, tokens)
+
+
+_DITA_ROOT_ELEMENTS = {
+    "topic",
+    "concept",
+    "task",
+    "reference",
+    "map",
+    "bookmap",
+    "glossary",
+    "troubleshooting",
+    "subjectScheme",
+    "learningAssessment",
+    "learningOverview",
+    "learningContent",
+    "learningSummary",
+}
+
+
+ZIP_NAME_DECODE_CANDIDATES = ("utf-8", "gbk", "gb18030", "big5", "shift_jis")
+
+
+def _convert_office_format(source_path: str, target_ext: str, target_dir: str) -> str:
+    return convert_with_soffice(source_path, target_ext, target_dir)
+
+
+def _office_bytes_to_legacy(content: bytes, ooxml_ext: str, legacy_ext: str) -> bytes:
+    return ooxml_bytes_to_legacy(content, ooxml_ext, legacy_ext)
+
+
+def _write_translation_output(
+    path: str, content: bytes, working_ext: str, delivery_ext: str
+) -> None:
+    """Write a translated office file, converting back to the uploaded format.
+
+    Legacy uploads are translated as OOXML so the formatting-preserving handlers
+    apply, then converted back so the delivered file matches the input format.
+    """
+    if delivery_ext in LEGACY_OFFICE_TO_OOXML:
+        content = _office_bytes_to_legacy(content, working_ext, delivery_ext)
+    with open(path, "wb") as handle:
+        handle.write(content)
+
+
+def _zip_member_name(zinfo: zipfile.ZipInfo) -> str:
+    """Recover the real member name from archives written with legacy encodings.
+
+    ``zipfile`` decodes names without the UTF-8 flag (0x800) as cp437, which
+    turns GBK/UTF-8 filenames into mojibake. Re-encoding to cp437 recovers the
+    original bytes so they can be decoded with the actual charset.
+    """
+    name = zinfo.filename or ""
+    if zinfo.flag_bits & 0x800:
+        return name
+    if name.isascii():
+        return name
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for encoding in ZIP_NAME_DECODE_CANDIDATES:
+        try:
+            decoded = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if decoded and not decoded.startswith("\ufffd"):
+            return decoded
+    return name
+
+
+def _zip_member_kind(zip_name: str, raw: bytes) -> str:
+    """Classify an archive member as dita/xliff by extension and root element.
+
+    DITA packages often ship generic ``.xml`` metadata next to real topics, so
+    ``.xml`` is only treated as translatable when its root is a DITA element
+    (or an XLIFF document). Unrelated XML keeps its original bytes.
+    """
+    ext = os.path.splitext(zip_name)[1].lower()
+    if ext not in XLIFF_TRANSLATION_EXTENSIONS | {".dita", ".ditamap", ".xml"}:
+        return ""
+    if os.path.basename(zip_name).startswith("._") or zip_name.startswith("__MACOSX/"):
+        # AppleDouble resource forks masquerade as real files but hold binary junk.
+        return ""
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        # AppleDouble already filtered above; a broken topic must be reported,
+        # otherwise the package would silently ship untranslated content.
+        return "dita" if ext in {".dita", ".ditamap"} else ""
+    root_name = _xml_local_name(root.tag)
+    if root_name == "xliff":
+        return "xliff"
+    if ext in {".dita", ".ditamap"} or (ext == ".xml" and root_name in _DITA_ROOT_ELEMENTS):
+        return "dita"
+    return ""
+
+
+def _translate_zip_member(
+    zip_name: str,
+    raw: bytes,
+    tmpdir: str,
+    index: int,
+    engine: str,
+    model: str,
+    source_lang: str,
+    target_lang: str,
+    db: Session,
+):
+    """Translate one archive member; returns (content, kind) or (raw, "")."""
+    kind = _zip_member_kind(zip_name, raw)
+    ext = os.path.splitext(zip_name)[1].lower()
+    if not kind:
+        return raw, "", [], []
+
+    safe_fpath = os.path.join(tmpdir, f"_member_{index}{ext}")
+    try:
+        with open(safe_fpath, "wb") as sf:
+            sf.write(raw)
+        if kind == "dita":
+            content, orig, trans = _translate_dita_xml(
+                safe_fpath, engine, model, source_lang, target_lang, db
+            )
+        else:
+            content, orig, trans = _translate_xlf_xml(
+                safe_fpath, engine, model, source_lang, target_lang, db
+            )
+    finally:
+        if os.path.exists(safe_fpath):
+            os.remove(safe_fpath)
+    return content, kind, orig, trans
+
+
+def _translate_zip_archive(
+    fpath: str,
+    engine: str,
+    model: str,
+    source_lang: str,
+    target_lang: str,
+    db: Session,
+) -> tuple:
+    """Translate a DITA/XLIFF package, preserving folder layout and metadata.
+
+    Folder hierarchy, entry names, timestamps, permissions and image bytes are
+    kept verbatim so ``href``/``xref`` targets still resolve after download.
+    """
+    original_parts = []
+    translated_parts = []
+    failures = []
+    entries = []
+
+    with zipfile.ZipFile(fpath, "r") as zf, tempfile.TemporaryDirectory() as tmpdir:
+        for index, zinfo in enumerate(zf.infolist()):
+            member_name = _zip_member_name(zinfo)
+            if zinfo.is_dir():
+                entries.append((zinfo, member_name, None))
+                continue
+            raw = zf.read(zinfo)
+            try:
+                content, kind, orig, trans = _translate_zip_member(
+                    member_name, raw, tmpdir, index,
+                    engine, model, source_lang, target_lang, db,
+                )
+            except Exception as exc:
+                # DITA/XLIFF members must not silently ship untranslated.
+                failures.append(f"{member_name} ({exc})")
+                content = raw
+            else:
+                if kind:
+                    original_parts.extend(orig)
+                    translated_parts.extend(trans)
+            entries.append((zinfo, member_name, content))
+
+    if failures:
+        raise ValueError("ZIP包中以下 DITA/XLF 文件翻译失败: " + "; ".join(failures))
+    if not translated_parts:
+        raise ValueError("ZIP包中未找到可翻译的 DITA/XLF 文件")
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as out_zf:
+        for zinfo, member_name, content in entries:
+            rewritten = _clone_zipinfo(zinfo)
+            rewritten.filename = member_name
+            # UTF-8 flag keeps the recovered name readable on every platform.
+            rewritten.flag_bits |= 0x800
+            if content is None:
+                out_zf.writestr(rewritten, b"")
+            elif isinstance(content, bytes):
+                out_zf.writestr(rewritten, content)
+            else:
+                out_zf.writestr(rewritten, content.encode("utf-8"))
+    return out_buf.getvalue(), original_parts, translated_parts
+
+
 def _translate_dita_xml(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
     """Returns (translated_content, all_original_parts, all_translated_parts)"""
     all_original_parts = []
     all_translated_parts = []
 
     with open(fpath, "rb") as f:
-        raw_bytes = f.read()
-    raw_str = raw_bytes.decode("utf-8")
-
-    ns_decls = re.findall(r'xmlns:(\w+)="([^"]*)"', raw_str)
-    for prefix, uri in ns_decls:
+        raw_str = f.read().decode("utf-8")
+    for prefix, uri in re.findall(r'xmlns:(\w+)="([^"]*)"', raw_str):
         if prefix:
             ET_LXML.register_namespace(prefix, uri)
 
     parser = ET_LXML.XMLParser(remove_blank_text=False, strip_cdata=False)
     tree = ET_LXML.parse(fpath, parser)
-    root = tree.getroot()
 
-    def _translate_element(elem):
-        if elem.text and elem.text.strip():
-            orig = elem.text
-            stripped = orig.strip()
-            translated = _do_translate(stripped, engine, model, source_lang, target_lang, db)
-            elem.text = orig.replace(stripped, translated, 1)
-            all_original_parts.append(stripped)
-            all_translated_parts.append(translated)
-        for child in elem:
-            _translate_element(child)
-        if elem.tail and elem.tail.strip():
-            orig = elem.tail
-            stripped = orig.strip()
-            translated = _do_translate(stripped, engine, model, source_lang, target_lang, db)
-            elem.tail = orig.replace(stripped, translated, 1)
-            all_original_parts.append(stripped)
-            all_translated_parts.append(translated)
+    def translate(text: str) -> str:
+        return _do_translate(text, engine, model, source_lang, target_lang, db)
 
-    _translate_element(root)
+    _translate_structured_content(
+        tree.getroot(),
+        translate,
+        DITA_INLINE_ELEMENTS,
+        DITA_OPAQUE_ELEMENTS,
+        False,
+        all_original_parts,
+        all_translated_parts,
+    )
 
     doctype = tree.docinfo.doctype
     result_bytes = ET_LXML.tostring(
@@ -3743,58 +4262,128 @@ def _translate_dita_xml(fpath: str, engine: str, model: str, source_lang: str, t
     return result_bytes.decode("utf-8"), all_original_parts, all_translated_parts
 
 
+XLIFF_NAMESPACE_12 = "urn:oasis:names:tc:xliff:document:1.2"
+XLIFF_NAMESPACE_20 = "urn:oasis:names:tc:xliff:document:2.0"
+XLIFF_NAMESPACES = (XLIFF_NAMESPACE_12, XLIFF_NAMESPACE_20)
+# Placeholder/code inline tags carry no translatable prose; their tails do.
+XLIFF_PLACEHOLDER_TAGS = {"ph", "bpt", "ept", "it", "x", "sc", "ec", "sm", "em", "pc"}
+# Inline markup whose enclosed text is still prose and must be translated.
+XLIFF_INLINE_ELEMENTS = {"g", "mrk", "sub", "sup", "bpt", "ept", "it"}
+
+
+def _xml_local_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _detect_xliff_namespace(root) -> str | None:
+    tag = getattr(root, "tag", "")
+    if isinstance(tag, str) and tag.startswith("{"):
+        namespace = tag[1:].split("}", 1)[0]
+        if namespace in XLIFF_NAMESPACES:
+            return namespace
+        return None
+    if isinstance(tag, str) and _xml_local_name(tag) == "xliff":
+        # Some tools export XLIFF without xmlns (e.g. PTC megalink). Those
+        # elements genuinely live in no namespace, so return "" to match them.
+        return ""
+    version = str(root.get("version") or "").strip()
+    if version.startswith("2"):
+        return XLIFF_NAMESPACE_20
+    if version.startswith("1"):
+        return XLIFF_NAMESPACE_12
+    return None
+
+
+def _xliff_is_20(root, namespace: str) -> bool:
+    """XLIFF 2.0 uses <segment>; unqualified roots lose the namespace hint."""
+    version = str(root.get("version") or "").strip()
+    if version.startswith("2"):
+        return True
+    if version.startswith("1"):
+        return False
+    return any(_xml_local_name(el.tag) == "segment" for el in root.iter())
+
+
 def _translate_xlf_xml(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
+    """Translate one XLIFF segment per call so inline tags keep their position."""
     all_original_parts = []
     all_translated_parts = []
 
-    tree = ET.parse(fpath)
+    parser = ET_LXML.XMLParser(remove_blank_text=False, strip_cdata=False)
+    tree = ET_LXML.parse(fpath, parser)
     root_xliff = tree.getroot()
-    xliff_ns = "urn:oasis:names:tc:xliff:document:1.2"
-    ET.register_namespace("", xliff_ns)
+    xliff_ns = _detect_xliff_namespace(root_xliff)
+    if xliff_ns is None:
+        raise ValueError("无法识别 XLIFF 命名空间，请确认文件为 XLIFF 1.2 或 2.0 格式")
 
-    for trans_unit in root_xliff.iter(f"{{{xliff_ns}}}trans-unit"):
-        source_el = trans_unit.find(f"{{{xliff_ns}}}source")
-        if source_el is None:
+    def tag(name: str) -> str:
+        return f"{{{xliff_ns}}}{name}" if xliff_ns else name
+
+    def translate_text(text: str) -> str:
+        return _do_translate(text, engine, model, source_lang, target_lang, db)
+
+    if _xliff_is_20(root_xliff, xliff_ns):
+        segment_source_pairs = []
+        for segment in root_xliff.iter(tag("segment")):
+            source_el = segment.find(tag("source"))
+            if source_el is not None:
+                segment_source_pairs.append((segment, source_el))
+    else:
+        segment_source_pairs = []
+        for trans_unit in root_xliff.iter(tag("trans-unit")):
+            source_el = trans_unit.find(tag("source"))
+            if source_el is not None:
+                segment_source_pairs.append((trans_unit, source_el))
+
+    if not segment_source_pairs:
+        raise ValueError("未在文件中找到可翻译的 XLIFF trans-unit/segment，请确认文件为 XLIFF 1.2 或 2.0 格式")
+
+    for container, source_el in segment_source_pairs:
+        source_text = "".join(source_el.itertext()).strip()
+        if not source_text:
             continue
+        existing_target = container.find(tag("target"))
+        if existing_target is not None:
+            existing_translation = "".join(existing_target.itertext()).strip()
+            if existing_translation:
+                # A segment that already carries a translation is left untouched,
+                # so re-running XLF translation never overwrites human output.
+                all_original_parts.append(source_text)
+                all_translated_parts.append(existing_translation)
+                continue
+        target_holder = source_el.makeelement(tag("target"), {"state": "translated"})
+        target_holder.text = source_el.text
+        for child in source_el:
+            target_holder.append(deepcopy(child))
+        _translate_structured_content(
+            target_holder,
+            translate_text,
+            XLIFF_INLINE_ELEMENTS,
+            XLIFF_PLACEHOLDER_TAGS,
+            True,
+            all_original_parts,
+            all_translated_parts,
+        )
+        if existing_target is not None:
+            container.replace(existing_target, target_holder)
+        else:
+            source_el.addnext(target_holder)
 
-        target_parts = []
-        text_segments = []
+    if not all_translated_parts:
+        raise ValueError("XLF 文件中没有可翻译文本")
 
-        if source_el.text and source_el.text.strip():
-            seg = source_el.text.strip()
-            text_segments.append(seg)
-            target_parts.append(_do_translate(seg, engine, model, source_lang, target_lang, db))
-
-        for child in list(source_el):
-            child_tail = child.tail
-            child.tail = None
-            tag_str = ET.tostring(child, encoding="unicode").strip()
-            child.tail = child_tail
-            target_parts.append(tag_str)
-            if child_tail and child_tail.strip():
-                seg = child_tail.strip()
-                text_segments.append(seg)
-                target_parts.append(_do_translate(seg, engine, model, source_lang, target_lang, db))
-
-        if not target_parts:
-            continue
-
-        target_content = "".join(target_parts)
-        target_el = trans_unit.find(f"{{{xliff_ns}}}target")
-        target_str = f"<target>{target_content}</target>"
-        try:
-            target_fragment = ET.fromstring(target_str)
-        except Exception:
-            continue
-        if target_el is not None:
-            trans_unit.remove(target_el)
-        trans_unit.append(target_fragment)
-        target_fragment.set("state", "translated")
-
-        all_original_parts.append(" ".join(text_segments))
-        all_translated_parts.append(target_content)
-
-    return ET.tostring(root_xliff, encoding="unicode"), all_original_parts, all_translated_parts
+    doctype = tree.docinfo.doctype
+    tostring_kwargs = {
+        "xml_declaration": True,
+        "encoding": "UTF-8",
+        "pretty_print": False,
+    }
+    if doctype:
+        tostring_kwargs["doctype"] = doctype
+    result_bytes = ET_LXML.tostring(tree, **tostring_kwargs)
+    return result_bytes.decode("utf-8"), all_original_parts, all_translated_parts
 
 
 def _translate_idml(fpath: str, engine: str, model: str, source_lang: str, target_lang: str, db: Session) -> tuple:
@@ -4442,6 +5031,113 @@ def _translate_xlsx(fpath: str, engine: str, model: str, source_lang: str, targe
     wb.save(out_buf)
     out_buf.seek(0)
     return out_buf.read(), all_original, all_translated
+
+
+_PPTX_BILINGUAL_NAMESPACE = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+def _pptx_bilingual_translatable_part(name: str) -> bool:
+    """Return True for slide/shape XML parts that carry visible slide text."""
+    return (
+        name.startswith("ppt/slides/slide")
+        or name.startswith("ppt/notesSlides/notesSlide")
+        or name.startswith("ppt/slideMasters/slideMaster")
+        or name.startswith("ppt/slideLayouts/slideLayout")
+        or name.startswith("ppt/notesMasters/notesMaster")
+        or name.startswith("ppt/handoutMasters/handoutMaster")
+    )
+
+
+def _build_bilingual_pptx(
+    source_path: str, translation_map: dict, order: str = "source"
+) -> bytes:
+    """Build a PPTX where each text paragraph is followed by its translation.
+
+    Every text paragraph is duplicated in place, so the translated copy inherits
+    the original run formatting, position and list level. ``order="source"``
+    keeps the source paragraph first; ``"target"`` puts the translation first.
+    """
+    first_is_source = _normalize_bilingual_order(order) == "source"
+    drawing_ns = f"{{{_PPTX_BILINGUAL_NAMESPACE}}}"
+    t_tag = f"{drawing_ns}t"
+    p_tag = f"{drawing_ns}p"
+
+    lookup = {}
+    for original, translated in (translation_map or {}).items():
+        text = str(original or "").strip()
+        target = str(translated or "").strip()
+        if text and target:
+            lookup[_docx_bilingual_lookup_key(text)] = target
+
+    if not lookup:
+        with open(source_path, "rb") as handle:
+            return handle.read()
+
+    with zipfile.ZipFile(source_path, "r") as z_in:
+        entries = [(zinfo, z_in.read(zinfo)) for zinfo in z_in.infolist()]
+
+    rewritten = {}
+    for zinfo, raw in entries:
+        name = zinfo.filename
+        if not name.endswith(".xml") or "/_rels/" in name:
+            continue
+        if not _pptx_bilingual_translatable_part(name):
+            continue
+        try:
+            root = ET_LXML.fromstring(raw)
+        except Exception:
+            continue
+
+        changed = False
+        for paragraph in list(root.iter(p_tag)):
+            text_nodes = [node for node in paragraph.iter(t_tag)]
+            if not text_nodes:
+                continue
+            source_text = "".join(node.text or "" for node in text_nodes)
+            key = _docx_bilingual_lookup_key(source_text)
+            translated = lookup.get(key)
+            if not translated:
+                # Paragraph may split a sentence across runs; try run-level lookup.
+                matches = [
+                    lookup.get(_docx_bilingual_lookup_key(node.text or ""))
+                    for node in text_nodes
+                ]
+                if not any(matches):
+                    continue
+                translated = "".join(
+                    match or (node.text or "") for node, match in zip(text_nodes, matches)
+                )
+
+            clone = deepcopy(paragraph)
+            clone_nodes = [node for node in clone.iter(t_tag)]
+            if clone_nodes:
+                clone_nodes[0].text = translated
+                for node in clone_nodes[1:]:
+                    node.text = ""
+            parent = paragraph.getparent()
+            if parent is None:
+                continue
+            position = parent.index(paragraph)
+            parent.insert(position if not first_is_source else position + 1, clone)
+            changed = True
+
+        if changed:
+            rewritten[name] = ET_LXML.tostring(
+                root, xml_declaration=True, encoding="UTF-8", pretty_print=False
+            )
+
+    if not rewritten:
+        with open(source_path, "rb") as handle:
+            return handle.read()
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as z_out:
+        for zinfo, raw in entries:
+            if zinfo.filename in rewritten:
+                raw = rewritten[zinfo.filename]
+            z_out.writestr(_clone_zipinfo(zinfo), raw)
+    out_buf.seek(0)
+    return out_buf.read()
 
 
 def _build_bilingual_xlsx(
@@ -5297,6 +5993,15 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
     if str(extra_instructions or "").strip():
         repair_rules = f"\n8. 返修要求：{str(extra_instructions).strip()}\n"
 
+    markup_token_rule = ""
+    if "[[T" in content or "[[S" in content:
+        markup_token_rule = (
+            "\n9. 原文中的 [[T0]]...[[/T0]]、[[S0]] 是行内标签占位符，代表格式（加粗、"
+            "交叉引用、图片等）。必须原样保留每个占位符的方括号、字母和数字，只翻译占位符"
+            "之外的文字，并按语义把它们保留在译文中对应的位置；不得删除、改写、合并或移动"
+            "到句首句尾。\n"
+        )
+
     prompt = f"""你是一个专业的技术文档翻译引擎。请将以下{src_name}文本翻译为{tgt_name}。
 
 翻译规则：
@@ -5307,6 +6012,7 @@ def translate_with_ai(content: str, model: str, source_lang: str, target_lang: s
 5. 若目标语言区分大小写，表头、标题、页眉页脚中的项目、图注、表注以及其他形似标题的内容，一律使用 Sentence case：仅首词、专有名词、缩写、型号和商标保留大写，其余单词使用小写，不得使用 Title case（例如英文写 "Product overview"，不要写 "Product Overview"）
 {glossary_lines}
 {batch_delimiter_rule}
+{markup_token_rule}
 {repair_rules}
 
 原文：
@@ -5632,6 +6338,16 @@ def _sanitize_translated_filename(
     return cleaned
 
 
+def _keeps_original_filename(ext: str) -> bool:
+    """DITA/XLIFF identities are referenced by href/xref and CAT tooling.
+
+    Their delivered file names must stay byte-identical to the uploaded ones,
+    including packages that carry them.
+    """
+    ext = (ext or "").lower()
+    return ext == ".zip" or ext in DITA_TRANSLATION_EXTENSIONS or ext in XLIFF_TRANSLATION_EXTENSIONS
+
+
 def _translate_filename(filename: str, source_lang: str, target_lang: str, model: str = None,
                         engine: str = "hybrid", db: Session | None = None) -> str:
     if source_lang == target_lang:
@@ -5710,6 +6426,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
                           memory_bank: str = "", memory_file_ids=None):
     """Background thread that performs the actual translation and updates the DB record."""
     db = SessionLocal()
+    legacy_workdir = ""
     _set_memory_bank(memory_bank)
     _set_memory_file_ids(memory_file_ids=memory_file_ids)
     _reset_translation_usage_stats()
@@ -5740,206 +6457,152 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             os.makedirs(TRANSLATION_OUTPUT_DIR, exist_ok=True)
 
         base_name = os.path.splitext(filename)[0]
-        translated_filename = _translate_filename(base_name, source_lang, target_lang, model, engine=engine, db=db)
+        if _keeps_original_filename(ext):
+            # DITA/XLIFF identities are referenced by href/xref and CAT tooling,
+            # so the delivered file keeps its original name verbatim.
+            translated_filename = base_name
+        else:
+            translated_filename = _translate_filename(base_name, source_lang, target_lang, model, engine=engine, db=db)
         output_filename = f"{translated_filename}{ext}"
         output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
         bilingual_filename = ""
+
+        # Legacy binary Office files are translated through their OOXML twin so
+        # the formatting-preserving handlers apply, then converted back on write.
+        ooxml_ext = LEGACY_OFFICE_TO_OOXML.get(ext)
+        working_ext = f".{ooxml_ext}" if ooxml_ext else ext
+        working_path = file_path
+        if working_ext != ext:
+            _set_translation_progress("preparing", 2)
+            legacy_workdir = tempfile.mkdtemp(prefix="legacy_src_")
+            try:
+                working_path = _convert_office_format(
+                    file_path, working_ext.lstrip("."), legacy_workdir
+                )
+            except Exception:
+                shutil.rmtree(legacy_workdir, ignore_errors=True)
+                raise
 
         all_original_parts = []
         all_translated_parts = []
         _set_translation_progress("translating", 5)
 
-        if ext == ".zip":
-            with tempfile.TemporaryDirectory() as tmpdir:
-                translated_files = []
-                with zipfile.ZipFile(file_path, 'r') as zf:
-                    for zinfo in zf.infolist():
-                        if zinfo.is_dir():
-                            continue
-                        zip_name = zinfo.filename
-                        safe_fname = f"_tmp_{len(translated_files)}{os.path.splitext(zip_name)[1]}"
-                        safe_fpath = os.path.join(tmpdir, safe_fname)
-                        try:
-                            with open(safe_fpath, "wb") as sf:
-                                sf.write(zf.read(zinfo))
-                        except Exception:
-                            continue
-                        _, name_ext = os.path.splitext(zip_name)
-                        ext_lower = name_ext.lower()
-                        if ext_lower == ".dita":
-                            try:
-                                translated_content, orig, trans = _translate_dita_xml(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        elif ext_lower == ".xlf":
-                            try:
-                                translated_content, orig, trans = _translate_xlf_xml(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        elif ext_lower == ".pptx":
-                            try:
-                                translated_content, orig, trans = _translate_pptx_xml(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.append("\n".join(orig))
-                                all_translated_parts.append("\n".join(trans))
-                            except Exception:
-                                continue
-                        elif ext_lower == ".idml":
-                            try:
-                                translated_content, orig, trans = _translate_idml(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.append("\n".join(orig))
-                                all_translated_parts.append("\n".join(trans))
-                            except Exception:
-                                continue
-                        elif ext_lower in (".docx", ".doc"):
-                            try:
-                                translated_content, orig, trans = _translate_docx(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        elif ext_lower in (".xlsx", ".xls"):
-                            try:
-                                translated_content, orig, trans = _translate_xlsx(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        elif ext_lower == ".md":
-                            try:
-                                translated_content, orig, trans = _translate_markdown(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        elif ext_lower == ".pdf":
-                            try:
-                                translated_content, orig, trans = _translate_pdf(safe_fpath, engine, model, source_lang, target_lang, db)
-                                all_original_parts.extend(orig)
-                                all_translated_parts.extend(trans)
-                            except Exception:
-                                continue
-                        else:
-                            try:
-                                file_content = parse_file(safe_fpath)
-                                if not file_content.strip():
-                                    continue
-                            except Exception:
-                                continue
-                            translated_content = _do_translate(file_content, engine, model, source_lang, target_lang, db)
-                            all_original_parts.append(file_content)
-                            all_translated_parts.append(translated_content)
-                        dir_part, name_part = os.path.split(zip_name)
-                        name_base = os.path.splitext(name_part)[0]
-                        new_name = _translate_filename(name_base, source_lang, target_lang, model, engine=engine, db=db)
-                        new_rel = os.path.join(dir_part, f"{new_name}{name_ext}") if dir_part else f"{new_name}{name_ext}"
-                        translated_files.append((new_rel, translated_content))
-                        if os.path.exists(safe_fpath):
-                            os.remove(safe_fpath)
-                if not translated_files:
-                    raise Exception("ZIP包中未找到可翻译的文件")
-                with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as out_zf:
-                    for rel_path, content in translated_files:
-                        if isinstance(content, bytes):
-                            out_zf.writestr(rel_path, content)
-                        else:
-                            out_zf.writestr(rel_path, content.encode("utf-8"))
-        elif ext == ".dita":
-            translated_xml, orig, trans = _translate_dita_xml(file_path, engine, model, source_lang, target_lang, db)
+        if working_ext == ".zip":
+            zip_bytes, orig, trans = _translate_zip_archive(
+                working_path, engine, model, source_lang, target_lang, db
+            )
+            all_original_parts.extend(orig)
+            all_translated_parts.extend(trans)
+            with open(output_path, "wb") as f:
+                f.write(zip_bytes)
+        elif working_ext in DITA_TRANSLATION_EXTENSIONS:
+            translated_xml, orig, trans = _translate_dita_xml(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(translated_xml)
-        elif ext == ".xlf":
-            translated_xml, orig, trans = _translate_xlf_xml(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext in XLIFF_TRANSLATION_EXTENSIONS:
+            translated_xml, orig, trans = _translate_xlf_xml(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(translated_xml)
-        elif ext == ".pptx":
-            translated_bytes, orig, trans = _translate_pptx_xml(file_path, engine, model, source_lang, target_lang, db)
-            all_original_parts.append("\n".join(orig))
-            all_translated_parts.append("\n".join(trans))
-            with open(output_path, "wb") as f:
-                f.write(translated_bytes)
-        elif ext == ".idml":
-            translated_bytes, orig, trans = _translate_idml(file_path, engine, model, source_lang, target_lang, db)
-            all_original_parts.append("\n".join(orig))
-            all_translated_parts.append("\n".join(trans))
-            with open(output_path, "wb") as f:
-                f.write(translated_bytes)
-        elif ext in (".docx", ".doc"):
-            translated_bytes, orig, trans = _translate_docx(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext == ".pptx":
+            translated_bytes, orig, trans = _translate_pptx_xml(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             output_filename = f"{translated_filename}_单语{ext}"
             output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
             bilingual_filename = f"{translated_filename}_原文-译文{ext}"
             reverse_bilingual_filename = f"{translated_filename}_译文-原文{ext}"
+            _write_translation_output(output_path, translated_bytes, working_ext, ext)
+            try:
+                translation_map = dict(zip(orig, trans))
+                bilingual_bytes = _build_bilingual_pptx(working_path, translation_map, "source")
+                bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename)
+                _write_translation_output(bilingual_output, bilingual_bytes, working_ext, ext)
+                reverse_bilingual_bytes = _build_bilingual_pptx(
+                    working_path, translation_map, "target"
+                )
+                reverse_bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename)
+                _write_translation_output(reverse_bilingual_output, reverse_bilingual_bytes, working_ext, ext)
+            except Exception as bilingual_exc:
+                # Single-language output is still valid; do not fail the whole job.
+                bilingual_filename = ""
+                print(f"[translation] bilingual pptx build failed: {bilingual_exc}", file=sys.stderr)
+        elif working_ext == ".idml":
+            translated_bytes, orig, trans = _translate_idml(working_path, engine, model, source_lang, target_lang, db)
+            all_original_parts.append("\n".join(orig))
+            all_translated_parts.append("\n".join(trans))
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
+        elif working_ext == ".docx":
+            translated_bytes, orig, trans = _translate_docx(working_path, engine, model, source_lang, target_lang, db)
+            all_original_parts.extend(orig)
+            all_translated_parts.extend(trans)
+            output_filename = f"{translated_filename}_单语{ext}"
+            output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
+            bilingual_filename = f"{translated_filename}_原文-译文{ext}"
+            reverse_bilingual_filename = f"{translated_filename}_译文-原文{ext}"
+            _write_translation_output(output_path, translated_bytes, working_ext, ext)
             try:
                 translation_map = dict(zip(orig, trans))
                 bilingual_bytes = _build_bilingual_docx(
-                    file_path, translation_map, "source", target_lang
+                    working_path, translation_map, "source", target_lang
                 )
-                with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
-                    f.write(bilingual_bytes)
+                bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename)
+                _write_translation_output(bilingual_output, bilingual_bytes, working_ext, ext)
                 reverse_bilingual_bytes = _build_bilingual_docx(
-                    file_path, translation_map, "target", target_lang
+                    working_path, translation_map, "target", target_lang
                 )
-                with open(os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename), "wb") as f:
-                    f.write(reverse_bilingual_bytes)
+                reverse_bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename)
+                _write_translation_output(reverse_bilingual_output, reverse_bilingual_bytes, working_ext, ext)
             except Exception as bilingual_exc:
                 # Single-language output is still valid; do not fail the whole job.
                 bilingual_filename = ""
                 print(f"[translation] bilingual docx build failed: {bilingual_exc}", file=sys.stderr)
-        elif ext in (".xlsx", ".xls"):
-            translated_bytes, orig, trans = _translate_xlsx(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext == ".xlsx":
+            translated_bytes, orig, trans = _translate_xlsx(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             output_filename = f"{translated_filename}_单语{ext}"
             output_path = os.path.join(TRANSLATION_OUTPUT_DIR, output_filename)
             bilingual_filename = f"{translated_filename}_原文-译文{ext}"
             reverse_bilingual_filename = f"{translated_filename}_译文-原文{ext}"
-            with open(output_path, "wb") as f:
-                f.write(translated_bytes)
+            _write_translation_output(output_path, translated_bytes, working_ext, ext)
             try:
                 translation_map = dict(zip(orig, trans))
-                bilingual_bytes = _build_bilingual_xlsx(file_path, translation_map, "source")
-                with open(os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename), "wb") as f:
-                    f.write(bilingual_bytes)
+                bilingual_bytes = _build_bilingual_xlsx(working_path, translation_map, "source")
+                bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, bilingual_filename)
+                _write_translation_output(bilingual_output, bilingual_bytes, working_ext, ext)
                 reverse_bilingual_bytes = _build_bilingual_xlsx(
-                    file_path, translation_map, "target"
+                    working_path, translation_map, "target"
                 )
-                with open(os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename), "wb") as f:
-                    f.write(reverse_bilingual_bytes)
+                reverse_bilingual_output = os.path.join(TRANSLATION_OUTPUT_DIR, reverse_bilingual_filename)
+                _write_translation_output(reverse_bilingual_output, reverse_bilingual_bytes, working_ext, ext)
             except Exception as bilingual_exc:
                 bilingual_filename = ""
                 print(f"[translation] bilingual xlsx build failed: {bilingual_exc}", file=sys.stderr)
-        elif ext == ".md":
-            translated_bytes, orig, trans = _translate_markdown(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext == ".md":
+            translated_bytes, orig, trans = _translate_markdown(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
-        elif ext == ".pdf":
-            translated_bytes, orig, trans = _translate_pdf(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext == ".pdf":
+            translated_bytes, orig, trans = _translate_pdf(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
-        elif ext in IMAGE_TRANSLATION_EXTENSIONS:
-            translated_bytes, orig, trans = _translate_image(file_path, engine, model, source_lang, target_lang, db)
+        elif working_ext in IMAGE_TRANSLATION_EXTENSIONS:
+            translated_bytes, orig, trans = _translate_image(working_path, engine, model, source_lang, target_lang, db)
             all_original_parts.extend(orig)
             all_translated_parts.extend(trans)
             with open(output_path, "wb") as f:
                 f.write(translated_bytes)
-        elif ext == ".txt":
-            content = _read_text_file_with_fallback(file_path)
+        elif working_ext == ".txt":
+            content = _read_text_file_with_fallback(working_path)
             if not content.strip():
                 raise Exception("无法从文件中提取文本内容")
             translated = _do_translate(content, engine, model, source_lang, target_lang, db)
@@ -5948,7 +6611,7 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(translated)
         else:
-            content = parse_file(file_path)
+            content = parse_file(working_path)
             if not content.strip():
                 raise Exception("无法从文件中提取文本内容")
             translated = _do_translate(content, engine, model, source_lang, target_lang, db)
@@ -6018,6 +6681,8 @@ def _run_translate_thread(doc_id: int, file_path: str, ext: str, filename: str,
             }
     finally:
         _set_current_translation_doc(None, deadline=None)
+        if legacy_workdir:
+            shutil.rmtree(legacy_workdir, ignore_errors=True)
         db.close()
 
 
@@ -6199,7 +6864,7 @@ async def translate_file(
 
     ext = os.path.splitext(filename)[1].lower()
     if ext in UNSUPPORTED_TRANSLATION_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="当前文件格式暂不支持文档翻译，请改用 Word、Excel、PPT、PDF、Markdown、TXT 或 XLF 文件")
+        raise HTTPException(status_code=400, detail="当前文件格式暂不支持文档翻译，请改用 Word、Excel、PPT、PDF、Markdown、TXT、DITA、XLF 或 DITA 包（ZIP）文件")
 
     resolved_source_lang = _resolve_source_language(source_lang, target_lang, file_path=file_path, ext=ext)
     _ensure_translation_direction(resolved_source_lang, target_lang)
@@ -6407,7 +7072,7 @@ async def download_translated_file(
         file_type = _translation_doc_file_type(doc)
         can_rebuild = (
             pairs
-            and file_type in {"docx", "xlsx", "xlsm", "xltx", "xltm"}
+            and file_type in {"docx", "xlsx", "xlsm", "xltx", "xltm", "doc", "xls", "pptx", "ppt"}
             and _translation_source_path(doc)
             and _is_completed_translation_filename(str(doc.translated_filename or ""))
         )
@@ -6418,8 +7083,16 @@ async def download_translated_file(
                 logger.warning("双语下载重建失败，改用已存文件: %s", exc)
             else:
                 media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                if filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
+                if filename.lower().endswith((".xls",)):
+                    media_type = "application/vnd.ms-excel"
+                elif filename.lower().endswith((".doc",)):
+                    media_type = "application/msword"
+                elif filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
                     media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                elif filename.lower().endswith(".ppt"):
+                    media_type = "application/vnd.ms-powerpoint"
+                elif filename.lower().endswith(".pptx"):
+                    media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
                 headers = {
                     "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
                 }
@@ -6442,10 +7115,24 @@ async def download_translated_file(
         media_type = "application/octet-stream"
         if output_filename.endswith(".zip"):
             media_type = "application/zip"
-        elif output_filename.endswith(".xlf"):
+        elif output_filename.endswith((".xlf", ".xliff")):
             media_type = "application/xliff+xml"
+        elif output_filename.endswith((".dita", ".ditamap", ".xml")):
+            media_type = "application/xml"
         elif output_filename.endswith(".idml"):
             media_type = "application/vnd.adobe.indesign-idml-package"
+        elif output_filename.endswith(".doc"):
+            media_type = "application/msword"
+        elif output_filename.endswith(".xls"):
+            media_type = "application/vnd.ms-excel"
+        elif output_filename.endswith(".ppt"):
+            media_type = "application/vnd.ms-powerpoint"
+        elif output_filename.endswith((".docx", ".docm")):
+            media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        elif output_filename.endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
+            media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif output_filename.endswith(".pptx"):
+            media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         return FileResponse(
             path=output_path,
             filename=output_filename,
@@ -6473,7 +7160,15 @@ async def export_bilingual_document(
     content, filename = _render_bilingual_export(doc, pairs, order)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"}
     media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    if filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
+    if filename.lower().endswith((".xls",)):
+        media_type = "application/vnd.ms-excel"
+    elif filename.lower().endswith((".doc",)):
+        media_type = "application/msword"
+    elif filename.lower().endswith((".ppt",)):
+        media_type = "application/vnd.ms-powerpoint"
+    elif filename.lower().endswith(".pptx"):
+        media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    elif filename.lower().endswith((".xlsx", ".xlsm", ".xltx", ".xltm")):
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     return StreamingResponse(
         io.BytesIO(content),
@@ -6556,7 +7251,9 @@ async def get_raw_translated_file(
     return FileResponse(
         path=output_path,
         media_type=media_types.get(file_type, "application/octet-stream"),
-        headers={"Content-Disposition": f'inline; filename="{output_filename}"'},
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(output_filename, safe='')}"
+        },
     )
 
 
