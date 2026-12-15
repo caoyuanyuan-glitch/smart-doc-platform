@@ -2,7 +2,7 @@
   <div class="doc-translate-container">
     <div class="page-header">
       <h2 class="page-title">文档翻译</h2>
-    <p class="page-desc">支持 AI、AI + 记忆库、仅记忆库三种模式，可翻译 Word、Excel、PPT、PDF、图片、Markdown、TXT、IDML 文档</p>
+    <p class="page-desc">支持 AI、AI + 记忆库、仅记忆库三种模式，可翻译 Word、Excel、PPT、PDF、图片、Markdown、TXT、IDML、DITA、XLF 文档</p>
     </div>
 
     <el-card class="config-card config-horizontal" shadow="never">
@@ -72,14 +72,14 @@
               :auto-upload="false"
               multiple
               ref="fileUploadRef"
-              accept=".docx,.doc,.xlsx,.xls,.pptx,.ppt,.pdf,.png,.jpg,.jpeg,.md,.txt,.xlf,.idml"
+              accept=".docx,.doc,.xlsx,.xls,.pptx,.ppt,.pdf,.png,.jpg,.jpeg,.md,.txt,.xlf,.xliff,.idml,.dita,.ditamap,.xml,.zip"
               :on-change="syncUploadFileCount"
               :on-remove="syncUploadFileCount"
             >
               <el-icon class="upload-icon"><UploadFilled /></el-icon>
               <div class="upload-text">
                 <p class="upload-title">将文件拖到此处，或点击上传</p>
-                <p class="upload-hint">支持 Word、Excel、PPT、PDF、PNG/JPG 图片、Markdown、IDML 格式</p>
+                <p class="upload-hint">支持 Word、Excel、PPT、PDF、PNG/JPG 图片、Markdown、IDML、DITA、XLF 格式</p>
                 <p class="upload-tip">温馨提示：PDF直接翻译易出现排版错乱。建议先转换为Word格式上传，可获得更好的排版效果。</p>
               </div>
             </el-upload>
@@ -195,11 +195,18 @@
                             <el-icon><Document /></el-icon>
                             下载译文
                           </el-dropdown-item>
-                          <el-dropdown-item command="source-target" divided>
+                          <el-dropdown-item
+                            v-if="bilingualSupported(job)"
+                            command="source-target"
+                            divided
+                          >
                             <el-icon><Sort /></el-icon>
                             原文在上，译文在下
                           </el-dropdown-item>
-                          <el-dropdown-item command="target-source">
+                          <el-dropdown-item
+                            v-if="bilingualSupported(job)"
+                            command="target-source"
+                          >
                             <el-icon><Sort /></el-icon>
                             译文在上，原文在下
                           </el-dropdown-item>
@@ -442,7 +449,7 @@ function appendSelectedMemoryFileIds(formData) {
 
 function beforeFileUpload(file) {
   const ext = file.name.split('.').pop().toLowerCase()
-  const allowed = ['docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'pdf', 'png', 'jpg', 'jpeg', 'md', 'txt', 'xlf', 'idml']
+  const allowed = ['docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'pdf', 'png', 'jpg', 'jpeg', 'md', 'txt', 'xlf', 'xliff', 'idml', 'dita', 'ditamap', 'xml', 'zip']
   if (!allowed.includes(ext)) {
     ElMessage.error(`不支持的文件格式: .${ext}`)
     return false
@@ -870,6 +877,15 @@ function handleDownloadCommand(job, command) {
     return
   }
   downloadBilingualFile(job, command === 'target-source' ? 'target' : 'source')
+}
+
+// Only Office-like formats can be exported as true bilingual layouts.
+const BILINGUAL_FORMATS = ['docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt']
+
+function bilingualSupported(job) {
+  const name = String(job?.original_filename || job?.translated_filename || '')
+  const extension = name.split('.').pop().toLowerCase()
+  return BILINGUAL_FORMATS.includes(extension)
 }
 
 async function openTranslatedPreview(job) {
