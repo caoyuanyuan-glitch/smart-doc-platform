@@ -7369,6 +7369,10 @@ def _location_status_html(issue):
     status = str(_issue_value(issue, 'location_status', '') or '').lower()
     if status != 'unlocated':
         return ''
+    # 拼写/粘连类问题的原文本就是错的，定位不到是问题本身，不是幻觉；
+    # 这类问题保留在确认清单，不应再给出「原文未找到」的误导性提示。
+    if _is_spelling_like_original(issue):
+        return ''
     return (
         '<div class="issue-field"><span class="issue-label">定位状态:</span>'
         ' <span style="color:#c45656">原文未在文本层找到，可能位于图片或表格中，请对照原文人工核对</span></div>'
@@ -9243,7 +9247,7 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
         f'<tr><td>放行结论</td><td><span class="{verdict_class}">{html_lib.escape(str(verdict))}</span></td></tr>'
         '</tbody></table>'
         '<div class="summary-table-note">分级占比分母为已确认问题，维度分布见第四节汇总表。'
-        '待裁定疑点（HOLD）不进入本报告，在审核详情页逐项复核。</div>'
+        '待裁定疑点（HOLD）不计入问题总数与分级占比，仅在报告底部以注记提示条数，可在审核详情页逐项复核。</div>'
     )
 
 
@@ -9842,7 +9846,6 @@ def _generate_review_html_content(review, doc, issues):
         .issue.confirmed {{ background: #f0f9eb; }}
         .issue.false_positive {{ background: #f4f4f5; opacity: 0.7; }}
         .issue.ignored {{ background: #fafafa; opacity: 0.6; }}
-        .issue.pending {{ }}
         .issue-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
         .issue-title {{ font-weight: bold; color: #303133; }}
         .badge-dimension {{ display: inline-block; padding: 2px 8px; border-radius: 10px; background: #eef6ff; color: #174e83; font-size: 12px; font-weight: 700; }}
@@ -10023,7 +10026,7 @@ def _generate_review_html_content(review, doc, issues):
     html += f"""
         </div>
         <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。<br>
-        确认问题不含「表达与句式」建议：这类建议全部保留在文末折叠区，需逐条判断是否采纳，因此不计入上方问题总数。</div>
+        上方问题总数不含两类折叠区：①「表达与句式」建议，需逐条判断是否采纳；②「原文未在正文定位到」的疑似误报，需展开核对。两类均保留在文末折叠区，均不计入上方问题总数。</div>
         <div class="footer">审核工具：WorkBuddy（AI 文档审核） | 由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
     </div>
 </body>
