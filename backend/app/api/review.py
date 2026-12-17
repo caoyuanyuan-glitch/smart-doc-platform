@@ -83,6 +83,13 @@ from app.review_engine.validation import (
     validate_ai_issue_candidate as engine_validate_ai_issue_candidate,
 )
 from app.review_engine.layers import count_issue_layers
+from app.review_engine.visibility import (
+    HIDDEN,
+    HOLD,
+    VISIBLE,
+    issue_visibility,
+    visible_issues as visibility_visible_issues,
+)
 from app.review_engine.pipeline import (
     drain_pipeline_drop_reasons as pipeline_drain_drop_reasons,
     is_verifiable_ai_text_issue as pipeline_is_verifiable_ai_text_issue,
@@ -1247,13 +1254,29 @@ def _judgment_stats_map(db: Session, review_ids):
     if db is None or not stats:
         return stats
     rows = (
-        db.query(IssueModel.review_id, IssueModel.status, IssueModel.source)
+        db.query(
+            IssueModel.review_id,
+            IssueModel.status,
+            IssueModel.source,
+            IssueModel.publish_state,
+            IssueModel.rule,
+            IssueModel.original_text,
+            IssueModel.context,
+        )
         .filter(IssueModel.review_id.in_(list(stats.keys())))
         .all()
     )
-    for review_id, status, source in rows:
+    for review_id, status, source, publish_state, rule, original_text, context in rows:
         bucket = stats.get(int(review_id))
         if not bucket:
+            continue
+        if issue_visibility({
+            "publish_state": publish_state,
+            "status": status,
+            "rule": rule,
+            "original_text": original_text,
+            "context": context,
+        }) != VISIBLE:
             continue
         status_value = str(status or "pending").strip().lower() or "pending"
         if str(source or "").strip().lower() == "manual":
@@ -3860,33 +3883,58 @@ def _issue_judgment_signatures(issue):
 
 
 def _is_issue_hidden_by_judgment(issue):
-    return str(getattr(issue, 'status', '') or '').lower() in {'false_positive', 'ignored'}
+    return issue_visibility(issue) == HIDDEN
 
 
 def _is_pdf_duplicate_word_extraction_noise(issue):
-    rule = str(getattr(issue, 'rule', '') or '')
-    if rule != 'R024':
-        return False
-    original = str(getattr(issue, 'original_text', '') or '')
-    context = str(getattr(issue, 'context', '') or '')
-    tokens = re.findall(r'\b\w+\b', original.lower())
-    if len(tokens) != 2 or tokens[0] != tokens[1]:
-        return False
-    if re.search(r'\n\s*\n', original):
-        return True
-    return bool(re.search(r'\b(?:Table|Figure|Cat\.\s*No\.|Recommended brand|Library Type|condition)\b', context, re.IGNORECASE))
+    return str(getattr(issue, 'rule', '') or '').strip().upper() == 'R024' and issue_visibility(issue) == HIDDEN
 
 
 def _visible_review_issues(issues):
-    return [issue for issue in issues if not _is_issue_hidden_by_judgment(issue) and not _is_pdf_duplicate_word_extraction_noise(issue)]
+    return visibility_visible_issues(issues)
 
 
 def _review_issues_for_display(issues):
+    return visibility_visible_issues(issues)
+
+
+def _issues_for_report(issues):
+    """报告入口接收可见与待裁定项，隐藏项仍由报告准备阶段排除。"""
     return [
-        issue for issue in issues
-        if str(getattr(issue, 'status', '') or '').lower() != 'ignored'
-        and not _is_pdf_duplicate_word_extraction_noise(issue)
+        issue for issue in issues or []
+        if issue_visibility(issue) in {VISIBLE, HOLD}
     ]
+
+
+def _with_issue_visibility(issue, *, page_review_enabled=None):
+    """补齐 ORM 对象的发布态与可见性，供响应序列化直接消费。"""
+    if isinstance(issue, dict):
+        payload = dict(issue)
+    else:
+        payload = {
+            key: getattr(issue, key, None)
+            for key in (
+                'id', 'review_id', 'severity', 'category', 'rule', 'chapter',
+                'original_text', 'context', 'suggestion', 'description',
+                'audit_basis', 'confidence', 'source', 'status', 'position',
+                'providers', 'publish_state', 'hold_reason', 'page_number',
+                'anchor_text', 'anchor_bbox', 'section_path', 'evidence_type',
+                'created_at', 'updated_at',
+            )
+        }
+    meta = _decode_issue_position(payload.get('position', ''))
+    if not str(payload.get('publish_state') or '').strip():
+        payload['publish_state'] = (
+            meta.get('publish_state')
+            or (HOLD if (
+                bool(payload.get('needs_human_review'))
+                or bool(meta.get('needs_human_review'))
+            ) else 'confirmed')
+        )
+    if str(payload.get('publish_state') or '').strip().lower() == 'hold':
+        payload['hold_reason'] = payload.get('hold_reason') or meta.get('hold_reason')
+    payload['visibility'] = issue_visibility(payload, page_review_enabled=page_review_enabled)
+    return payload
 
 
 def _issue_position_start(issue):
@@ -4012,6 +4060,20 @@ def _normalize_review_issue_display(issues, content=None):
         chunk_index = meta.get('chunk_index')
         if chunk_index not in (None, '') and getattr(issue, 'chunk_index', None) in (None, ''):
             issue.chunk_index = chunk_index
+    for issue in issues:
+        visibility = _with_issue_visibility(issue)
+        if isinstance(issue, dict):
+            issue['visibility'] = visibility['visibility']
+            if not str(issue.get('publish_state') or '').strip():
+                issue['publish_state'] = visibility['publish_state']
+            if issue.get('publish_state') == HOLD and not issue.get('hold_reason'):
+                issue['hold_reason'] = visibility.get('hold_reason')
+        else:
+            issue.visibility = visibility['visibility']
+            if not str(getattr(issue, 'publish_state', '') or '').strip():
+                issue.publish_state = visibility['publish_state']
+            if getattr(issue, 'publish_state', '') == HOLD and not getattr(issue, 'hold_reason', None):
+                issue.hold_reason = visibility.get('hold_reason')
     return issues
 
 
@@ -6628,7 +6690,10 @@ def _run_excel_review_audit(db: Session, document, max_length=30):
 
 
 def _select_export_issues(issues):
-    visible_issues = [issue for issue in _visible_review_issues(issues) if not _should_drop_known_false_positive_issue(issue)]
+    visible_issues = [
+        issue for issue in _visible_review_issues(issues)
+        if not _should_drop_known_false_positive_issue(issue)
+    ]
     selected = pipeline_select_review_issues(visible_issues, status_filter=True)
     if len(selected) != len(visible_issues):
         print(f"[审核] 导出统一流水线过滤: 过滤 {len(visible_issues) - len(selected)} 个, 剩余 {len(selected)} 个")
@@ -7261,7 +7326,13 @@ def _report_issue_to_dict(issue):
     # page_number / needs_human_review 在旧库中可能只在 position meta 中。
     meta = _decode_issue_position(payload.get('position', ''))
     if payload.get('publish_state') in (None, ''):
-        payload['publish_state'] = 'hold' if _issue_value(issue, 'needs_human_review', False) else 'confirmed'
+        payload['publish_state'] = (
+            meta.get('publish_state')
+            or ('hold' if (
+                _issue_value(issue, 'needs_human_review', False)
+                or meta.get('needs_human_review')
+            ) else 'confirmed')
+        )
     if payload.get('hold_reason') in (None, ''):
         payload['hold_reason'] = meta.get('hold_reason') or ''
     page_number = payload.get('page_number') or meta.get('page_number') or meta.get('page') or meta.get('page_no')
@@ -7272,6 +7343,7 @@ def _report_issue_to_dict(issue):
     payload['needs_human_review'] = bool(
         _issue_value(issue, 'needs_human_review', False) or meta.get('needs_human_review')
     )
+    payload['visibility'] = issue_visibility(payload)
     return payload
 
 
@@ -7689,9 +7761,10 @@ def _prepare_report_issues(issues, content, section_index=None):
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
-        is_hold = str(item.get('publish_state') or '').lower() == 'hold'
-        if str(item.get('status') or '').lower() == 'ignored':
+        visibility = item.get('visibility')
+        if visibility == HIDDEN:
             continue
+        is_hold = visibility == HOLD
         if not is_hold:
             if _should_drop_punctuation_issue(item):
                 continue
@@ -9161,12 +9234,12 @@ def _build_category_ratio_rows(issues):
         confirmed = sum(
             1 for issue in issues
             if _ratio_category_label(issue) == category
-            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() != 'hold'
+            and issue_visibility(issue) == VISIBLE
         )
         hold = sum(
             1 for issue in issues
             if _ratio_category_label(issue) == category
-            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() == 'hold'
+            and issue_visibility(issue) == HOLD
         )
         rows.append({
             'category': category,
@@ -9776,19 +9849,19 @@ def _generate_review_html_content(review, doc, issues):
     ]
     unlocated_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() != 'hold'
+        if issue.get('visibility') == VISIBLE
         and not issue.get('style_hint')
         and str(issue.get('location_status') or '').lower() == 'unlocated'
         and not _is_spelling_like_original(issue)
     ]
     hold_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() == 'hold'
+        if issue.get('visibility') == HOLD
         and not issue.get('style_hint')
     ]
     report_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() != 'hold'
+        if issue.get('visibility') == VISIBLE
         and not issue.get('style_hint')
         and not (str(issue.get('location_status') or '').lower() == 'unlocated'
                  and not _is_spelling_like_original(issue))
@@ -18712,12 +18785,26 @@ async def read_review(
 @router.get("/{review_id}/issues", response_model=list[Issue])
 async def read_review_issues(
     review_id: int,
+    scope: str = Query(default="visible"),
+    include_hold: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
     review, doc = _require_review_access(db, review_id, current_user)
     issues = get_issues(db, review_id=review_id)
-    return _normalize_review_issue_display(_review_issues_for_display(issues), getattr(doc, 'content', None))
+    normalized_scope = str(scope or "visible").strip().lower()
+    if include_hold and normalized_scope == "visible":
+        normalized_scope = "all"
+    if normalized_scope == "all":
+        selected = issues
+    elif normalized_scope == "triage":
+        selected = [
+            issue for issue in issues
+            if issue_visibility(issue) in {VISIBLE, HOLD}
+        ]
+    else:
+        selected = _visible_review_issues(issues)
+    return _normalize_review_issue_display(selected, getattr(doc, 'content', None))
 
 
 @router.post("/{review_id}/issues/manual", response_model=Issue)
@@ -18828,7 +18915,7 @@ async def create_manual_review_issue(
     review.total_issues = total
     db.commit()
     db.refresh(created)
-    return created
+    return _with_issue_visibility(created)
 
 
 def _migrate_hold_publish_state(issue, status):
@@ -18857,7 +18944,7 @@ async def update_issue_status(
         db.commit()
         db.refresh(issue)
     _sync_false_positive_memory(db, issue)
-    return issue
+    return _with_issue_visibility(issue)
 
 
 @router.post("/{review_id}/judge")
@@ -18898,7 +18985,7 @@ async def export_review_html(
 ):
     """导出 HTML 报告 (包含所有问题及人工判定状态)"""
     review, doc = _require_review_access(db, review_id, current_user)
-    issues = _normalize_review_issue_display(_visible_review_issues(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
+    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html = _generate_compare_review_html_content(review, doc)
     elif getattr(doc, 'file_type', '') == 'xlsx':
@@ -18916,7 +19003,7 @@ async def export_review_result(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _normalize_review_issue_display(_visible_review_issues(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
+    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
     if document.file_type == "docx":
         export_path, export_name, media_type = _export_review_docx(review, document, issues)
     elif document.file_type == "xlsx":
@@ -18935,7 +19022,7 @@ async def generate_report(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_review_issues(get_issues(db, review_id=review_id))
+    issues = _issues_for_report(get_issues(db, review_id=review_id))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html_content = _generate_compare_review_html_content(review, document)
     elif getattr(document, 'file_type', '') == 'xlsx':
@@ -18963,7 +19050,7 @@ async def get_aggregated_report(
     """
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_review_issues(get_issues(db, review_id=review_id))
+    issues = _issues_for_report(get_issues(db, review_id=review_id))
     issue_dicts = [_report_issue_to_dict(i) for i in issues]
     summary_raw = _load_review_summary(review.summary)
 

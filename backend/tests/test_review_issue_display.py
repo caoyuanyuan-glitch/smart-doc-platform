@@ -16,7 +16,7 @@ from app.models.review import Review
 from app.models.user import User
 
 
-def test_review_issues_for_display_keeps_false_positives():
+def test_review_issues_for_display_excludes_false_positives_and_ignored():
     issues = [
         SimpleNamespace(status='pending', rule='TERM-001', original_text='alpha', context=''),
         SimpleNamespace(status='false_positive', rule='TERM-001', original_text='beta', context=''),
@@ -26,7 +26,7 @@ def test_review_issues_for_display_keeps_false_positives():
 
     visible = review_api._review_issues_for_display(issues)
 
-    assert [issue.status for issue in visible] == ['pending', 'false_positive', 'confirmed']
+    assert [issue.status for issue in visible] == ['pending', 'confirmed']
 
 
 def test_visible_review_issues_drops_judged_false_positives():
@@ -130,18 +130,19 @@ class _FakeDB:
         return _FakeQuery(self.rows)
 
 
-def test_judgment_stats_map_counts_false_positives_and_manual():
+def test_judgment_stats_map_matches_visible_issue_scope():
     db = _FakeDB([
-        (7, 'confirmed', 'ai'),
-        (7, 'false_positive', 'rule'),
-        (7, 'pending', 'manual'),
-        (7, 'ignored', 'ai'),
+        (7, 'confirmed', 'ai', 'confirmed', 'TERM-001', 'alpha', 'alpha'),
+        (7, 'false_positive', 'rule', 'confirmed', 'TERM-001', 'beta', 'beta'),
+        (7, 'pending', 'manual', 'confirmed', 'TERM-001', 'gamma', 'gamma'),
+        (7, 'pending', 'ai', 'hold', 'AI-PAGE-REVIEW', 'delta', 'delta'),
+        (7, 'ignored', 'ai', 'confirmed', 'TERM-001', 'epsilon', 'epsilon'),
     ])
 
     stats = review_api._judgment_stats_map(db, [7])
 
     assert stats[7]['confirmed'] == 1
-    assert stats[7]['false_positive'] == 1
+    assert stats[7]['false_positive'] == 0
     assert stats[7]['pending'] == 1
     assert stats[7]['manual'] == 1
 
@@ -247,12 +248,22 @@ class ReviewReportFalsePositiveTestCase(unittest.TestCase):
         finally:
             db.close()
 
-    def test_issue_list_keeps_false_positives_for_manual_review(self):
+    def test_issue_list_excludes_false_positives_by_default(self):
         response = self.client.get(f"/api/review/{self.review_id}/issues", headers=self.headers)
 
         assert response.status_code == 200
         originals = {issue["original_text"] for issue in response.json()}
-        assert {"REALMARKERTOKEN", "FALSEMARKERTOKEN"} <= originals
+        assert originals == {"REALMARKERTOKEN"}
+
+        all_issues = self.client.get(
+            f"/api/review/{self.review_id}/issues",
+            params={"scope": "all"},
+            headers=self.headers,
+        )
+        assert all_issues.status_code == 200
+        all_originals = {issue["original_text"]: issue["visibility"] for issue in all_issues.json()}
+        assert all_originals["REALMARKERTOKEN"] == "visible"
+        assert all_originals["FALSEMARKERTOKEN"] == "hidden"
 
     def test_reports_and_exports_exclude_judged_false_positives(self):
         for path in ("report", "export-html"):

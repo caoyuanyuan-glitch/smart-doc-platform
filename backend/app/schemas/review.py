@@ -89,6 +89,7 @@ class Issue(BaseModel):
     position: str
     providers: Optional[str] = None  # JSON array: ["qwen","deepseek"]
     publish_state: str = "confirmed"
+    visibility: str = "visible"
     hold_reason: Optional[str] = None
     page_number: Optional[int] = None
     anchor_text: Optional[str] = None
