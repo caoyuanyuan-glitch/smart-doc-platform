@@ -648,7 +648,6 @@
           <el-option v-for="cat in dialogCategories" :key="cat" :label="cat" :value="cat" />
         </el-select>
           <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
-          <el-option label="待裁定 HOLD" value="hold" />
           <el-option label="待确认" value="pending" />
           <el-option label="已确认" value="confirmed" />
           <el-option label="误报" value="false_positive" />
@@ -971,21 +970,22 @@
         </div>
       </el-card>
 
-      <el-alert
-        v-if="holdIssueCount"
-        class="suspected-fp-alert"
-        type="warning"
-        :closable="false"
-        show-icon
-        style="margin-bottom:12px"
-      >
-        <template #title>
-          待裁定疑点 {{ holdIssueCount }} 条不进入最终报告，请在此逐项点击「误报 / 已确认」完成裁定。
-          <el-button size="small" text type="primary" @click="issueFilter.status = issueFilter.status === 'hold' ? '' : 'hold'">
-            {{ issueFilter.status === 'hold' ? '显示全部' : '仅看待裁定' }}
-          </el-button>
-        </template>
-      </el-alert>
+      <el-tabs v-model="issueViewTab" class="issue-view-tabs">
+        <el-tab-pane :label="`已确认 ${confirmedIssueCount}`" name="confirmed" />
+        <el-tab-pane :label="`待裁定 ${holdIssueCount}`" name="hold" />
+      </el-tabs>
+
+      <div v-if="issueViewTab === 'hold' && holdDialogGroups.length" class="hold-category-summary">
+        <el-tag
+          v-for="group in holdDialogGroups"
+          :key="group.category"
+          size="small"
+          type="warning"
+          effect="plain"
+        >
+          {{ group.category }} {{ group.count }}
+        </el-tag>
+      </div>
 
       <el-alert
         v-if="suspectedFalsePositiveCount"
@@ -1402,8 +1402,8 @@
             </div>
           </div>
           <div class="report-issues">
-            <h4>问题列表</h4>
-            <el-table :data="reportIssues" border>
+            <h4>问题列表（已确认 {{ visibleReportIssues.length }} / 待裁定 {{ holdReportIssues.length }}）</h4>
+            <el-table :data="visibleReportIssues" border>
               <el-table-column prop="display_id" label="编号" width="90" />
               <el-table-column prop="severity" label="级别" width="100">
                 <template #default="scope">
@@ -1433,6 +1433,28 @@
                     </template>
                     <span v-else style="color:#999;font-size:11px">-</span>
                   </div>
+                </template>
+              </el-table-column>
+              <el-table-column prop="category" label="分类" width="120" />
+              <el-table-column label="章节" width="180">
+                <template #default="scope">
+                  {{ issueChapterLabel(scope.row) }}
+                </template>
+              </el-table-column>
+              <el-table-column label="上下文" min-width="500">
+                <template #default="scope">
+                  <span class="context-text" v-html="renderIssueContext(scope.row, currentReport?.mode)"></span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="suggestion" label="建议" min-width="200" />
+              <el-table-column prop="audit_basis" label="审核依据" min-width="200" />
+            </el-table>
+            <h4 v-if="holdReportIssues.length" style="margin-top:16px">待裁定疑点</h4>
+            <el-table v-if="holdReportIssues.length" :data="holdReportIssues" border>
+              <el-table-column prop="display_id" label="编号" width="90" />
+              <el-table-column prop="severity" label="级别" width="100">
+                <template #default="scope">
+                  <el-tag :type="getSeverityType(scope.row.severity)">{{ getSeverityLabel(scope.row.severity) }}</el-tag>
                 </template>
               </el-table-column>
               <el-table-column prop="category" label="分类" width="120" />
@@ -1484,6 +1506,7 @@ const currentReport = ref(null)
 // 行内报告：按任务ID存储问题列表和筛选条件
 const taskIssues = reactive({})
 const rowFilters = reactive({})
+const reportIssues = ref([])
 
 // 文档审核状态 (按文档ID存储)
 const docReviewStatus = reactive({})
@@ -1494,6 +1517,7 @@ let sseConnections = new Map()  // reviewId → EventSource
 // 问题详情弹窗
 const issueDialogVisible = ref(false)
 const currentTaskId = ref(null)
+const issueViewTab = ref('confirmed')
 const issueFilter = reactive({ keyword: '', category: '', status: '', severity: '', source: '' })
 const selectedIssueIds = ref([])
 const issueTableRef = ref(null)
@@ -1540,13 +1564,13 @@ const dialogSources = computed(() => {
 const filteredDialogIssues = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
   const showFalsePositives = issueFilter.status === 'false_positive'
-  const showHold = issueFilter.status === 'hold'
+  const showHold = issueViewTab.value === 'hold'
   return list.filter(i => {
     if (issueHiddenByJudgment(i, { showFalsePositives: showFalsePositives || showHold })) return false
+    const isHold = String(i.publish_state || '').toLowerCase() === 'hold'
+    if (showHold !== isHold) return false
     if (issueFilter.category && i.category !== issueFilter.category) return false
-    if (showHold) {
-      if (String(i.publish_state || '').toLowerCase() !== 'hold') return false
-    } else if (issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
+    if (issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
     if (issueFilter.severity && i.severity !== issueFilter.severity) return false
     if (issueFilter.source && String(i.source || '') !== issueFilter.source) return false
     if (issueFilter.keyword) {
@@ -1578,6 +1602,22 @@ const suspectedFalsePositiveCount = computed(() => {
 const holdIssueCount = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
   return list.filter(item => String(item.publish_state || '').toLowerCase() === 'hold').length
+})
+const holdDialogGroups = computed(() => {
+  const groups = new Map()
+  for (const item of filteredDialogIssues.value) {
+    const category = String(item.category || '未分类').trim() || '未分类'
+    if (!groups.has(category)) groups.set(category, [])
+    groups.get(category).push(item)
+  }
+  return Array.from(groups, ([category, items]) => ({ category, count: items.length }))
+})
+const confirmedIssueCount = computed(() => {
+  const list = taskIssues[currentTaskId.value] || []
+  return list.filter(item => (
+    String(item.publish_state || 'confirmed').toLowerCase() !== 'hold'
+    && !issueHiddenByJudgment(item)
+  )).length
 })
 const pagedReviews = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
@@ -1876,7 +1916,7 @@ const showProviderColumn = computed(() => {
 })
 
 const showReportProviderColumn = computed(() => {
-  return reportIssues.value.some(issue => {
+  return visibleReportIssues.value.some(issue => {
     try {
       const providers = typeof issue.providers === 'string'
         ? JSON.parse(issue.providers) : issue.providers
@@ -2001,6 +2041,10 @@ watch(filteredDialogIssues, (list) => {
   }
 })
 
+watch(issueViewTab, () => {
+  issuePage.value = 1
+})
+
 watch(historyReviews, (list) => {
   const maxPage = Math.max(1, Math.ceil(list.length / taskPageSize.value) || 1)
   if (taskPage.value > maxPage) {
@@ -2050,21 +2094,32 @@ const issueStats = computed(() => {
 
 const reportStats = computed(() => {
   const stats = { fatal: 0, serious: 0, general: 0, suggestion: 0 }
-  issues.value.forEach(issue => {
+  reportIssues.value.forEach(issue => {
     if (issueHiddenByJudgment(issue)) return
+    if (String(issue.publish_state || 'confirmed').toLowerCase() === 'hold') return
     if (stats[issue.severity] !== undefined) stats[issue.severity]++
   })
   return stats
 })
 
-const reportIssues = computed(() => {
-  return issues.value
-    .filter(issue => !issueHiddenByJudgment(issue))
+const visibleReportIssues = computed(() => {
+  return reportIssues.value
+    .filter(issue => !issueHiddenByJudgment(issue) && String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold')
     .map((issue, index) => ({
       ...issue,
       display_id: `#${String(index + 1).padStart(4, '0')}`,
       db_id: issue.id,
     }))
+})
+const holdReportIssues = computed(() => {
+  return reportIssues.value
+    .filter(issue => !issueHiddenByJudgment(issue) && String(issue.publish_state || '').toLowerCase() === 'hold')
+    .map((issue, index) => ({
+      ...issue,
+      display_id: `#${String(index + 1).padStart(4, '0')}`,
+      db_id: issue.id,
+    }))
+    .sort((left, right) => String(left.category || '未分类').localeCompare(String(right.category || '未分类')))
 })
 
 const categories = computed(() => {
@@ -3073,7 +3128,7 @@ function canStartReview(document) {
 
 async function loadReviewIssues(reviewId) {
   try {
-    const response = await reviewAPI.getIssues(reviewId)
+    const response = await reviewAPI.getIssues(reviewId, { include_hold: 1 })
     const data = response.data || []
     issues.value = data
     taskIssues[reviewId] = data
@@ -3115,6 +3170,7 @@ function emptyJudgmentStats() {
 function computeJudgmentStats(issueList) {
   const stats = emptyJudgmentStats()
   for (const issue of issueList || []) {
+    if (String(issue.publish_state || 'confirmed').toLowerCase() === 'hold') continue
     const status = String(issue.status || 'pending').toLowerCase()
     if (issue.source === 'manual') stats.manual++
     if (status === 'confirmed') stats.confirmed++
@@ -3157,7 +3213,9 @@ function resetRowFilter(taskId) {
 function exportTaskReport(row) {
   try {
     const taskId = row.id
-    const taskIssuesList = taskIssues[taskId] || []
+    const taskIssuesList = (taskIssues[taskId] || []).filter(
+      issue => String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold'
+    )
     const stats = computeIssueStats(taskIssuesList)
 
     let html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
@@ -3194,7 +3252,9 @@ th{background:#f8f9fa;font-weight:bold}
     html += `</div><h2>问题详情</h2><table><thead><tr>
 <th>级别</th><th>分类</th><th>章节</th><th>原文</th><th>上下文</th><th>修改建议</th><th>审核依据</th></tr></thead><tbody>`
 
-    filterTaskIssues(taskId).forEach(issue => {
+    filterTaskIssues(taskId)
+      .filter(issue => String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold')
+      .forEach(issue => {
       html += `<tr class="issue-row"><td>${getSeverityLabel(issue.severity)}</td>
 <td>${issue.category || '-'}</td><td>${issue.chapter || '-'}</td>
 <td>${issue.original_text || '-'}</td>
@@ -3481,6 +3541,7 @@ async function openIssueDialog(row) {
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
+  issueViewTab.value = 'confirmed'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false
@@ -3511,6 +3572,7 @@ async function openIssueDialogByDoc(documentId) {
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
+  issueViewTab.value = 'confirmed'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false
@@ -3801,7 +3863,10 @@ async function batchConfirmAll(taskId) {
   await loadReviewIssues(taskId)
 
   const list = taskIssues[taskId] || []
-  const pending = list.filter(i => !i.status || i.status === 'pending')
+  const pending = list.filter(i => (
+    String(i.publish_state || 'confirmed').toLowerCase() !== 'hold'
+    && (!i.status || i.status === 'pending')
+  ))
   if (pending.length === 0) {
     ElMessage.info('没有待确认的问题')
     return
@@ -4107,8 +4172,8 @@ async function loadReport(id) {
   try {
     const report = reviews.value.find(r => r.id === id) || {}
     currentReport.value = report
-    const response = await reviewAPI.getIssues(id)
-    issues.value = response.data || []
+    const response = await reviewAPI.getIssues(id, { include_hold: 1 })
+    reportIssues.value = response.data || []
     showReport.value = true
   } catch (error) {
     ElMessage.error('加载报告失败')

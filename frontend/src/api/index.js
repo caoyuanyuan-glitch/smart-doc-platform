@@ -162,7 +162,7 @@ export const reviewAPI = {
     })
   },
   get: (id) => instance.get(`/review/${id}`),
-  getIssues: (id) => instance.get(`/review/${id}/issues`),
+  getIssues: (id, params = {}) => instance.get(`/review/${id}/issues`, { params }),
   createManualIssue: (id, data) => instance.post(`/review/${id}/issues/manual`, data),
   getParsedText: (id) => instance.get(`/review/${id}/parsed-text`),
   compareGold: (id, file) => {
