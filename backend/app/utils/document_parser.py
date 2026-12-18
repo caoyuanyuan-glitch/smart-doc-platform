@@ -380,13 +380,15 @@ def extract_pdf(file_path):
                 )
                 page_blocks.append(text_block)
 
-            page_blocks = _merge_table_like_blocks(page_blocks)
-            page_text = _join_page_blocks(page_blocks, page.rect.width)
+            image_blocks = [block for block in page_blocks if block.block_type == 'image']
+            text_blocks = _merge_table_like_blocks(
+                [block for block in page_blocks if block.block_type != 'image']
+            )
+            page_blocks = sorted(text_blocks + image_blocks, key=_block_sort_key)
+            page_text = _join_page_blocks(text_blocks, page.rect.width)
             blocks.extend(page_blocks)
             page_texts.append(page_text)
-            text_without_images = "".join(
-                block.text for block in page_blocks if block.block_type != 'image'
-            )
+            text_without_images = "".join(block.text for block in text_blocks)
             page_area = max(float(page.rect.width or 0.0) * float(page.rect.height or 0.0), 1.0)
             text_area = sum(
                 max(0.0, float(block.bbox[2]) - float(block.bbox[0]))
@@ -593,16 +595,34 @@ def _apply_pdf_page_ocr_routing(file_path, page_texts, diagnostics, raw_diagnost
                     item['notes'] = list(item.get('notes') or []) + ['page_out_of_range']
                     continue
                 ocr_text = _ocr_pdf_page_text(doc.load_page(page_number - 1))
-                if ocr_text:
+                if not ocr_text:
+                    item['ocr_applied'] = False
+                    item['notes'] = list(item.get('notes') or []) + ['ocr_empty_or_unavailable']
+                    continue
+                if str(item.get('grade') or '').lower() == 'image_only':
                     output[page_number - 1] = ocr_text
                     raw = raw_by_page.get(page_number)
                     if raw is not None:
                         raw['text'] = ocr_text
                     item['ocr_applied'] = True
                     item['notes'] = list(item.get('notes') or []) + [f'ocr_chars={len(ocr_text)}']
+                    continue
+                # poor 页已有文本层：只有 OCR 文本明显更丰富时才替换，避免降级。
+                old_text = str(output[page_number - 1] or '')
+                old_chars = len(re.sub(r'\s+', '', old_text))
+                ocr_chars = len(re.sub(r'\s+', '', ocr_text))
+                if ocr_chars >= max(old_chars * 1.1, old_chars + 4):
+                    output[page_number - 1] = ocr_text
+                    raw = raw_by_page.get(page_number)
+                    if raw is not None:
+                        raw['text'] = ocr_text
+                    item['ocr_applied'] = True
+                    item['notes'] = list(item.get('notes') or []) + [f'ocr_chars={ocr_chars}']
                 else:
                     item['ocr_applied'] = False
-                    item['notes'] = list(item.get('notes') or []) + ['ocr_empty_or_unavailable']
+                    item['notes'] = list(item.get('notes') or []) + [
+                        f'ocr_not_richer(old_chars={old_chars},ocr_chars={ocr_chars})'
+                    ]
     except Exception as exc:
         for item in diagnostics:
             if item.get('route') == 'ocr_page':

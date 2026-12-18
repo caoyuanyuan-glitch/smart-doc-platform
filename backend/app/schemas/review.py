@@ -149,6 +149,7 @@ class VisualVerification(BaseModel):
     verified_at: Optional[str] = None
     evidence_page: Optional[int] = None
     crop_used: Optional[str] = None
+    crop_source: Optional[str] = None
     evidence_path: Optional[str] = None
     bbox: Optional[list[float]] = None
 

@@ -3580,7 +3580,13 @@ function issueHasFlag(issue, flag) {
 }
 
 function issueVisibility(issue) {
-  return String(issue?.visibility || '').trim().toLowerCase()
+  const explicit = String(issue?.visibility || '').trim().toLowerCase()
+  if (explicit) return explicit
+  const state = String(issue?.publish_state || '').trim().toLowerCase()
+  const status = String(issue?.status || '').trim().toLowerCase()
+  if (state === 'suppressed' || status === 'ignored' || status === 'false_positive') return 'hidden'
+  if (state === 'hold') return 'hold'
+  return 'visible'
 }
 
 function issueRowClassName({ row }) {

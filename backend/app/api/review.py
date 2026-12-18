@@ -1057,9 +1057,9 @@ def _confidence_score_for_issue(issue) -> int:
     text_evidence = 30 if str(_issue_value(issue, 'original_text', '') or '').strip() else 0
     location_evidence = 25 if quality == 'verified' else (15 if quality == 'unverified' else 0)
     visual_evidence = 25 if visual_status == 'verified' else (
-        10 if visual_status in {'rejected', 'skipped'} else 0
+        10 if visual_status == 'skipped' else 0
     )
-    cross_validation = 20 if rule or source in {'rule', 'spellcheck', 'term'} else 0
+    cross_validation = 20 if source in {'rule', 'spellcheck', 'term'} else 0
     model_score = text_evidence + location_evidence + visual_evidence + cross_validation
     return max(0, min(100, round(base * 0.4 + model_score * 0.6)))
 
@@ -1326,21 +1326,27 @@ def _judgment_stats_map(db: Session, review_ids):
             IssueModel.rule,
             IssueModel.original_text,
             IssueModel.context,
+            IssueModel.position,
+            IssueModel.hold_reason,
         )
         .filter(IssueModel.review_id.in_(list(stats.keys())))
         .all()
     )
-    for review_id, status, source, publish_state, rule, original_text, context in rows:
+    for review_id, status, source, publish_state, rule, original_text, context, position, hold_reason in rows:
         bucket = stats.get(int(review_id))
         if not bucket:
             continue
-        if issue_visibility({
+        payload = {
             "publish_state": publish_state,
             "status": status,
             "rule": rule,
             "original_text": original_text,
             "context": context,
-        }) != VISIBLE:
+            "position": position,
+            "hold_reason": hold_reason,
+        }
+        payload = _with_issue_visibility(payload)
+        if issue_visibility(payload) != VISIBLE:
             continue
         status_value = str(status or "pending").strip().lower() or "pending"
         if str(source or "").strip().lower() == "manual":
@@ -3842,7 +3848,7 @@ def _issue_kind_for(issue) -> str:
     rule = str(_issue_value(issue, 'rule', '') or '').upper()
     if 'visual' in rule or source == 'visual':
         return 'visual'
-    if rule.startswith('PARSE-') or 'parse_diagnostic' in issue:
+    if rule.startswith('PARSE-') or _issue_value(issue, 'parse_diagnostic', None):
         return 'parse'
     if source in {'rule', 'spellcheck', 'term'} or rule:
         return 'deterministic' if source in {'rule', 'spellcheck', 'term'} else 'ai_assisted'
@@ -8049,6 +8055,7 @@ _HOLD_REASON_LABELS = {
     'visual:unavailable': '视觉服务不可用，需人工复核',
     'visual:uncertain': '视觉复核不确定，需人工复核',
     'parse:poor': 'PDF 解析质量差，需人工复核',
+    'parse:image_only': 'PDF 图片页需 OCR/视觉复核',
     'evidence:low': '证据不足，待人工复核',
     'fp:suppressed': '命中误报指纹，待人工确认',
     'ruled_fp:soft_filter': '命中已知误报特征，降权保留，待人工确认',
@@ -8074,6 +8081,50 @@ def _hold_reason_label(issue):
         if raw.startswith(prefix):
             return label
     return '证据不足，待人工复核'
+
+
+def _build_pdf_parse_quality_issue(item):
+    from app.review_engine.visual import build_visual_verification
+
+    page_number = int(item.get('page_number') or 0)
+    if not page_number:
+        return None
+    parse_grade = str(item.get('grade') or 'poor')
+    parse_hold_reason = f'parse:{parse_grade}'
+    return {
+        'severity': 'suggestion',
+        'category': '解析质量',
+        'rule': 'PARSE-PDF-001',
+        'chapter': f'第{page_number}页',
+        'original_text': f'第{page_number}页解析质量={item.get("grade")}',
+        'context': '; '.join(str(note) for note in (item.get('notes') or []))[:300],
+        'suggestion': '请人工复核该页 PDF 文本层与页面渲染结果',
+        'description': 'PDF 逐页解析诊断发现文本层质量不足，仅作待复核提示',
+        'audit_basis': 'PDF 逐页解析诊断',
+        'confidence': 70,
+        'source': 'rule',
+        'status': 'pending',
+        'publish_state': 'hold',
+        'hold_reason': parse_hold_reason,
+        'issue_kind': 'parse',
+        'confidence_score': 60,
+        'confidence_level': 'medium',
+        'page_number': page_number,
+        'anchor_text': f'第{page_number}页',
+        'parse_diagnostic': item,
+        'visual_verification': build_visual_verification(
+            status='skipped',
+            error_code='parse_poor' if parse_grade == 'poor' else 'parse_image_only',
+            evidence_page=page_number,
+        ),
+        'position': json.dumps({
+            'page_number': page_number,
+            'publish_state': 'hold',
+            'hold_reason': parse_hold_reason,
+            'needs_human_review': True,
+        }, ensure_ascii=False),
+        'needs_human_review': True,
+    }
 
 
 # 报告维度单一数据源：_issue_dimension 的返回值必须都在这里，避免各处列表漏改。
@@ -16928,44 +16979,10 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 if item.get('grade') in {'poor', 'image_only'}
             ]
             if parse_bad:
-                from app.review_engine.visual import build_visual_verification
                 for item in parse_bad:
-                    page_number = int(item.get('page_number') or 0)
-                    if not page_number:
-                        continue
-                    parse_issue = {
-                        'severity': 'suggestion',
-                        'category': '解析质量',
-                        'rule': 'PARSE-PDF-001',
-                        'chapter': f'第{page_number}页',
-                        'original_text': f'第{page_number}页解析质量={item.get("grade")}',
-                        'context': '; '.join(str(note) for note in (item.get('notes') or []))[:300],
-                        'suggestion': '请人工复核该页 PDF 文本层与页面渲染结果',
-                        'description': 'PDF 逐页解析诊断发现文本层质量不足，仅作待复核提示',
-                        'audit_basis': 'PDF 逐页解析诊断',
-                        'confidence': 70,
-                        'source': 'rule',
-                        'status': 'pending',
-                        'publish_state': 'hold',
-                        'hold_reason': 'parse:poor',
-                        'issue_kind': 'parse',
-                        'confidence_score': 60,
-                        'confidence_level': 'medium',
-                        'page_number': page_number,
-                        'anchor_text': f'第{page_number}页',
-                        'parse_diagnostic': item,
-                        'visual_verification': build_visual_verification(
-                            status='skipped', error_code='parse_poor', evidence_page=page_number
-                        ),
-                        'position': json.dumps({
-                            'page_number': page_number,
-                            'publish_state': 'hold',
-                            'hold_reason': 'parse:poor',
-                            'needs_human_review': True,
-                        }, ensure_ascii=False),
-                        'needs_human_review': True,
-                    }
-                    issues.append(parse_issue)
+                    parse_issue = _build_pdf_parse_quality_issue(item)
+                    if parse_issue:
+                        issues.append(parse_issue)
                 pdf_visual_verification = dict(pdf_visual_verification or {})
                 pdf_visual_verification['parse_poor_issue_count'] = len(parse_bad)
                 pdf_visual_verification['parse_diagnostic_summary'] = parse_summary

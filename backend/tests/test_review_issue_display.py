@@ -132,11 +132,11 @@ class _FakeDB:
 
 def test_judgment_stats_map_matches_visible_issue_scope():
     db = _FakeDB([
-        (7, 'confirmed', 'ai', 'confirmed', 'TERM-001', 'alpha', 'alpha'),
-        (7, 'false_positive', 'rule', 'confirmed', 'TERM-001', 'beta', 'beta'),
-        (7, 'pending', 'manual', 'confirmed', 'TERM-001', 'gamma', 'gamma'),
-        (7, 'pending', 'ai', 'hold', 'AI-PAGE-REVIEW', 'delta', 'delta'),
-        (7, 'ignored', 'ai', 'confirmed', 'TERM-001', 'epsilon', 'epsilon'),
+        (7, 'confirmed', 'ai', 'confirmed', 'TERM-001', 'alpha', 'alpha', '{}', ''),
+        (7, 'false_positive', 'rule', 'confirmed', 'TERM-001', 'beta', 'beta', '{}', ''),
+        (7, 'pending', 'manual', 'confirmed', 'TERM-001', 'gamma', 'gamma', '{}', ''),
+        (7, 'pending', 'ai', 'hold', 'AI-PAGE-REVIEW', 'delta', 'delta', '{}', ''),
+        (7, 'ignored', 'ai', 'confirmed', 'TERM-001', 'epsilon', 'epsilon', '{}', ''),
     ])
 
     stats = review_api._judgment_stats_map(db, [7])
