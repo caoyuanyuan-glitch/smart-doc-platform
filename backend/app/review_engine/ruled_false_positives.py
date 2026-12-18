@@ -27,11 +27,11 @@ from typing import Any
 def _strict_ruled_fp_enabled() -> bool:
     """001423 专用严格过滤规则总开关。
 
-    默认关闭（0）：这批规则是针对单一文档逐条写的正则，全局生效会误伤
-    其他文档的单位空格/粘连/交叉引用真问题（实测全量 recall 77.6%→65.3%）。
-    仅在明确需要对 001423 这类文档做误报治理时设 REVIEW_RULED_FP_STRICT=1。
+    默认开启（1）：逐页泛评通道默认关闭后，strict 规则是清理剩余
+    抽取伪影/体例争议的主要手段；若某类规则出现回归，可设
+    REVIEW_RULED_FP_STRICT=0 回退。
     """
-    return os.getenv("REVIEW_RULED_FP_STRICT", "0").strip() not in {"0", "false", "False"}
+    return os.getenv("REVIEW_RULED_FP_STRICT", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def _val(issue: Any, key: str) -> str:

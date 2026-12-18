@@ -21,6 +21,7 @@ issue 页覆盖率平均只有约 46%，139 条漏检里有 47 条落在**零 is
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -31,10 +32,22 @@ from app.review_engine.issue_position_utils import (
     encode_position as _encode_position,
 )
 
+def page_review_enabled() -> bool:
+    """逐页泛评通道总闸：默认关闭，需显式开启才逐页调用模型。"""
+    return os.getenv("REVIEW_PAGE_REVIEW_ENABLED", "0").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+
+
 RULE_ID = "AI-PAGE-REVIEW"
 MIN_SNIPPET_CHARS = 4
 MAX_ISSUES_PER_PAGE = 8
-MAX_ISSUES_PER_DOC = 0  # 0 = 不限；评分池需全量，用户清单由调用方另行限额
+MAX_ISSUES_PER_DOC = _env_int("REVIEW_PAGE_REVIEW_MAX", 24)  # 0 = 不限；0 会放开泛评刷屏
 MIN_CONFIDENCE = 60
 CONTEXT_TAIL_CHARS = 200
 

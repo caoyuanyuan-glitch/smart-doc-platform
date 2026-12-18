@@ -1217,6 +1217,10 @@ def _empty_judgment_stats():
     }
 
 
+def _issue_publish_state(issue) -> str:
+    return str(_issue_value(issue, "publish_state", "confirmed") or "confirmed").strip().lower()
+
+
 def _compact_review_list_summary(summary):
     """Keep list payloads small; full diagnostics stay on aggregated-report."""
     if summary in (None, ""):
@@ -1247,15 +1251,17 @@ def _judgment_stats_map(db: Session, review_ids):
     if db is None or not stats:
         return stats
     rows = (
-        db.query(IssueModel.review_id, IssueModel.status, IssueModel.source)
+        db.query(IssueModel.review_id, IssueModel.status, IssueModel.source, IssueModel.publish_state)
         .filter(IssueModel.review_id.in_(list(stats.keys())))
         .all()
     )
-    for review_id, status, source in rows:
+    for review_id, status, source, publish_state in rows:
         bucket = stats.get(int(review_id))
         if not bucket:
             continue
         status_value = str(status or "pending").strip().lower() or "pending"
+        if str(publish_state or "confirmed").strip().lower() == "hold":
+            continue
         if str(source or "").strip().lower() == "manual":
             bucket["manual"] += 1
         if status_value == "confirmed":
@@ -6628,7 +6634,10 @@ def _run_excel_review_audit(db: Session, document, max_length=30):
 
 
 def _select_export_issues(issues):
-    visible_issues = [issue for issue in _visible_review_issues(issues) if not _should_drop_known_false_positive_issue(issue)]
+    visible_issues = [
+        issue for issue in _visible_review_issues(_filter_disabled_page_review_issues(issues))
+        if not _should_drop_known_false_positive_issue(issue)
+    ]
     selected = pipeline_select_review_issues(visible_issues, status_filter=True)
     if len(selected) != len(visible_issues):
         print(f"[审核] 导出统一流水线过滤: 过滤 {len(visible_issues) - len(selected)} 个, 剩余 {len(selected)} 个")
@@ -7685,7 +7694,7 @@ def _is_spelling_like_original(issue):
 
 
 def _prepare_report_issues(issues, content, section_index=None):
-    issues = pipeline_select_review_issues(issues, status_filter=False)
+    issues = pipeline_select_review_issues(_filter_disabled_page_review_issues(issues), status_filter=False)
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
@@ -15717,26 +15726,58 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
     return issues
 
 
+def _page_review_enabled() -> bool:
+    try:
+        from app.review_engine.page_review import page_review_enabled
+        return page_review_enabled()
+    except Exception:
+        return False
+
+
+def _filter_disabled_page_review_issues(issues: list) -> list:
+    """逐页通道关闭时，在持久化前丢弃其残留问题。
+
+    逐页泛评默认关闭；该守卫覆盖缓存、历史重放等绕过调用点门控的路径。
+    """
+    if _page_review_enabled():
+        return list(issues or [])
+    return [
+        issue for issue in (issues or [])
+        if str(_issue_value(issue, "rule", "") or "").strip().upper() != "AI-PAGE-REVIEW"
+    ]
+
+
+def _visible_issues_for_review(issues: list) -> list:
+    return _visible_review_issues(_filter_disabled_page_review_issues(issues))
+
+
+def _display_issues_for_review(issues: list) -> list:
+    return _review_issues_for_display(_filter_disabled_page_review_issues(issues))
+
+
 def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "", stats_out: dict | None = None) -> list:
     """逐页 LLM 送审（规则号 AI-PAGE-REVIEW，2026-12-09）。
 
-    与离线 88% 实测配置对齐：单页 ≤8 条、单文档默认不限（可由调用方限额）、
+    与离线 88% 实测配置对齐：单页 ≤8 条、单文档默认封顶 24 条（可由环境变量调整）、
     置信度 ≥60、片段必须能在该页原文逐字定位。provider 默认 pin 到 deepseek，
     避免跟随全局优先级换模型导致分档漂移；可用 PAGE_REVIEW_PROVIDER=auto 关闭 pin。
 
-    开关：REVIEW_PAGE_LEVEL（默认 1）、REVIEW_PAGE_WORKERS（默认 4）、
+    开关：REVIEW_PAGE_REVIEW_ENABLED（默认 0）、REVIEW_PAGE_LEVEL（默认 1）、REVIEW_PAGE_WORKERS（默认 4）、
     REVIEW_PAGE_MAX_PAGES（默认 0 = 不限）、REVIEW_PAGE_MAX_ISSUES_PER_PAGE（默认 8）、
-    REVIEW_PAGE_MAX_ISSUES_PER_DOC（默认 0 = 不限）、REVIEW_PAGE_DEDUPE_MODE（text|page+category）。
+    REVIEW_PAGE_MAX_ISSUES_PER_DOC（默认 24）、REVIEW_PAGE_DEDUPE_MODE（text|page+category）。
     任何异常都降级为空列表，不影响主审核流程。
     """
     import os
 
     stats = stats_out if isinstance(stats_out, dict) else {}
+    if not _page_review_enabled():
+        stats.update({"enabled": False, "issues_total": 0})
+        return []
     if str(os.getenv("REVIEW_PAGE_LEVEL", "1")).strip().lower() in {"0", "false", "off", "no"}:
         stats.update({"enabled": False, "issues_total": 0})
         return []
     try:
-        from app.review_engine.page_review import review_pages
+        from app.review_engine.page_review import MAX_ISSUES_PER_DOC, review_pages
     except Exception as exc:  # 模块缺失不应影响审核
         print(f"[审核] 逐页送审模块不可用: {exc}")
         stats.update({"enabled": False, "error": "module_unavailable", "issues_total": 0})
@@ -15763,9 +15804,10 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
         page_cap = 8
     page_cap = max(0, page_cap)
     try:
-        doc_cap = int(os.getenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", "0") or 0)
+        default_doc_cap = str(MAX_ISSUES_PER_DOC)
+        doc_cap = int(os.getenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", default_doc_cap) or default_doc_cap)
     except ValueError:
-        doc_cap = 0
+        doc_cap = MAX_ISSUES_PER_DOC
     doc_cap = max(0, doc_cap)
 
     provider = str(os.getenv("PAGE_REVIEW_PROVIDER", "deepseek") or "").strip().lower() or "auto"
@@ -16554,7 +16596,12 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if filled:
                 print(f"[审核] 页码回填(去重前): {filled} 条")
 
-        if _page_fuse_before and str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
+        if (
+            _page_review_enabled()
+            and _page_fuse_before
+            and str(getattr(document, 'file_type', '') or '').lower() == 'pdf'
+            and has_ai_client and not snippet_review
+        ):
             try:
                 page_review_stats["placement"] = "before_finalize"
                 _fused_issues = _run_page_level_review(
@@ -16590,7 +16637,12 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
 
-        if not _page_fuse_before and str(getattr(document, 'file_type', '') or '').lower() == 'pdf' and has_ai_client and not snippet_review:
+        if (
+            _page_review_enabled()
+            and not _page_fuse_before
+            and str(getattr(document, 'file_type', '') or '').lower() == 'pdf'
+            and has_ai_client and not snippet_review
+        ):
             try:
                 page_review_stats["placement"] = "after_finalize"
                 page_level_issues = _run_page_level_review(
@@ -16677,6 +16729,7 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
 
         _ensure_review_not_cancelled(review_id)
         issues = _dedupe_same_original_same_page(issues)
+        issues = _filter_disabled_page_review_issues(issues)
         unverified_visual_dropped = 0
         for issue in issues:
             # 视觉 provider 未配置时，文本层猜出的版式/表格疑点默认保留为 HOLD
@@ -18712,12 +18765,19 @@ async def read_review(
 @router.get("/{review_id}/issues", response_model=list[Issue])
 async def read_review_issues(
     review_id: int,
+    include_hold: bool = Query(False, description="是否包含待裁定（hold）问题"),
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
     review, doc = _require_review_access(db, review_id, current_user)
     issues = get_issues(db, review_id=review_id)
-    return _normalize_review_issue_display(_review_issues_for_display(issues), getattr(doc, 'content', None))
+    display_issues = _display_issues_for_review(issues)
+    if not include_hold:
+        display_issues = [
+            issue for issue in display_issues
+            if _issue_publish_state(issue) != "hold"
+        ]
+    return _normalize_review_issue_display(display_issues, getattr(doc, 'content', None))
 
 
 @router.post("/{review_id}/issues/manual", response_model=Issue)
@@ -18898,7 +18958,7 @@ async def export_review_html(
 ):
     """导出 HTML 报告 (包含所有问题及人工判定状态)"""
     review, doc = _require_review_access(db, review_id, current_user)
-    issues = _normalize_review_issue_display(_visible_review_issues(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
+    issues = _normalize_review_issue_display(_visible_issues_for_review(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html = _generate_compare_review_html_content(review, doc)
     elif getattr(doc, 'file_type', '') == 'xlsx':
@@ -18916,7 +18976,7 @@ async def export_review_result(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _normalize_review_issue_display(_visible_review_issues(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
+    issues = _normalize_review_issue_display(_visible_issues_for_review(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
     if document.file_type == "docx":
         export_path, export_name, media_type = _export_review_docx(review, document, issues)
     elif document.file_type == "xlsx":
@@ -18935,7 +18995,7 @@ async def generate_report(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_review_issues(get_issues(db, review_id=review_id))
+    issues = _visible_issues_for_review(get_issues(db, review_id=review_id))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html_content = _generate_compare_review_html_content(review, document)
     elif getattr(document, 'file_type', '') == 'xlsx':
@@ -18963,7 +19023,7 @@ async def get_aggregated_report(
     """
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_review_issues(get_issues(db, review_id=review_id))
+    issues = _visible_issues_for_review(get_issues(db, review_id=review_id))
     issue_dicts = [_report_issue_to_dict(i) for i in issues]
     summary_raw = _load_review_summary(review.summary)
 

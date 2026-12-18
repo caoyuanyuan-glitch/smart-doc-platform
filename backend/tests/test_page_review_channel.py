@@ -7,11 +7,13 @@
 
 import json
 
+from app.api import review as review_api
 from app.review_engine.page_review import (
     MAX_ISSUES_PER_PAGE,
     RULE_ID,
     build_page_messages,
     locate_snippet,
+    page_review_enabled,
     normalize_page_issues,
     parse_issues_payload,
     review_pages,
@@ -185,3 +187,81 @@ def test_stats_are_reported():
     assert stats["pages_ok"] == 1
     assert stats["pages_failed"] == 0
     assert stats["issues_total"] == 0
+
+
+def test_page_review_channel_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("REVIEW_PAGE_REVIEW_ENABLED", raising=False)
+    assert page_review_enabled() is False
+
+    stats = {}
+    result = review_api._run_page_level_review(
+        1, f"{PAGE}\f{PAGE}", [], "demo.pdf", stats_out=stats,
+    )
+
+    assert result == []
+    assert stats["enabled"] is False
+
+
+def test_page_review_doc_cap_defaults_to_24(monkeypatch):
+    monkeypatch.delenv("REVIEW_PAGE_REVIEW_MAX", raising=False)
+    monkeypatch.delenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", raising=False)
+    from app.review_engine import page_review
+    assert page_review.MAX_ISSUES_PER_DOC == 24
+
+
+def test_disabled_page_review_filter_drops_residual_issues(monkeypatch):
+    monkeypatch.delenv("REVIEW_PAGE_REVIEW_ENABLED", raising=False)
+    issues = [
+        {"rule": "AI-PAGE-REVIEW", "original_text": "page issue"},
+        {"rule": "SPELL-001", "original_text": "confirmed issue"},
+    ]
+
+    filtered = review_api._filter_disabled_page_review_issues(issues)
+
+    assert [item["original_text"] for item in filtered] == ["confirmed issue"]
+
+
+def test_disabled_page_review_filter_keeps_issues_when_enabled(monkeypatch):
+    monkeypatch.setenv("REVIEW_PAGE_REVIEW_ENABLED", "1")
+    issues = [
+        {"rule": "AI-PAGE-REVIEW", "original_text": "page issue"},
+        {"rule": "SPELL-001", "original_text": "confirmed issue"},
+    ]
+
+    assert review_api._filter_disabled_page_review_issues(issues) == issues
+
+
+def test_report_and_export_filter_disabled_page_review_residue(monkeypatch):
+    monkeypatch.delenv("REVIEW_PAGE_REVIEW_ENABLED", raising=False)
+    issues = [
+        {
+            "rule": "AI-PAGE-REVIEW",
+            "original_text": "page issue",
+            "description": "page review noise",
+            "suggestion": "ignore it",
+            "context": "page issue",
+            "severity": "general",
+            "category": "表达与句式",
+            "status": "pending",
+            "source": "ai",
+        },
+        {
+            "rule": "SPELL-001",
+            "original_text": "spelling issue",
+            "description": "spelling noise",
+            "suggestion": "fix it",
+            "context": "spelling issue",
+            "severity": "general",
+            "category": "拼写",
+            "status": "pending",
+            "source": "rule",
+        },
+    ]
+
+    prepared = review_api._prepare_report_issues(issues, "page issue spelling issue")
+    exported = review_api._select_export_issues(issues)
+
+    prepared_originals = [review_api._issue_value(item, "original_text", "") for item in prepared]
+    exported_originals = [review_api._issue_value(item, "original_text", "") for item in exported]
+    assert prepared_originals == ["spelling issue"]
+    assert exported_originals == ["spelling issue"]
