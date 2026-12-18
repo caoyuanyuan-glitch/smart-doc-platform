@@ -64,6 +64,21 @@ class VisualFailureKindTest(unittest.TestCase):
     def test_unknown_reason_is_model_reported(self):
         self.assertEqual(visual_failure_kind("failed", "some model error"), "model_reported")
 
+    def test_visual_verification_schema_keeps_crop_source(self):
+        from app.schemas.review import VisualVerification
+
+        payload = build_visual_verification(
+            status="verified",
+            crop_used="crop",
+            crop_source="bbox",
+            bbox=[1, 2, 3, 4],
+            decision="confirm",
+            reason="ok",
+        )
+        parsed = VisualVerification(**payload)
+
+        self.assertEqual(parsed.crop_source, "bbox")
+
 
 if __name__ == "__main__":
     unittest.main()

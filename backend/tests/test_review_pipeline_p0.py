@@ -713,8 +713,8 @@ def test_html_report_renders_needs_human_review_badge():
     }
     html = review_api._generate_review_html_content(review, doc, [flagged, ordinary])
     assert "badge-manual" in html
-    assert "需人工复核" in html
-    assert html.count("需人工复核") == 1
+    assert "待确认（HOLD）" in html
+    assert html.count("待确认（HOLD）") == 1
 
 
 def test_t11_ai_mode_runs_supplemental_deterministic_audit():

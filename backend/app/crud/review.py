@@ -111,6 +111,11 @@ PRESET_FALSE_POSITIVE_MEMORY_ENTRIES = [
 def _false_positive_memory_signature(rule: str, category: str, original_text: str) -> str:
     return f"{rule}|{category}|{original_text}".strip().lower()[:512]
 
+
+def _normalize_fp_fingerprint(value) -> str:
+    return str(value or "").strip().lower()[:512]
+
+
 def create_review(db: Session, review: ReviewCreate):
     db_review = Review(
         document_id=review.document_id,
@@ -265,6 +270,11 @@ def create_issue(db: Session, issue: IssueCreate):
         providers=issue.providers,
         publish_state=publish_state,
         hold_reason=hold_reason or None,
+        issue_kind=issue.issue_kind or None,
+        confidence_score=issue.confidence_score or None,
+        confidence_level=issue.confidence_level or None,
+        parse_diagnostic=issue.parse_diagnostic or None,
+        fp_fingerprint=issue.fp_fingerprint or None,
         page_number=issue.page_number,
         anchor_text=issue.anchor_text or None,
         anchor_bbox=issue.anchor_bbox or None,
@@ -315,7 +325,27 @@ def seed_preset_false_positive_memory(db: Session):
 
 def list_false_positive_memory_signatures(db: Session):
     rows = db.query(FalsePositiveMemory).filter(FalsePositiveMemory.enabled.is_(True)).all()
-    return {str(row.signature or '').strip().lower() for row in rows if str(row.signature or '').strip()}
+    signatures = {
+        str(row.signature or '').strip().lower()
+        for row in rows
+        if str(row.signature or '').strip()
+    }
+    signatures.update(
+        _normalize_fp_fingerprint(getattr(row, "fingerprint", ""))
+        for row in rows
+        if _normalize_fp_fingerprint(getattr(row, "fingerprint", ""))
+    )
+    return signatures
+
+
+def list_false_positive_memory_fingerprints(db: Session):
+    """返回已启用的规范化误报指纹（RULE|归一化原文），与 exact signature 互补。"""
+    rows = db.query(FalsePositiveMemory).filter(FalsePositiveMemory.enabled.is_(True)).all()
+    return {
+        _normalize_fp_fingerprint(getattr(row, "fingerprint", ""))
+        for row in rows
+        if _normalize_fp_fingerprint(getattr(row, "fingerprint", ""))
+    }
 
 
 def list_false_positive_memory_payloads(db: Session):
@@ -342,12 +372,13 @@ def delete_false_positive_memory_for_issue(db: Session, source_issue_id: int):
     db.commit()
 
 
-def upsert_false_positive_memory_for_issue(db: Session, issue, signatures: set[str]):
+def upsert_false_positive_memory_for_issue(db: Session, issue, signatures: set[str], fingerprint: str = ""):
     normalized_signatures = {
         str(signature or '').strip().lower()
         for signature in signatures
         if str(signature or '').strip()
     }
+    normalized_fingerprint = _normalize_fp_fingerprint(fingerprint)
     db.query(FalsePositiveMemory).filter(FalsePositiveMemory.source_issue_id == issue.id).delete(synchronize_session=False)
     for signature in sorted(normalized_signatures):
         db.add(FalsePositiveMemory(
@@ -356,6 +387,7 @@ def upsert_false_positive_memory_for_issue(db: Session, issue, signatures: set[s
             rule=str(getattr(issue, 'rule', '') or ''),
             category=str(getattr(issue, 'category', '') or ''),
             original_text=str(getattr(issue, 'original_text', '') or ''),
+            fingerprint=normalized_fingerprint or None,
             enabled=True,
         ))
     db.commit()

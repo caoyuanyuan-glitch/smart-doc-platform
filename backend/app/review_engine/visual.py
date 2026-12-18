@@ -7,7 +7,11 @@ import os
 import re
 
 
-VISUAL_STATUSES = {"verified", "rejected", "skipped", "failed", "provider_unavailable", "not_required"}
+VISUAL_STATUSES = {
+    "verified", "rejected", "skipped", "failed", "provider_unavailable",
+    "not_required", "disabled", "limit_zero", "no_candidates",
+    "no_visual_candidate", "render_failed", "source_file_missing",
+}
 
 # provider 侧故障信号（鉴权失败、限流、网络异常、SDK 超时）。
 # 命中这些必须归到 provider_unavailable，否则回退链会就地中止，
@@ -48,6 +52,20 @@ def visual_provider_chain() -> list[str]:
 def map_visual_status(decision: str, reason: str = "") -> str:
     value = str(decision or "").strip().lower()
     why = str(reason or "").strip().lower()
+    # 显式状态枚举直接透传；failed/error 仍需走 provider 故障判定，
+    # 避免把 "401 invalid api key" 提前截成 failed 而中断回退链。
+    if value in VISUAL_STATUSES and value not in {"verified", "rejected", "failed"}:
+        return value
+    explicit = {
+        "disabled": "disabled",
+        "limit_zero": "limit_zero",
+        "no_candidates": "no_candidates",
+        "no_visual_candidate": "no_visual_candidate",
+        "source_file_missing": "source_file_missing",
+    }
+    for token, status in explicit.items():
+        if value == token or why == token:
+            return status
     if value == "not_required":
         return "not_required"
     if value == "confirm":
@@ -118,6 +136,12 @@ def build_visual_verification(
     if isinstance(attempts, list):
         payload["attempt_log"] = attempts
     payload.update({key: value for key, value in extra.items() if value is not None})
+    if "crop_used" in extra:
+        payload["crop_used"] = extra.get("crop_used")
+    if "crop_source" in extra:
+        payload["crop_source"] = extra.get("crop_source")
+    if "bbox" in extra:
+        payload["bbox"] = extra.get("bbox")
     return payload
 
 

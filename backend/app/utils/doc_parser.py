@@ -62,6 +62,28 @@ def parse_pdf(filepath):
     """
     pages_text = []
     toc = []
+    parse_diagnostics = {
+        "extractors": [],
+        "selected": "",
+        "fallback_used": False,
+        "errors": [],
+    }
+
+    def _record_extractor(name: str, status: str, reason: str = "", char_count: int = 0):
+        entry = {
+            "name": name,
+            "status": status,
+            "reason": str(reason or "")[:240],
+            "char_count": int(char_count or 0),
+        }
+        parse_diagnostics["extractors"].append(entry)
+
+        if status in {"ok", "empty"}:
+            parse_diagnostics["selected"] = name
+            parse_diagnostics["fallback_used"] = len(parse_diagnostics["extractors"]) > 1
+            return
+        if status != "skipped":
+            parse_diagnostics["errors"].append(f"{name}:{entry['reason'] or status}")
 
     # 尝试 PyMuPDF (fitz) - 主提取器
     try:
@@ -77,9 +99,15 @@ def parse_pdf(filepath):
                 pages_text.append(text)
 
         doc.close()
+        if fitz_text.strip():
+            _record_extractor("pymupdf", "ok", char_count=len(fitz_text))
+        else:
+            _record_extractor("pymupdf", "empty", "no_text_layer")
     except ImportError:
+        _record_extractor("pymupdf", "missing", "ModuleNotFoundError")
         print("[doc_parser] PyMuPDF (fitz) not available")
     except Exception as e:
+        _record_extractor("pymupdf", "error", str(e))
         print(f"[doc_parser] PyMuPDF error: {e}")
 
     fitz_text = "\n".join(pages_text)
@@ -93,7 +121,8 @@ def parse_pdf(filepath):
             "toc": toc,
             "chapters": chapters,
             "full_text": full_text,
-            "type": "pdf"
+            "type": "pdf",
+            "parse_diagnostics": parse_diagnostics,
         }
 
     # 回退 pdfplumber
@@ -109,6 +138,7 @@ def parse_pdf(filepath):
         if plumber_texts:
             pages_text = plumber_texts
             full_text = "\n".join(plumber_texts)
+            _record_extractor("pdfplumber", "ok", char_count=len(full_text))
             print(f"[doc_parser] pdfplumber extracted {len(full_text)} chars")
             chapters = _build_chapters(full_text, pages_text, [], filepath)
             return {
@@ -116,11 +146,15 @@ def parse_pdf(filepath):
                 "toc": [],
                 "chapters": chapters,
                 "full_text": full_text,
-                "type": "pdf"
+                "type": "pdf",
+                "parse_diagnostics": parse_diagnostics,
             }
+        _record_extractor("pdfplumber", "empty", "no_text_layer")
     except ImportError:
+        _record_extractor("pdfplumber", "missing", "ModuleNotFoundError")
         print("[doc_parser] pdfplumber not available")
     except Exception as e:
+        _record_extractor("pdfplumber", "error", str(e))
         print(f"[doc_parser] pdfplumber error: {e}")
 
     # 回退 pypdf
@@ -136,6 +170,7 @@ def parse_pdf(filepath):
         if pypdf_texts:
             pages_text = pypdf_texts
             full_text = "\n".join(pypdf_texts)
+            _record_extractor("pypdf", "ok", char_count=len(full_text))
             print(f"[doc_parser] pypdf extracted {len(full_text)} chars")
             chapters = _build_chapters(full_text, pages_text, [], filepath)
             return {
@@ -143,11 +178,15 @@ def parse_pdf(filepath):
                 "toc": [],
                 "chapters": chapters,
                 "full_text": full_text,
-                "type": "pdf"
+                "type": "pdf",
+                "parse_diagnostics": parse_diagnostics,
             }
+        _record_extractor("pypdf", "empty", "no_text_layer")
     except ImportError:
+        _record_extractor("pypdf", "missing", "ModuleNotFoundError")
         print("[doc_parser] pypdf not available")
     except Exception as e:
+        _record_extractor("pypdf", "error", str(e))
         print(f"[doc_parser] pypdf error: {e}")
 
     # OCR 回退（扫描件/图片型PDF）
@@ -156,6 +195,7 @@ def parse_pdf(filepath):
     if ocr_text.strip():
         pages_text = [ocr_text]
         full_text = ocr_text
+        _record_extractor("ocr", "ok", char_count=len(full_text))
         print(f"[doc_parser] OCR extracted {len(full_text)} chars")
         chapters = _build_chapters(full_text, pages_text, [], filepath)
         return {
@@ -163,8 +203,10 @@ def parse_pdf(filepath):
             "toc": [],
             "chapters": chapters,
             "full_text": full_text,
-            "type": "pdf"
+            "type": "pdf",
+            "parse_diagnostics": parse_diagnostics,
         }
+    _record_extractor("ocr", "empty", "ocr_unavailable_or_no_text")
 
     # 所有提取器都失败了
     full_text = ""
@@ -175,7 +217,8 @@ def parse_pdf(filepath):
         "chapters": chapters,
         "full_text": full_text,
         "type": "pdf",
-        "error": "无法提取PDF文本内容"
+        "error": "无法提取PDF文本内容",
+        "parse_diagnostics": parse_diagnostics,
     }
 
 

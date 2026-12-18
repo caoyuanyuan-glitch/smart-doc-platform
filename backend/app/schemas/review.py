@@ -65,6 +65,11 @@ class IssueCreate(BaseModel):
     # HOLD 一等状态：AI/规则疑点不再被硬删，统一进入待裁定池。
     publish_state: str = "confirmed"
     hold_reason: str = ""
+    issue_kind: str = ""
+    confidence_score: int = 0
+    confidence_level: str = ""
+    parse_diagnostic: str = ""
+    fp_fingerprint: str = ""
     page_number: Optional[int] = None
     anchor_text: str = ""
     anchor_bbox: str = ""
@@ -89,7 +94,13 @@ class Issue(BaseModel):
     position: str
     providers: Optional[str] = None  # JSON array: ["qwen","deepseek"]
     publish_state: str = "confirmed"
+    visibility: str = "visible"
     hold_reason: Optional[str] = None
+    issue_kind: Optional[str] = None
+    confidence_score: Optional[int] = None
+    confidence_level: Optional[str] = None
+    parse_diagnostic: Optional[str] = None
+    fp_fingerprint: Optional[str] = None
     page_number: Optional[int] = None
     anchor_text: Optional[str] = None
     anchor_bbox: Optional[str] = None
@@ -137,6 +148,10 @@ class VisualVerification(BaseModel):
     error_code: Optional[str] = None
     verified_at: Optional[str] = None
     evidence_page: Optional[int] = None
+    crop_used: Optional[str] = None
+    crop_source: Optional[str] = None
+    evidence_path: Optional[str] = None
+    bbox: Optional[list[float]] = None
 
 
 class StageDiagnostics(BaseModel):
