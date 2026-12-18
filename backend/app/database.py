@@ -150,6 +150,11 @@ def _ensure_legacy_sqlite_columns():
     issue_extra = {
         'publish_state': "ALTER TABLE issues ADD COLUMN publish_state VARCHAR DEFAULT 'confirmed'",
         'hold_reason': "ALTER TABLE issues ADD COLUMN hold_reason VARCHAR",
+        'issue_kind': "ALTER TABLE issues ADD COLUMN issue_kind VARCHAR",
+        'confidence_score': "ALTER TABLE issues ADD COLUMN confidence_score INTEGER",
+        'confidence_level': "ALTER TABLE issues ADD COLUMN confidence_level VARCHAR",
+        'parse_diagnostic': "ALTER TABLE issues ADD COLUMN parse_diagnostic TEXT",
+        'fp_fingerprint': "ALTER TABLE issues ADD COLUMN fp_fingerprint VARCHAR",
         'page_number': "ALTER TABLE issues ADD COLUMN page_number INTEGER",
         'anchor_text': "ALTER TABLE issues ADD COLUMN anchor_text TEXT",
         'anchor_bbox': "ALTER TABLE issues ADD COLUMN anchor_bbox TEXT",
@@ -160,6 +165,14 @@ def _ensure_legacy_sqlite_columns():
         if issue_columns and column_name not in issue_columns:
             with engine.begin() as conn:
                 conn.execute(text(stmt))
+
+    try:
+        fp_columns = {col['name'] for col in inspector.get_columns('false_positive_memory')}
+    except Exception:
+        fp_columns = set()
+    if fp_columns and 'fingerprint' not in fp_columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE false_positive_memory ADD COLUMN fingerprint VARCHAR(512)"))
 
     try:
         compare_columns = {col['name'] for col in inspector.get_columns('compare_tasks')}

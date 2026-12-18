@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import shutil
@@ -262,6 +263,21 @@ def _classify_pdf_block(text: str, block: dict, page_height: float) -> str:
     return 'body'
 
 
+def _pdf_image_block_ratio(page_dict: dict, page_rect) -> float:
+    page_area = max(float(page_rect.width or 0.0) * float(page_rect.height or 0.0), 1.0)
+    image_area = 0.0
+    for block in page_dict.get("blocks", []) or []:
+        if int(block.get("type") or 0) != 1:
+            continue
+        bbox = block.get("bbox") or (0, 0, 0, 0)
+        try:
+            x0, y0, x1, y1 = (float(value or 0.0) for value in bbox[:4])
+        except (TypeError, ValueError):
+            continue
+        image_area += max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    return round(min(1.0, image_area / page_area), 4)
+
+
 def _looks_like_table_row(blocks):
     if len(blocks) < 2:
         return False
@@ -333,11 +349,21 @@ def extract_pdf(file_path):
         doc = fitz.open(file_path)
         blocks = []
         page_texts = []
+        page_diagnostics = []
 
         for page_num, page in enumerate(doc):
             page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
             page_blocks = []
             for block in page_dict.get("blocks", []):
+                if int(block.get("type") or 0) == 1 and "lines" not in block:
+                    # 图片块没有文本层，仍记录占位与 bbox，供逐页诊断和视觉复核使用。
+                    page_blocks.append(TextBlock(
+                        text='[IMAGE]',
+                        page_num=page_num,
+                        block_type='image',
+                        bbox=tuple(block.get("bbox", (0, 0, 0, 0))),
+                    ))
+                    continue
                 if "lines" not in block:
                     continue
 
@@ -358,11 +384,44 @@ def extract_pdf(file_path):
             page_text = _join_page_blocks(page_blocks, page.rect.width)
             blocks.extend(page_blocks)
             page_texts.append(page_text)
+            text_without_images = "".join(
+                block.text for block in page_blocks if block.block_type != 'image'
+            )
+            page_area = max(float(page.rect.width or 0.0) * float(page.rect.height or 0.0), 1.0)
+            text_area = sum(
+                max(0.0, float(block.bbox[2]) - float(block.bbox[0]))
+                * max(0.0, float(block.bbox[3]) - float(block.bbox[1]))
+                for block in page_blocks
+                if block.block_type not in {'image', 'header', 'footer'}
+            )
+            non_whitespace = re.sub(r'\s+', '', text_without_images)
+            garble_chars = len(re.findall(r'[\ue000-\uf8ff\ufffd\x00-\x1f]', non_whitespace))
+            page_diagnostics.append({
+                'page_number': page_num + 1,
+                'text_chars': len(non_whitespace),
+                'text_coverage': round(min(1.0, text_area / page_area), 4),
+                'garble_ratio': round(garble_chars / max(len(non_whitespace), 1), 4),
+                'char_count': len(text_without_images),
+                'line_count': len([line for line in text_without_images.splitlines() if line.strip()]),
+                'image_block_count': sum(
+                    1 for block in page_blocks if block.block_type == 'image'
+                ),
+                'image_block_ratio': _pdf_image_block_ratio(page_dict, page.rect),
+                'block_types': {
+                    block_type: sum(1 for block in page_blocks if block.block_type == block_type)
+                    for block_type in ('body', 'table', 'table_row', 'header', 'footer', 'caption', 'title', 'image')
+                },
+                'text': text_without_images,
+                'cleaned_text': clean_pdf_text(text_without_images),
+            })
+
+        _attach_repeated_noise_ratio(page_diagnostics)
 
         return {
             'blocks': blocks,
             'page_texts': page_texts,
             'full_text': "\n\f\n".join(page_texts),
+            'page_diagnostics': page_diagnostics,
         }
     except Exception as e:
         raise ValueError(f"PDF解析失败: {str(e)}")
@@ -373,16 +432,183 @@ def extract_pdf(file_path):
             pass
 
 
+def _attach_repeated_noise_ratio(page_diagnostics: list[dict]) -> None:
+    if len(page_diagnostics) < 3:
+        for item in page_diagnostics:
+            item.setdefault('noise_repeat_ratio', 0.0)
+        return
+    counts: dict[str, int] = {}
+    for item in page_diagnostics:
+        lines = [
+            re.sub(r'\s+', ' ', line).strip()
+            for line in str(item.get('text') or '').splitlines()
+            if line.strip()
+        ]
+        for line in set(lines[:3] + lines[-3:]):
+            if 2 <= len(line) <= 90:
+                counts[line] = counts.get(line, 0) + 1
+    repeated = {line for line, count in counts.items() if count >= 3}
+    for item in page_diagnostics:
+        lines = [
+            re.sub(r'\s+', ' ', line).strip()
+            for line in str(item.get('text') or '').splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            item['noise_repeat_ratio'] = 0.0
+            continue
+        item['noise_repeat_ratio'] = round(
+            sum(1 for line in lines if line in repeated) / len(lines), 4
+        )
+
+
+def _review_parse_diagnostics_enabled() -> bool:
+    return str(os.getenv('REVIEW_PARSE_DIAGNOSTICS', '1')).strip().lower() not in {
+        '0', 'false', 'no', 'off'
+    }
+
+
+def _review_parse_ocr_per_page_enabled() -> bool:
+    return str(os.getenv('REVIEW_PARSE_OCR_PER_PAGE', '1')).strip().lower() not in {
+        '0', 'false', 'no', 'off'
+    }
+
+
+def _ocr_pdf_page_text(page) -> str:
+    try:
+        import fitz
+        from PIL import Image, ImageEnhance, ImageFilter
+    except ImportError:
+        return ''
+    try:
+        zoom = 3.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        image = Image.open(io.BytesIO(pix.tobytes('png'))).convert('L')
+        image = ImageEnhance.Contrast(image).enhance(1.5).filter(ImageFilter.SHARPEN)
+    except Exception:
+        return ''
+    try:
+        from app.utils.doc_parser import _ocr_image_doc_parser
+        return str(_ocr_image_doc_parser(image) or '').strip()
+    except Exception:
+        return ''
+
+
+def _classify_pdf_page_diagnostic(item: dict, source_text: str = '') -> dict:
+    text_chars = int(item.get('text_chars') or 0)
+    coverage = float(item.get('text_coverage') or 0.0)
+    garble = float(item.get('garble_ratio') or 0.0)
+    image_ratio = float(item.get('image_block_ratio') or 0.0)
+    source_chars = len(re.sub(r'\s+', '', str(source_text or '')))
+    if text_chars <= 2 and (image_ratio >= 0.55 or source_chars <= 2):
+        grade = 'image_only'
+    elif text_chars < 40 or (coverage < 0.015 and image_ratio >= 0.45) or garble >= 0.2:
+        grade = 'poor'
+    else:
+        grade = 'good'
+    notes = []
+    if grade != 'good':
+        notes.append(f'text_chars={text_chars}, coverage={coverage}, garble={garble}, image_ratio={image_ratio}')
+    payload = {
+        'page_number': int(item.get('page_number') or 0),
+        'text_chars': text_chars,
+        'text_coverage': round(coverage, 4),
+        'garble_ratio': round(garble, 4),
+        'image_block_ratio': round(image_ratio, 4),
+        'block_types': dict(item.get('block_types') or {}),
+        'noise_repeat_ratio': round(float(item.get('noise_repeat_ratio') or 0.0), 4),
+        'grade': grade,
+        'route': 'text' if grade == 'good' else 'ocr_page',
+        'notes': notes,
+    }
+    return payload
+
+
+def diagnose_pdf_pages(file_path) -> list[dict]:
+    """逐页返回解析质量诊断；只用于路由与人工提示，不产出确认问题。"""
+    if not _review_parse_diagnostics_enabled():
+        return []
+    try:
+        extracted = extract_pdf(file_path)
+    except Exception:
+        return []
+    raw_pages = list(extracted.get('page_texts') or [])
+    diagnostics = []
+    for item in extracted.get('page_diagnostics') or []:
+        index = int(item.get('page_number') or 0) - 1
+        source_text = raw_pages[index] if 0 <= index < len(raw_pages) else ''
+        diagnostics.append(_classify_pdf_page_diagnostic(item, source_text))
+    return diagnostics
+
+
 def parse_pdf(file_path):
     extracted = extract_pdf(file_path)
     page_texts = extracted.get('page_texts', []) or []
     if page_texts:
+        diagnostics = diagnose_pdf_pages(file_path) or [
+            _classify_pdf_page_diagnostic(item, page_texts[index])
+            for index, item in enumerate(extracted.get('page_diagnostics') or [])
+        ]
+        if diagnostics:
+            page_texts = _apply_pdf_page_ocr_routing(
+                file_path, page_texts, diagnostics, extracted.get('page_diagnostics') or []
+            )
         page_texts = _remove_repeated_page_noise(page_texts)
         cleaned_pages = [clean_pdf_text(page_text) for page_text in page_texts]
         # 空页必须保留占位：丢弃会让后续所有页码整体前移，
         # 依据字符偏移反推的 issue 页码全部失真。
         return '\n\f\n'.join(cleaned_pages)
     return clean_pdf_text(extracted.get('full_text', ''))
+
+
+def _apply_pdf_page_ocr_routing(file_path, page_texts, diagnostics, raw_diagnostics):
+    if not _review_parse_ocr_per_page_enabled():
+        for item in diagnostics:
+            item['route'] = 'text'
+        return page_texts
+    routes = {int(item.get('page_number') or 0): item for item in diagnostics}
+    ocr_pages = [
+        page_number for page_number, item in routes.items()
+        if item.get('route') == 'ocr_page'
+    ]
+    if not ocr_pages:
+        return page_texts
+    try:
+        import fitz
+    except ImportError:
+        for item in diagnostics:
+            if item.get('route') == 'ocr_page':
+                item['notes'] = list(item.get('notes') or []) + ['ocr_dependency_missing']
+        return page_texts
+    output = list(page_texts)
+    raw_by_page = {
+        int(item.get('page_number') or 0): item
+        for item in raw_diagnostics
+    }
+    try:
+        with fitz.open(str(file_path)) as doc:
+            for page_number in ocr_pages:
+                item = routes.get(page_number) or {}
+                if page_number < 1 or page_number > len(doc):
+                    item['notes'] = list(item.get('notes') or []) + ['page_out_of_range']
+                    continue
+                ocr_text = _ocr_pdf_page_text(doc.load_page(page_number - 1))
+                if ocr_text:
+                    output[page_number - 1] = ocr_text
+                    raw = raw_by_page.get(page_number)
+                    if raw is not None:
+                        raw['text'] = ocr_text
+                    item['ocr_applied'] = True
+                    item['notes'] = list(item.get('notes') or []) + [f'ocr_chars={len(ocr_text)}']
+                else:
+                    item['ocr_applied'] = False
+                    item['notes'] = list(item.get('notes') or []) + ['ocr_empty_or_unavailable']
+    except Exception as exc:
+        for item in diagnostics:
+            if item.get('route') == 'ocr_page':
+                item['notes'] = list(item.get('notes') or []) + [f'ocr_error:{str(exc)[:80]}']
+        return page_texts
+    return output
 
 def parse_docx(file_path):
     try:

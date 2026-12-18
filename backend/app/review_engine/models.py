@@ -16,6 +16,12 @@ class CandidateIssue:
     position: str = ""
     chapter: str = ""
     context: str = ""
+    issue_kind: str = ""
+    confidence_score: int = 0
+    confidence_level: str = ""
+    parse_diagnostic: str = ""
+    fp_fingerprint: str = ""
+    hold_reason: str = ""
     extras: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -39,6 +45,12 @@ class CandidateIssue:
             "position": self.position,
             "chapter": self.chapter,
             "context": self.context,
+            "issue_kind": self.issue_kind,
+            "confidence_score": self.confidence_score,
+            "confidence_level": self.confidence_level,
+            "parse_diagnostic": self.parse_diagnostic,
+            "fp_fingerprint": self.fp_fingerprint,
+            "hold_reason": self.hold_reason,
         }
         data.update(self.extras)
         return data
