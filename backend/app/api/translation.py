@@ -2637,6 +2637,9 @@ def _translate_hybrid_with_memory_fill(source_text: str, model: str, source_lang
         unmatched_segments.append(stripped_segment)
         unmatched_meta.append((index, leading, trailing, segment))
 
+    if matched_segments == 0:
+        return None, False, False
+
     if unmatched_segments:
         groups = _build_unmatched_groups(unmatched_segments)
 
@@ -2700,8 +2703,6 @@ def _translate_hybrid_with_memory_fill(source_text: str, model: str, source_lang
                         return None, memory_used, ai_used
                 translated_segments[segment_index] = f"{leading}{translated}{trailing}"
 
-    if matched_segments == 0:
-        return None, False, False
     return "".join(segment if segment is not None else "" for segment in translated_segments), memory_used, ai_used
 
 
@@ -3764,8 +3765,10 @@ def _do_translate_raw(text: str, engine: str, model: str, source_lang: str, targ
             _record_qualified_memory_usage(text)
     if engine in ["ai", "hybrid"] and not result:
         ai_error = None
+        used_ai = False
         try:
             result = translate_with_ai(text, model, source_lang, target_lang)
+            used_ai = True
         except HTTPException as exc:
             ai_error = exc
             if engine == "hybrid":
@@ -3785,7 +3788,7 @@ def _do_translate_raw(text: str, engine: str, model: str, source_lang: str, targ
                 raise ai_error
         if result == text:
             _record_passthrough_usage(text)
-        elif result:
+        elif result and used_ai:
             _record_translation_usage("ai", text)
     if not result:
         if engine == "memory":
