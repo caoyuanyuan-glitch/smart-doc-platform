@@ -62,6 +62,13 @@ from app.schemas.user import UserOut
 from app.utils.knowledge_usage import MODULE_TRANSLATION, record_knowledge_file_call
 from app.services.translation_self_check import repair_translations, run_self_check
 from app.services.translation_numbering import localize_chinese_enumeration
+from app.utils.dita_package import (
+    apply_package_metadata,
+    collect_title_values,
+    is_dita_package,
+    repair_master_conrefs,
+    validate_package_entries,
+)
 
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
@@ -1238,6 +1245,17 @@ def _set_translation_progress(stage: str, percent: float | None = None):
         if percent is not None:
             task["progress"] = round(max(0.0, min(100.0, float(percent))), 1)
         task["updated_at"] = datetime.utcnow().isoformat()
+
+
+def _touch_translation_progress():
+    """Refresh the task heartbeat while a long translation block is still running."""
+    doc_id = getattr(_thread_locals, "translation_doc_id", None)
+    if not doc_id:
+        return
+    with _translate_tasks_lock:
+        task = _translate_tasks.get(doc_id)
+        if task and task.get("status") == "processing":
+            task["updated_at"] = datetime.utcnow().isoformat()
 
 
 def _mark_translation_canceled(doc_id: int, db: Session | None = None, message: str = "翻译已停止"):
@@ -4180,14 +4198,21 @@ def _translate_zip_archive(
     translated_parts = []
     failures = []
     entries = []
+    original_members = []
 
     with zipfile.ZipFile(fpath, "r") as zf, tempfile.TemporaryDirectory() as tmpdir:
-        for index, zinfo in enumerate(zf.infolist()):
+        zip_entries = zf.infolist()
+        total_entries = max(1, len(zip_entries))
+        for index, zinfo in enumerate(zip_entries):
+            _check_translation_abort()
+            _set_translation_progress("translating", 5 + 90 * index / total_entries)
             member_name = _zip_member_name(zinfo)
             if zinfo.is_dir():
                 entries.append((zinfo, member_name, None))
+                _set_translation_progress("translating", 5 + 90 * (index + 1) / total_entries)
                 continue
             raw = zf.read(zinfo)
+            original_members.append((member_name, raw))
             try:
                 content, kind, orig, trans = _translate_zip_member(
                     member_name, raw, tmpdir, index,
@@ -4202,11 +4227,66 @@ def _translate_zip_archive(
                     original_parts.extend(orig)
                     translated_parts.extend(trans)
             entries.append((zinfo, member_name, content))
+            _set_translation_progress("translating", 5 + 90 * (index + 1) / total_entries)
 
     if failures:
         raise ValueError("ZIP包中以下 DITA/XLF 文件翻译失败: " + "; ".join(failures))
     if not translated_parts:
         raise ValueError("ZIP包中未找到可翻译的 DITA/XLF 文件")
+
+    if is_dita_package(original_members):
+        lookup = dict(zip(original_parts, translated_parts))
+        title_values = collect_title_values(original_members)
+        title_translations = {}
+        pending_titles = []
+        for title in title_values:
+            translated = lookup.get(title)
+            if translated is not None:
+                title_translations[title] = translated
+            else:
+                pending_titles.append(title)
+        if pending_titles:
+            translated_titles = _translate_text_items(
+                pending_titles, engine, model, source_lang, target_lang, db
+            )
+            for source_title, translated_title in zip(pending_titles, translated_titles):
+                title_translations[source_title] = translated_title
+                original_parts.append(source_title)
+                translated_parts.append(translated_title)
+
+        current_entries = [
+            (
+                member_name,
+                content
+                if isinstance(content, bytes)
+                else (content.encode("utf-8") if content else b""),
+            )
+            for _zinfo, member_name, content in entries
+        ]
+        current_entries, package_originals, package_translations = apply_package_metadata(
+            current_entries,
+            title_translations,
+            source_lang,
+            target_lang,
+        )
+        original_parts.extend(package_originals)
+        translated_parts.extend(package_translations)
+        current_entries = repair_master_conrefs(current_entries)
+        validate_package_entries(current_entries, original_members)
+        # Keep already-translated XLF members from the ordinary member pass,
+        # while DITA and metadata members use the package-level raw pass.
+        translated_by_name = dict(current_entries)
+        for zinfo, member_name, content in entries:
+            if member_name.lower().endswith((".xlf", ".xliff")):
+                translated_by_name[member_name] = (
+                    content if isinstance(content, bytes)
+                    else (content.encode("utf-8") if content else b"")
+                )
+        current_entries = list(translated_by_name.items())
+        entries = [
+            (zinfo, member_name, translated_by_name.get(member_name, content))
+            for zinfo, member_name, content in entries
+        ]
 
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as out_zf:
@@ -4239,6 +4319,8 @@ def _translate_dita_xml(fpath: str, engine: str, model: str, source_lang: str, t
     tree = ET_LXML.parse(fpath, parser)
 
     def translate(text: str) -> str:
+        _check_translation_abort()
+        _touch_translation_progress()
         return _do_translate(text, engine, model, source_lang, target_lang, db)
 
     _translate_structured_content(
@@ -4322,6 +4404,8 @@ def _translate_xlf_xml(fpath: str, engine: str, model: str, source_lang: str, ta
         return f"{{{xliff_ns}}}{name}" if xliff_ns else name
 
     def translate_text(text: str) -> str:
+        _check_translation_abort()
+        _touch_translation_progress()
         return _do_translate(text, engine, model, source_lang, target_lang, db)
 
     if _xliff_is_20(root_xliff, xliff_ns):
