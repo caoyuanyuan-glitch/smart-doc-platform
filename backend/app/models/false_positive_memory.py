@@ -14,5 +14,6 @@ class FalsePositiveMemory(Base):
     rule = Column(String, default="")
     category = Column(String, default="")
     original_text = Column(Text, default="")
+    fingerprint = Column(String(512), index=True, nullable=True)
     enabled = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)

@@ -1265,7 +1265,7 @@ def test_apply_pdf_visual_verification_filters_rejected_ai_issue(monkeypatch):
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1309,7 +1309,7 @@ def test_apply_pdf_visual_verification_adds_confirmed_page_candidate_issue(monke
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1353,7 +1353,7 @@ def test_apply_pdf_visual_verification_adds_manual_page_issue_on_visual_error(mo
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1401,7 +1401,7 @@ def test_apply_pdf_visual_verification_filters_known_quote_mapping_artifact_afte
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1442,7 +1442,7 @@ def test_apply_pdf_visual_verification_filters_known_following_status_artifact_a
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1483,7 +1483,7 @@ def test_apply_pdf_visual_verification_filters_known_turn_on_it_artifact_after_u
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1524,7 +1524,7 @@ def test_apply_pdf_visual_verification_filters_missing_icon_text_layer_artifact_
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,
@@ -1564,7 +1564,7 @@ def test_apply_pdf_visual_verification_filters_duplicated_text_layer_artifact_af
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_enabled", lambda: True)
     monkeypatch.setattr(review_api, "_review_pdf_visual_verify_limit", lambda: 6)
     monkeypatch.setattr(review_api, "_get_document_upload_path", lambda document: review_api.PROJECT_ROOT / "backend")
-    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None: b"png-bytes")
+    monkeypatch.setattr(review_api, "_render_pdf_page_png_bytes", lambda file_path, page_number, scale=None, bbox=None: b"png-bytes")
     monkeypatch.setattr(review_api.ai_client, "kimi_client", object())
     monkeypatch.setattr(
         review_api.ai_client,

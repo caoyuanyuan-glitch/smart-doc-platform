@@ -641,7 +641,13 @@
     </div>
 
     <!-- 问题详情弹窗 -->
-    <el-dialog v-model="issueDialogVisible" :title="`问题详情 - 任务#${currentTaskId}`" width="95%" top="5vh">
+    <el-dialog
+      v-model="issueDialogVisible"
+      :title="`问题详情 - 任务#${currentTaskId}`"
+      :width="issuePdfPreviewVisible ? '96%' : '95%'"
+      top="5vh"
+      body-class="issue-detail-dialog-body"
+    >
       <div class="issue-dialog-toolbar">
         <el-input v-model="issueFilter.keyword" placeholder="搜索原文 / 建议 / 规则 / 章节 / 页码" style="width:300px" clearable />
         <el-select v-model="issueFilter.category" placeholder="分类" clearable style="width:140px;margin-left:8px">
@@ -671,6 +677,15 @@
           <el-badge v-if="auditTraces.length > 0 && !showAuditTraces" :value="auditTraces.length" class="trace-badge" />
         </el-button>
         <span style="margin-left:auto">
+          <el-button
+            v-if="currentReviewIsPdf"
+            size="small"
+            :type="issuePdfPreviewVisible ? 'primary' : 'info'"
+            plain
+            @click="toggleIssuePdfPreview"
+          >
+            {{ issuePdfPreviewVisible ? '隐藏 PDF 定位' : 'PDF 定位' }}
+          </el-button>
           <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="openParsedTextDialog">查看解析文本</el-button>
           <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="compareGoldAnswer">对比标准答案</el-button>
           <el-button size="small" type="warning" plain @click="openManualIssueDialog">补充上报</el-button>
@@ -971,7 +986,7 @@
       </el-card>
 
       <el-tabs v-model="issueViewTab" class="issue-view-tabs">
-        <el-tab-pane :label="`已确认 ${confirmedIssueCount}`" name="confirmed" />
+        <el-tab-pane :label="`确认清单 ${visibleIssueCount}`" name="visible" />
         <el-tab-pane :label="`待裁定 ${holdIssueCount}`" name="hold" />
       </el-tabs>
 
@@ -1003,11 +1018,15 @@
         </template>
       </el-alert>
 
+      <div class="issue-detail-layout" :class="{ 'with-pdf': issuePdfPreviewVisible }">
+      <div class="issue-detail-list">
       <el-table
         :data="pagedDialogIssues"
         border
         height="60vh"
         @selection-change="onIssueSelectionChange"
+        @row-click="onIssueRowClick"
+        :row-class-name="issueRowClassName"
         ref="issueTableRef"
         row-key="id"
         class="issue-detail-table"
@@ -1018,13 +1037,28 @@
             {{ formatIssueDisplayId(scope.$index) }}
           </template>
         </el-table-column>
+        <el-table-column v-if="currentReviewIsPdf" label="定位" width="92">
+          <template #default="scope">
+            <el-button
+              v-if="issuePageNumber(scope.row)"
+              size="small"
+              type="primary"
+              link
+              @click.stop="focusIssueOnPdf(scope.row)"
+            >
+              {{ issuePageLabel(scope.row) }}
+              <span v-if="issueHasBBox(scope.row)"> · 框选</span>
+            </el-button>
+            <span v-else class="locate-muted">无页码</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="severity" label="级别" width="150">
           <template #default="scope">
             <el-tag size="small" :type="severityTagType(scope.row.severity)" effect="plain">
               {{ severityLabel(scope.row.severity) }}
             </el-tag>
             <div class="issue-flag-row">
-              <el-tag v-if="String(scope.row.publish_state || '').toLowerCase() === 'hold'" size="small" type="warning" effect="dark">待裁定 HOLD</el-tag>
+              <el-tag v-if="issueVisibility(scope.row) === 'hold'" size="small" type="warning" effect="dark">待裁定 HOLD</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'needs_human_review')" size="small" type="warning" effect="plain">需人工确认</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'possible_false_positive')" size="small" type="info" effect="plain">疑似误报</el-tag>
               <el-tag v-if="issueHasFlag(scope.row, 'model_disagreement')" size="small" type="warning" effect="dark">模型分歧</el-tag>
@@ -1097,6 +1131,31 @@
           </template>
         </el-table-column>
       </el-table>
+      </div>
+      <div v-if="issuePdfPreviewVisible" class="issue-detail-pdf">
+        <div class="issue-pdf-toolbar">
+          <span class="issue-pdf-title">
+            {{ issuePdfSourceName || '原始 PDF' }}
+            <el-tag v-if="issuePdfSourceLoading" size="small" type="info" effect="plain">加载中</el-tag>
+            <el-tag v-else-if="issuePdfSourceError" size="small" type="danger" effect="plain">{{ issuePdfSourceError }}</el-tag>
+          </span>
+          <span class="issue-pdf-hint">点击左侧「定位」跳转到对应页面并框选</span>
+        </div>
+        <div class="issue-pdf-frame">
+          <PdfPreview
+            v-if="issuePdfPreviewVisible && issuePdfSourceUrl && !issuePdfSourceError"
+            ref="issuePdfPreviewRef"
+            :pdf-url="issuePdfSourceUrl"
+            :file-name="issuePdfSourceName || 'document.pdf'"
+            :initial-page="issuePdfHighlightPage || 1"
+            :highlight-page="issuePdfHighlightPage"
+            :overlays="issuePdfOverlays"
+            @loaded="onIssuePdfLoaded"
+          />
+          <el-empty v-else-if="!issuePdfSourceLoading" description="未找到可预览的 PDF" :image-size="72" />
+        </div>
+      </div>
+      </div>
       <div class="dialog-footer">
         <span>共 {{ filteredDialogIssues.length }} 条<span v-if="filteredDialogExcelRowCount">，涉及 {{ filteredDialogExcelRowCount }} 行</span> (已选 {{ selectedIssueIds.length }} 条)</span>
         <el-pagination
@@ -1488,6 +1547,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { documentAPI, reviewAPI, rulesAPI, getAPIErrorMessage, getBlobErrorMessage } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
+import PdfPreview from '@/components/PdfPreview.vue'
 
 defineOptions({ name: 'Review' })
 
@@ -1506,7 +1566,6 @@ const currentReport = ref(null)
 // 行内报告：按任务ID存储问题列表和筛选条件
 const taskIssues = reactive({})
 const rowFilters = reactive({})
-const reportIssues = ref([])
 
 // 文档审核状态 (按文档ID存储)
 const docReviewStatus = reactive({})
@@ -1517,7 +1576,15 @@ let sseConnections = new Map()  // reviewId → EventSource
 // 问题详情弹窗
 const issueDialogVisible = ref(false)
 const currentTaskId = ref(null)
-const issueViewTab = ref('confirmed')
+const issuePdfPreviewVisible = ref(false)
+const issuePdfPreviewRef = ref(null)
+const issuePdfSourceUrl = ref('')
+const issuePdfSourceName = ref('')
+const issuePdfSourceLoading = ref(false)
+const issuePdfSourceError = ref('')
+const issuePdfHighlightPage = ref(0)
+const issuePdfHighlightKey = ref('')
+const issueViewTab = ref('visible')
 const issueFilter = reactive({ keyword: '', category: '', status: '', severity: '', source: '' })
 const selectedIssueIds = ref([])
 const issueTableRef = ref(null)
@@ -1563,14 +1630,11 @@ const dialogSources = computed(() => {
 })
 const filteredDialogIssues = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
-  const showFalsePositives = issueFilter.status === 'false_positive'
-  const showHold = issueViewTab.value === 'hold'
+  const holdView = issueViewTab.value === 'hold'
   return list.filter(i => {
-    if (issueHiddenByJudgment(i, { showFalsePositives: showFalsePositives || showHold })) return false
-    const isHold = String(i.publish_state || '').toLowerCase() === 'hold'
-    if (showHold !== isHold) return false
+    if (issueVisibility(i) !== (holdView ? 'hold' : 'visible')) return false
     if (issueFilter.category && i.category !== issueFilter.category) return false
-    if (issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
+    if (!holdView && issueFilter.status && (i.status || 'pending') !== issueFilter.status) return false
     if (issueFilter.severity && i.severity !== issueFilter.severity) return false
     if (issueFilter.source && String(i.source || '') !== issueFilter.source) return false
     if (issueFilter.keyword) {
@@ -1597,27 +1661,25 @@ const historyReviews = computed(() => {
 })
 const suspectedFalsePositiveCount = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
-  return list.filter(item => !issueHiddenByJudgment(item) && issueHasFlag(item, 'possible_false_positive')).length
+  return list.filter(item => issueVisibility(item) === 'visible' && issueHasFlag(item, 'possible_false_positive')).length
 })
 const holdIssueCount = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
-  return list.filter(item => String(item.publish_state || '').toLowerCase() === 'hold').length
+  return list.filter(item => issueVisibility(item) === 'hold').length
+})
+const visibleIssueCount = computed(() => {
+  const list = taskIssues[currentTaskId.value] || []
+  return list.filter(item => issueVisibility(item) === 'visible').length
 })
 const holdDialogGroups = computed(() => {
-  const groups = new Map()
-  for (const item of filteredDialogIssues.value) {
-    const category = String(item.category || '未分类').trim() || '未分类'
-    if (!groups.has(category)) groups.set(category, [])
-    groups.get(category).push(item)
-  }
-  return Array.from(groups, ([category, items]) => ({ category, count: items.length }))
-})
-const confirmedIssueCount = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
-  return list.filter(item => (
-    String(item.publish_state || 'confirmed').toLowerCase() !== 'hold'
-    && !issueHiddenByJudgment(item)
-  )).length
+  const groups = new Map()
+  for (const item of list) {
+    if (issueVisibility(item) !== 'hold') continue
+    const category = String(item.category || '未分类').trim() || '未分类'
+    groups.set(category, (groups.get(category) || 0) + 1)
+  }
+  return Array.from(groups, ([category, count]) => ({ category, count }))
 })
 const pagedReviews = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
@@ -2066,10 +2128,6 @@ const uploadProgress = ref(0)
 const uploadProgressText = ref('')
 let uploadingTempId = 0
 
-const filterKeyword = ref('')
-const filterSeverity = ref('')
-const filterCategory = ref('')
-
 const sortField = ref('rule_no')
 const sortOrder = ref('asc')
 
@@ -2079,71 +2137,34 @@ const currentView = computed(() => {
   return 'documents'
 })
 
-const issueStats = computed(() => {
-  const stats = { fatal: 0, serious: 0, general: 0, suggestion: 0 }
-  issues.value.forEach(issue => {
-    if (stats[issue.severity] !== undefined) stats[issue.severity]++
-  })
-  return [
-    { label: '致命', value: stats.fatal, class: 'stat-fatal' },
-    { label: '严重', value: stats.serious, class: 'stat-serious' },
-    { label: '一般', value: stats.general, class: 'stat-general' },
-    { label: '建议', value: stats.suggestion, class: 'stat-suggestion' }
-  ]
-})
-
 const reportStats = computed(() => {
   const stats = { fatal: 0, serious: 0, general: 0, suggestion: 0 }
-  reportIssues.value.forEach(issue => {
-    if (issueHiddenByJudgment(issue)) return
-    if (String(issue.publish_state || 'confirmed').toLowerCase() === 'hold') return
+  issues.value.forEach(issue => {
+    if (issueVisibility(issue) !== 'visible') return
     if (stats[issue.severity] !== undefined) stats[issue.severity]++
   })
   return stats
 })
 
+const reportIssues = computed(() => {
+  return issues.value
+    .filter(issue => ['visible', 'hold'].includes(issueVisibility(issue)))
+    .map((issue, index) => ({
+      ...issue,
+      display_id: `#${String(index + 1).padStart(4, '0')}`,
+      db_id: issue.id,
+    }))
+})
+
 const visibleReportIssues = computed(() => {
   return reportIssues.value
-    .filter(issue => !issueHiddenByJudgment(issue) && String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold')
-    .map((issue, index) => ({
-      ...issue,
-      display_id: `#${String(index + 1).padStart(4, '0')}`,
-      db_id: issue.id,
-    }))
+    .filter(issue => issueVisibility(issue) === 'visible')
 })
+
 const holdReportIssues = computed(() => {
   return reportIssues.value
-    .filter(issue => !issueHiddenByJudgment(issue) && String(issue.publish_state || '').toLowerCase() === 'hold')
-    .map((issue, index) => ({
-      ...issue,
-      display_id: `#${String(index + 1).padStart(4, '0')}`,
-      db_id: issue.id,
-    }))
+    .filter(issue => issueVisibility(issue) === 'hold')
     .sort((left, right) => String(left.category || '未分类').localeCompare(String(right.category || '未分类')))
-})
-
-const categories = computed(() => {
-  const cats = new Set(issues.value.map(i => i.category))
-  return Array.from(cats).filter(Boolean)
-})
-
-const filteredIssues = computed(() => {
-  let result = [...issues.value]
-  if (filterKeyword.value) {
-    const keyword = filterKeyword.value.toLowerCase()
-    result = result.filter(issue => 
-      (issue.original_text && issue.original_text.toLowerCase().includes(keyword)) || 
-      (issue.context && issue.context.toLowerCase().includes(keyword)) ||
-      (issue.chapter && issue.chapter.toLowerCase().includes(keyword))
-    )
-  }
-  if (filterSeverity.value) {
-    result = result.filter(issue => issue.severity === filterSeverity.value)
-  }
-  if (filterCategory.value) {
-    result = result.filter(issue => issue.category === filterCategory.value)
-  }
-  return result
 })
 
 watch(() => route.path, () => {
@@ -3128,7 +3149,7 @@ function canStartReview(document) {
 
 async function loadReviewIssues(reviewId) {
   try {
-    const response = await reviewAPI.getIssues(reviewId, { include_hold: 1 })
+    const response = await reviewAPI.getIssues(reviewId, { scope: 'all' })
     const data = response.data || []
     issues.value = data
     taskIssues[reviewId] = data
@@ -3170,7 +3191,7 @@ function emptyJudgmentStats() {
 function computeJudgmentStats(issueList) {
   const stats = emptyJudgmentStats()
   for (const issue of issueList || []) {
-    if (String(issue.publish_state || 'confirmed').toLowerCase() === 'hold') continue
+    if (issueVisibility(issue) !== 'visible') continue
     const status = String(issue.status || 'pending').toLowerCase()
     if (issue.source === 'manual') stats.manual++
     if (status === 'confirmed') stats.confirmed++
@@ -3199,7 +3220,7 @@ function filterTaskIssues(taskId) {
   if (filter.category) {
     result = result.filter(issue => issue.category === filter.category)
   }
-  return result
+  return result.filter(issue => issueVisibility(issue) === 'visible')
 }
 
 function resetRowFilter(taskId) {
@@ -3213,10 +3234,12 @@ function resetRowFilter(taskId) {
 function exportTaskReport(row) {
   try {
     const taskId = row.id
-    const taskIssuesList = (taskIssues[taskId] || []).filter(
-      issue => String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold'
-    )
-    const stats = computeIssueStats(taskIssuesList)
+    const taskIssuesList = taskIssues[taskId] || []
+    const visibleIssues = taskIssuesList.filter(issue => issueVisibility(issue) === 'visible')
+    const holdIssues = taskIssuesList
+      .filter(issue => issueVisibility(issue) === 'hold')
+      .sort((left, right) => String(left.category || '未分类').localeCompare(String(right.category || '未分类')))
+    const stats = computeIssueStats(visibleIssues)
 
     let html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <title>审核报告 - ${row.document_name || ''}</title>
@@ -3262,7 +3285,21 @@ th{background:#f8f9fa;font-weight:bold}
 <td>${issue.suggestion || '-'}</td><td>${issue.audit_basis || '-'}</td></tr>`
     })
 
-    html += '</tbody></table></body></html>'
+    html += '</tbody></table>'
+    if (holdIssues.length) {
+      html += '<h2>待裁定疑点</h2><table><thead><tr>'
+      html += '<th>级别</th><th>分类</th><th>章节</th><th>原文</th><th>上下文</th><th>修改建议</th><th>审核依据</th>'
+      html += '</tr></thead><tbody>'
+      holdIssues.forEach(issue => {
+        html += `<tr class="issue-row"><td>${getSeverityLabel(issue.severity)}</td>
+<td>${issue.category || '-'}</td><td>${issue.chapter || '-'}</td>
+<td>${issue.original_text || '-'}</td>
+<td class="context-text">${issue.context || '-'}</td>
+<td>${issue.suggestion || '-'}</td><td>${issue.audit_basis || '-'}</td></tr>`
+      })
+      html += '</tbody></table>'
+    }
+    html += '</body></html>'
 
     const blob = new Blob([html], { type: 'text/html' })
     const url = URL.createObjectURL(blob)
@@ -3386,6 +3423,95 @@ function issuePageLabel(issue) {
   return page ? `第${page}页` : ''
 }
 
+function parseBBox(raw) {
+  if (!raw) return null
+  let value = raw
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return null
+    }
+  }
+  if (value && !Array.isArray(value) && typeof value === 'object') {
+    value = value.bbox || value.rect || null
+  }
+  if (!Array.isArray(value) || value.length < 4) return null
+  const box = value.slice(0, 4).map((item) => Number(item))
+  if (!box.every(Number.isFinite)) return null
+  if (box[2] <= box[0] || box[3] <= box[1]) return null
+  return box
+}
+
+function issueBBox(issue) {
+  if (!issue) return null
+  const direct = parseBBox(issue.anchor_bbox)
+  if (direct) return direct
+  const meta = issuePositionMeta(issue)
+  const positionObject = meta.position_object || {}
+  const anchor = meta.anchor || {}
+  return parseBBox(meta.bbox)
+    || parseBBox(meta.rect)
+    || parseBBox(anchor.bbox)
+    || parseBBox(positionObject.bbox)
+}
+
+function issueHasBBox(issue) {
+  return Boolean(issueBBox(issue))
+}
+
+function issueVisualVerification(issue) {
+  const meta = issuePositionMeta(issue)
+  const raw = meta.visual_verification
+  if (!raw) return null
+  if (typeof raw === 'object') return raw
+  return parseMaybeJson(raw)
+}
+
+function issuePdfFocusKey(issue) {
+  if (!issue) return ''
+  return String(issue.id ?? issue.__rowKey ?? issue.key ?? '')
+}
+
+const currentReviewIsPdf = computed(() => {
+  const fromReport = String(currentReport.value?.document_file_type || '').toLowerCase()
+  if (fromReport) return fromReport === 'pdf'
+  const fromReview = reviews.value.find(item => item.id === currentTaskId.value)
+  return String(fromReview?.document_file_type || '').toLowerCase() === 'pdf'
+})
+
+const issuePdfOverlays = computed(() => {
+  const list = taskIssues[currentTaskId.value] || []
+  const overlays = []
+  for (const issue of list) {
+    const page = issuePageNumber(issue)
+    if (!page) continue
+    const key = issuePdfFocusKey(issue)
+    const bbox = issueBBox(issue)
+    if (bbox) {
+      overlays.push({
+        key: `anchor-${key}`,
+        page,
+        bbox,
+        kind: 'anchor',
+        label: key === issuePdfHighlightKey.value ? `#${key} ${issue.category || ''}`.trim() : ''
+      })
+    }
+    const visual = issueVisualVerification(issue)
+    const visualBBox = parseBBox(visual?.bbox)
+    if (!bbox && visualBBox) {
+      overlays.push({
+        key: `visual-${key}`,
+        page: Number(visual?.evidence_page || page),
+        bbox: visualBBox,
+        kind: 'visual',
+        label: key === issuePdfHighlightKey.value ? '视觉证据区域' : ''
+      })
+    }
+  }
+  return overlays
+})
+
 // 章节字段是否像正文句子/图注（不是真章节标题）——与报告 _is_prose_chapter_text 对齐。
 function isProseChapterText(text) {
   const s = String(text || '').replace(/\s+/g, ' ').trim()
@@ -3459,12 +3585,89 @@ function issueHasFlag(issue, flag) {
   return Boolean(issuePositionMeta(issue)[flag])
 }
 
-function issueHiddenByJudgment(issue, options = {}) {
-  const status = String(issue?.status || '').toLowerCase()
-  if (status === 'ignored') return true
-  // 误报默认从详情列表和报告中移除，仅在显式按“误报”筛选时展示，便于人工复核与撤销
-  if (status === 'false_positive') return options.showFalsePositives !== true
-  return false
+function issueVisibility(issue) {
+  const explicit = String(issue?.visibility || '').trim().toLowerCase()
+  if (explicit) return explicit
+  const state = String(issue?.publish_state || '').trim().toLowerCase()
+  const status = String(issue?.status || '').trim().toLowerCase()
+  if (state === 'suppressed' || status === 'ignored' || status === 'false_positive') return 'hidden'
+  if (state === 'hold') return 'hold'
+  return 'visible'
+}
+
+function issueRowClassName({ row }) {
+  const key = issuePdfFocusKey(row)
+  return key && key === issuePdfHighlightKey.value ? 'issue-row-focused' : ''
+}
+
+function releaseIssuePdfSource() {
+  if (issuePdfSourceUrl.value) {
+    try {
+      URL.revokeObjectURL(issuePdfSourceUrl.value)
+    } catch (e) {}
+  }
+  issuePdfSourceUrl.value = ''
+  issuePdfSourceName.value = ''
+  issuePdfSourceError.value = ''
+  issuePdfHighlightPage.value = 0
+  issuePdfHighlightKey.value = ''
+}
+
+async function ensureIssuePdfSource() {
+  if (!currentTaskId.value || !currentReviewIsPdf.value) return false
+  if (issuePdfSourceUrl.value || issuePdfSourceLoading.value) return Boolean(issuePdfSourceUrl.value)
+  issuePdfSourceLoading.value = true
+  issuePdfSourceError.value = ''
+  try {
+    const response = await reviewAPI.getSourcePdf(currentTaskId.value)
+    const blob = response?.data instanceof Blob
+      ? response.data
+      : new Blob([response?.data || ''], { type: 'application/pdf' })
+    issuePdfSourceUrl.value = URL.createObjectURL(blob)
+    const report = currentReport.value || reviews.value.find(item => item.id === currentTaskId.value)
+    issuePdfSourceName.value = String(report?.document_name || 'document.pdf')
+    return true
+  } catch (error) {
+    issuePdfSourceError.value = await getBlobErrorMessage(error, 'PDF 加载失败')
+    return false
+  } finally {
+    issuePdfSourceLoading.value = false
+  }
+}
+
+async function toggleIssuePdfPreview() {
+  if (!currentReviewIsPdf.value) return
+  issuePdfPreviewVisible.value = !issuePdfPreviewVisible.value
+  if (issuePdfPreviewVisible.value) {
+    await ensureIssuePdfSource()
+  }
+}
+
+async function focusIssueOnPdf(issue) {
+  const page = issuePageNumber(issue)
+  if (!page) {
+    ElMessage.info('该问题没有页码定位信息')
+    return
+  }
+  issuePdfPreviewVisible.value = true
+  issuePdfHighlightPage.value = page
+  issuePdfHighlightKey.value = issuePdfFocusKey(issue)
+  await ensureIssuePdfSource()
+}
+
+function onIssueRowClick(row) {
+  if (!currentReviewIsPdf.value) return
+  if (issuePageNumber(row)) {
+    focusIssueOnPdf(row)
+  }
+}
+
+function onIssuePdfLoaded(info) {
+  const total = Number(info?.totalPages || 0)
+  if (!total) return
+  if (issuePdfHighlightPage.value > total) {
+    issuePdfHighlightPage.value = total
+  }
 }
 
 function issueOccurrenceCount(issue) {
@@ -3526,22 +3729,18 @@ function reviewStatusText(statusInfo) {
   return reviewProgressText(statusInfo)
 }
 
-function clearFilters() {
-  filterKeyword.value = ''
-  filterSeverity.value = ''
-  filterCategory.value = ''
-}
-
 // 打开问题详情弹窗
 async function openIssueDialog(row) {
   currentTaskId.value = row.id
   currentReport.value = row
+  releaseIssuePdfSource()
+  issuePdfPreviewVisible.value = String(row?.document_file_type || '').toLowerCase() === 'pdf'
   issueFilter.keyword = ''
   issueFilter.category = ''
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
-  issueViewTab.value = 'confirmed'
+  issueViewTab.value = 'visible'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false
@@ -3552,6 +3751,9 @@ async function openIssueDialog(row) {
   showTerminology.value = false
   issueDialogVisible.value = true
   await loadReviewIssues(row.id)
+  if (issuePdfPreviewVisible.value) {
+    ensureIssuePdfSource()
+  }
   loadAuditTraces(row.id)
   loadCoverage(row.id)
   loadTerminology(row.id)
@@ -3567,12 +3769,19 @@ async function openIssueDialogByDoc(documentId) {
   }
   const reviewId = status.review_id
   currentTaskId.value = reviewId
+  releaseIssuePdfSource()
+  const matchedReview = reviews.value.find(item => item.id === reviewId)
+  currentReport.value = matchedReview || currentReport.value
+  issuePdfPreviewVisible.value = String(matchedReview?.document_file_type || '').toLowerCase() === 'pdf'
+  if (issuePdfPreviewVisible.value) {
+    ensureIssuePdfSource()
+  }
   issueFilter.keyword = ''
   issueFilter.category = ''
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
-  issueViewTab.value = 'confirmed'
+  issueViewTab.value = 'visible'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false
@@ -3695,34 +3904,14 @@ async function downloadReviewResultByDoc(document) {
   })
 }
 
-// 统一的本地判定状态同步：与后端 update_issue_status / batch_judge_issues 口径一致
-function applyLocalJudgment(issue, status) {
-  if (!issue) return
-  issue.status = status
-  if (String(issue.publish_state || '').toLowerCase() === 'hold'
-      && ['confirmed', 'false_positive'].includes(String(status || '').toLowerCase())) {
-    issue.publish_state = 'confirmed'
-  }
-}
-
 // 单个问题判定
 async function judgeSingle(issue, status) {
   try {
-    await reviewAPI.updateIssue(issue.id, status)
-    applyLocalJudgment(issue, status)
+    const response = await reviewAPI.updateIssue(issue.id, status)
+    Object.assign(issue, response.data)
     ElMessage.success(`已标记为${statusLabel(status)}`)
   } catch (err) {
     ElMessage.error('判定失败: ' + (err.response?.data?.detail || err.message))
-  }
-}
-
-function applyLocalIssueStatus(taskId, issueIds, status) {
-  const targetIds = new Set(issueIds)
-  for (const issue of taskIssues[taskId] || []) {
-    if (targetIds.has(issue.id)) applyLocalJudgment(issue, status)
-  }
-  for (const issue of issues.value || []) {
-    if (targetIds.has(issue.id)) applyLocalJudgment(issue, status)
   }
 }
 
@@ -3760,7 +3949,7 @@ async function markSimilarIssuesFalsePositive(issue) {
     const ids = similarIssues.map(item => item.id)
     const judgments = ids.map(id => ({ issue_id: id, status: 'false_positive' }))
     const res = await reviewAPI.batchJudge(currentTaskId.value, judgments)
-    applyLocalIssueStatus(currentTaskId.value, ids, 'false_positive')
+    await loadReviewIssues(currentTaskId.value)
     ElMessage.success(`已标记 ${res.data.updated} 条同类问题为误报`)
   } catch (err) {
     ElMessage.error('同类误报失败: ' + (err.response?.data?.detail || err.message))
@@ -3838,9 +4027,7 @@ async function batchSetStatus(status) {
   try {
     const judgments = selectedIssueIds.value.map(id => ({ issue_id: id, status }))
     const res = await reviewAPI.batchJudge(currentTaskId.value, judgments)
-    // 更新本地状态
-    const selectedIds = [...selectedIssueIds.value]
-    applyLocalIssueStatus(currentTaskId.value, selectedIds, status)
+    await loadReviewIssues(currentTaskId.value)
     ElMessage.success(`已更新 ${res.data.updated} 条问题为${statusLabel(status)}`)
   } catch (err) {
     ElMessage.error('批量判定失败: ' + (err.response?.data?.detail || err.message))
@@ -3863,10 +4050,7 @@ async function batchConfirmAll(taskId) {
   await loadReviewIssues(taskId)
 
   const list = taskIssues[taskId] || []
-  const pending = list.filter(i => (
-    String(i.publish_state || 'confirmed').toLowerCase() !== 'hold'
-    && (!i.status || i.status === 'pending')
-  ))
+  const pending = list.filter(i => issueVisibility(i) === 'visible' && (!i.status || i.status === 'pending'))
   if (pending.length === 0) {
     ElMessage.info('没有待确认的问题')
     return
@@ -3879,7 +4063,7 @@ async function batchConfirmAll(taskId) {
   try {
     const judgments = pending.map(i => ({ issue_id: i.id, status: 'confirmed' }))
     const res = await reviewAPI.batchJudge(taskId, judgments)
-    applyLocalIssueStatus(taskId, pending.map(i => i.id), 'confirmed')
+    await loadReviewIssues(taskId)
     ElMessage.success(`已确认 ${res.data.updated} 条问题`)
   } catch (err) {
     ElMessage.error('批量确认失败: ' + (err.response?.data?.detail || err.message))
@@ -4172,8 +4356,8 @@ async function loadReport(id) {
   try {
     const report = reviews.value.find(r => r.id === id) || {}
     currentReport.value = report
-    const response = await reviewAPI.getIssues(id, { include_hold: 1 })
-    reportIssues.value = response.data || []
+    const response = await reviewAPI.getIssues(id, { scope: 'all' })
+    issues.value = response.data || []
     showReport.value = true
   } catch (error) {
     ElMessage.error('加载报告失败')
@@ -4421,6 +4605,7 @@ function escapeHtml(text) {
 onUnmounted(() => {
   stopReviewsPolling()
   stopSnippetProgressPolling()
+  releaseIssuePdfSource()
 })
 </script>
 
@@ -5162,6 +5347,99 @@ onUnmounted(() => {
   margin-bottom: 12px;
   flex-wrap: wrap;
   gap: 8px;
+}
+.issue-view-tabs {
+  margin-bottom: 10px;
+}
+.issue-detail-layout {
+  display: flex;
+  gap: 14px;
+  align-items: stretch;
+  min-width: 0;
+}
+.issue-detail-list {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.issue-detail-layout.with-pdf .issue-detail-list {
+  flex: 1 1 56%;
+  max-width: 56%;
+}
+.issue-detail-pdf {
+  flex: 1 1 44%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #fff;
+}
+.issue-pdf-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #e4e7ed;
+  background: #f5f7fa;
+}
+.issue-pdf-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issue-pdf-hint {
+  font-size: 12px;
+  color: #909399;
+  white-space: nowrap;
+}
+.issue-pdf-frame {
+  height: 60vh;
+  min-height: 360px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.issue-pdf-frame :deep(.pdf-preview) {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+.issue-detail-table :deep(.issue-row-focused) > td {
+  background: #ecf5ff !important;
+}
+.locate-muted {
+  font-size: 12px;
+  color: #a8abb2;
+}
+@media (max-width: 1100px) {
+  .issue-detail-layout {
+    flex-direction: column;
+  }
+  .issue-detail-layout.with-pdf .issue-detail-list {
+    flex: 1 1 auto;
+    max-width: 100%;
+  }
+  .issue-detail-pdf {
+    width: 100%;
+  }
+  .issue-pdf-frame {
+    height: 52vh;
+  }
+}
+.hold-category-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
 }
 .audit-trace-panel {
   margin-bottom: 16px;

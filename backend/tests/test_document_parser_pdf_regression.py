@@ -185,3 +185,163 @@ def test_ifu_json_regression_cases_are_executable(case):
         return
 
     raise AssertionError(f"Unhandled regression strategy: {strategy}")
+
+
+def test_pdf_image_placeholder_stays_out_of_page_text():
+    import fitz
+
+    from app.utils import document_parser
+
+    class _FakePage:
+        rect = type("Rect", (), {"width": 400.0, "height": 600.0})()
+
+        def get_text(self, *args, **kwargs):
+            return {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "bbox": (10, 10, 300, 50),
+                        "lines": [{"spans": [{"text": "Real page text", "size": 12, "font": "Arial"}]}],
+                    },
+                    {"type": 1, "bbox": (0, 60, 400, 560)},
+                ]
+            }
+
+    class _FakeDoc:
+        def __iter__(self):
+            return iter([_FakePage()])
+
+        def close(self):
+            pass
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(fitz, "open", lambda *args, **kwargs: _FakeDoc())
+    try:
+        extracted = document_parser.extract_pdf("ignored.pdf")
+    finally:
+        monkeypatch.undo()
+
+    assert extracted["page_texts"] == ["Real page text"]
+    assert "[IMAGE]" not in extracted["full_text"]
+    assert extracted["page_diagnostics"][0]["image_block_count"] == 1
+    assert extracted["page_diagnostics"][0]["image_block_ratio"] > 0
+
+
+def test_pdf_ocr_routing_only_replaces_image_only_and_richer_poor(monkeypatch):
+    from app.utils import document_parser
+
+    class _FakePage:
+        pass
+
+    class _FakeDoc:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __len__(self):
+            return 3
+
+        def load_page(self, index):
+            return _FakePage()
+
+    class _FakeFitz:
+        @staticmethod
+        def open(path):
+            return _FakeDoc()
+
+    monkeypatch.setitem(__import__("sys").modules, "fitz", _FakeFitz)
+    monkeypatch.setattr(document_parser, "_ocr_pdf_page_text", lambda page: "OCR short")
+
+    text = [
+        "Original text layer with enough characters",
+        "This page contains enough confidence for the original poor text layer.",
+        "x",
+    ]
+    diagnostics = [
+        {"page_number": 1, "grade": "good", "route": "text", "notes": []},
+        {"page_number": 2, "grade": "poor", "route": "ocr_page", "notes": []},
+        {"page_number": 3, "grade": "image_only", "route": "ocr_page", "notes": []},
+    ]
+    output = document_parser._apply_pdf_page_ocr_routing(
+        "ignored.pdf",
+        text,
+        diagnostics,
+        [{"page_number": 2}, {"page_number": 3}],
+    )
+
+    assert output[1] == text[1]
+    assert diagnostics[1]["ocr_applied"] is False
+    assert any("ocr_not_richer" in note for note in diagnostics[1]["notes"])
+    assert output[2] == "OCR short"
+    assert diagnostics[2]["ocr_applied"] is True
+
+
+def test_confidence_score_ai_rule_id_and_visual_rejected_do_not_add_bonus():
+    from app.api import review as review_api
+
+    enriched = {
+        "confidence": 80,
+        "source": "ai",
+        "rule": "AI-PAGE-REVIEW",
+        "original_text": "some issue text",
+        "evidence": {"location_quality": "verified"},
+        "visual_verification": {"status": "rejected"},
+    }
+    plain = {
+        "confidence": 80,
+        "source": "ai",
+        "rule": "AI-PAGE-REVIEW",
+        "original_text": "some issue text",
+        "evidence": {"location_quality": "verified"},
+        "visual_verification": {"status": "skipped"},
+    }
+
+    assert review_api._confidence_score_for_issue(enriched) < review_api._confidence_score_for_issue(plain)
+
+
+def test_parse_issue_kind_accepts_orm_like_object_without_containment_error():
+    from types import SimpleNamespace
+    from app.api import review as review_api
+
+    issue = SimpleNamespace(source="rule", rule="", parse_diagnostic='{"grade":"poor"}')
+    assert review_api._issue_kind_for(issue) == "parse"
+
+
+def test_parse_quality_issue_uses_grade_specific_hold_reason_and_visual_error():
+    from app.api import review as review_api
+
+    poor_issue = review_api._build_pdf_parse_quality_issue({"page_number": 2, "grade": "poor", "notes": ["x"]})
+    image_issue = review_api._build_pdf_parse_quality_issue({"page_number": 3, "grade": "image_only"})
+
+    assert poor_issue["hold_reason"] == "parse:poor"
+    assert poor_issue["visual_verification"]["error_code"] == "parse_poor"
+    assert image_issue["hold_reason"] == "parse:image_only"
+    assert image_issue["visual_verification"]["error_code"] == "parse_image_only"
+    assert review_api._hold_reason_label(image_issue) == "PDF 图片页需 OCR/视觉复核"
+
+
+def test_judgment_stats_reads_legacy_hold_from_position_meta():
+    from app.api import review as review_api
+
+    class _Query:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return [
+                (7, "pending", "ai", "", "AI-PAGE-REVIEW", "legacy hold", "legacy hold",
+                 '{"needs_human_review": true, "hold_reason": "visual:uncertain"}', ""),
+                (7, "confirmed", "ai", "confirmed", "TERM-001", "visible", "visible",
+                 "{}", ""),
+            ]
+
+    class _DB:
+        def query(self, *args, **kwargs):
+            return _Query()
+
+    stats = review_api._judgment_stats_map(_DB(), [7])
+
+    assert stats[7]["confirmed"] == 1
+    assert stats[7]["pending"] == 0

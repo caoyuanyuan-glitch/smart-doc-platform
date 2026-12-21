@@ -210,6 +210,9 @@ Word 转 DITA 批量转换基线规则
   - AI provider 可用性先查 `GET /api/review/provider-status`；全部不可用时审核会降级为纯规则，`layers.ai_assisted` 仍可能非 0，不能据此判断 AI 已生效
   - AI provider 配置写在 `当前工作区/backend/runtime.env`（`DEFAULT_MODEL_PROVIDER` 与各家 `*_API_KEY/_BASE_URL/_MODEL`），`bootstrap_runtime_env` 只在进程导入时加载一次，改完必须重启后端才生效；`apply_ai_secret_aliases` 会把 kimi/qwen 的别名统一，deepseek 需显式配 `DEEPSEEK_API_KEY`
   - `evaluate_review.py` 的指标仅供趋势参考：匹配判据已收窄为「包含命中或最长公共子串占比 ≥0.5」，中文碎片单独保留，仍会受 PDF 文本层碎片影响；审核验收必须以人工逐条复核为准
+  - 对照 Tina PDF 人工批注评估审核结果时，位置只按「章节标题 + 原文片段」对齐，问题内容必须是同一处同一类改法；页码只用于回原文，不得作为命中条件。同一句话出现在不同章节时，必须对上被批注的那一章
+  - 用户体验口径只用默认可见池（`visibility=visible`）；hold 命中另报，不算用户看到的召回。同一处被拆成多条 visible 只计 1 条人工命中
+  - `annotation_baseline.evaluate_against_annotations` 的 strict 通道在文本失败后仍会走页码锚点 `_annotation_page_anchor_matches`，其 `matched`/`strict_matched` 不能当作章节+原文口径的最终数
   - `layers` 与 `source` 是两个口径：`layers` 按检查机制归类（命中结构完整性模式即记 `structural_consistency`，即使来源是 AI），`source` 按产出子系统归类；统计 AI 贡献时直接数 `/api/review/{id}/issues` 的 `source` 字段
   - PDF 版式复核依赖视觉 provider 链（`REVIEW_VISUAL_PROVIDERS`，默认 `kimi,qwen`），纯文本模型（deepseek）不在链中；视觉 provider 不可用时 `pdf_visual_verification` 的候选全部 failed 且无页级结果
   - 外部评审规则库（29 条）只在能确定性表达成模式匹配时才生成正则，语义/版式类规则落为 `(?!)`；规则正则与 `language` 在种子阶段写入 rules 表，改完 `app/crud/rule.py` 的转换逻辑必须重启后端重新种子才生效

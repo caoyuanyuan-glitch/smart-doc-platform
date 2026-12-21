@@ -71,7 +71,13 @@ from app.review_engine.bilingual_align import (
 )
 from app.utils.ai_client import ai_client
 from app.utils.spell_checker import run_spelling_and_grammar_check, is_whitelisted
-from app.utils.document_parser import clean_pdf_text, extract_pdf, parse_file, get_file_type
+from app.utils.document_parser import (
+    clean_pdf_text,
+    diagnose_pdf_pages,
+    extract_pdf,
+    get_file_type,
+    parse_file,
+)
 from app.utils.param_compare import extract_params, normalize_param_name, parse_value, _values_equal
 from app.review_engine.validation import (
     ai_suggestion_changes_protected_meaning as engine_ai_suggestion_changes_protected_meaning,
@@ -83,6 +89,13 @@ from app.review_engine.validation import (
     validate_ai_issue_candidate as engine_validate_ai_issue_candidate,
 )
 from app.review_engine.layers import count_issue_layers
+from app.review_engine.visibility import (
+    HIDDEN,
+    HOLD,
+    VISIBLE,
+    issue_visibility,
+    visible_issues as visibility_visible_issues,
+)
 from app.review_engine.pipeline import (
     drain_pipeline_drop_reasons as pipeline_drain_drop_reasons,
     is_verifiable_ai_text_issue as pipeline_is_verifiable_ai_text_issue,
@@ -1018,6 +1031,64 @@ def _persist_diagnostic_flags(issues):
     return issues
 
 
+def _confidence_level_for_score(score: int) -> str:
+    # goldset 回归后再固化切点；当前为方案声明的初始值。
+    if score >= 85:
+        return 'high'
+    if score >= 65:
+        return 'medium'
+    return 'low'
+
+
+def _confidence_score_for_issue(issue) -> int:
+    base = int(_issue_value(issue, 'confidence', 0) or 0)
+    if base <= 0:
+        return 0
+    evidence = _issue_value(issue, 'evidence', None) or {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    quality = str(evidence.get('location_quality') or '').lower()
+    visual = _issue_value(issue, 'visual_verification', None) or {}
+    if not isinstance(visual, dict):
+        visual = {}
+    visual_status = str(visual.get('status') or visual.get('visual_status') or '').lower()
+    rule = str(_issue_value(issue, 'rule', '') or '').upper()
+    source = str(_issue_value(issue, 'source', '') or '').lower()
+    text_evidence = 30 if str(_issue_value(issue, 'original_text', '') or '').strip() else 0
+    location_evidence = 25 if quality == 'verified' else (15 if quality == 'unverified' else 0)
+    visual_evidence = 25 if visual_status == 'verified' else (
+        10 if visual_status == 'skipped' else 0
+    )
+    cross_validation = 20 if source in {'rule', 'spellcheck', 'term'} else 0
+    model_score = text_evidence + location_evidence + visual_evidence + cross_validation
+    return max(0, min(100, round(base * 0.4 + model_score * 0.6)))
+
+
+def _canonical_fp_text(text) -> str:
+    value = str(text or '').casefold()
+    value = re.sub(r'\d+', '#', value)
+    value = re.sub(r'[\s\u3000]+', '', value)
+    value = re.sub(r'[，,。;；:：()（）\[\]【】]', '', value)
+    return value
+
+
+def _fp_fingerprint_for_issue(issue) -> str:
+    rule = str(_issue_value(issue, 'rule', '') or '').upper()
+    original = _canonical_fp_text(_issue_value(issue, 'original_text', '') or '')
+    if not original:
+        return ''
+    return f'{rule}|{original[:160]}'
+
+
+def _hit_by_fp_fingerprint(issue, normalized_false_positive_signatures) -> bool:
+    fingerprint = _fp_fingerprint_for_issue(issue)
+    if not fingerprint:
+        return False
+    if fingerprint.lower() in normalized_false_positive_signatures:
+        return True
+    return False
+
+
 def _prepare_snippet_text(text):
     value = str(text or "").strip()
     if not value:
@@ -1251,13 +1322,35 @@ def _judgment_stats_map(db: Session, review_ids):
     if db is None or not stats:
         return stats
     rows = (
-        db.query(IssueModel.review_id, IssueModel.status, IssueModel.source, IssueModel.publish_state)
+        db.query(
+            IssueModel.review_id,
+            IssueModel.status,
+            IssueModel.source,
+            IssueModel.publish_state,
+            IssueModel.rule,
+            IssueModel.original_text,
+            IssueModel.context,
+            IssueModel.position,
+            IssueModel.hold_reason,
+        )
         .filter(IssueModel.review_id.in_(list(stats.keys())))
         .all()
     )
-    for review_id, status, source, publish_state in rows:
+    for review_id, status, source, publish_state, rule, original_text, context, position, hold_reason in rows:
         bucket = stats.get(int(review_id))
         if not bucket:
+            continue
+        payload = {
+            "publish_state": publish_state,
+            "status": status,
+            "rule": rule,
+            "original_text": original_text,
+            "context": context,
+            "position": position,
+            "hold_reason": hold_reason,
+        }
+        payload = _with_issue_visibility(payload)
+        if issue_visibility(payload) != VISIBLE:
             continue
         status_value = str(status or "pending").strip().lower() or "pending"
         if str(publish_state or "confirmed").strip().lower() == "hold":
@@ -3476,10 +3569,17 @@ def _apply_false_positive_signature_penalty(issues, false_positive_signatures, m
         if normalized_false_positive_signatures and (issue_signatures & normalized_false_positive_signatures):
             _mark_possible_false_positive(issue, "false_positive_memory")
             exact_hits += 1
+        elif normalized_false_positive_signatures and _hit_by_fp_fingerprint(
+            issue, normalized_false_positive_signatures
+        ):
+            _mark_possible_false_positive(issue, "false_positive_memory_fingerprint")
+            _mark_issue_hold(issue, "fp:suppressed")
+            fingerprint_hits += 1
         elif matches_memory is not None and payload_pairs:
             for memory_rule, memory_text in payload_pairs:
                 if matches_memory(issue, memory_rule, memory_text):
                     _mark_possible_false_positive(issue, "false_positive_memory_fingerprint")
+                    _mark_issue_hold(issue, "fp:suppressed")
                     fingerprint_hits += 1
                     break
         filtered.append(issue)
@@ -3711,6 +3811,19 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     if before_cluster != len(issues):
         print(f"[审核] 同类问题聚类: {before_cluster} -> {len(issues)}")
     issues = _persist_diagnostic_flags(issues)
+    for issue in issues:
+        score = _confidence_score_for_issue(issue)
+        fingerprint = _fp_fingerprint_for_issue(issue)
+        if score:
+            _set_issue_value(issue, 'confidence_score', score)
+            _set_issue_value(issue, 'confidence_level', _confidence_level_for_score(score))
+        if fingerprint:
+            _set_issue_value(issue, 'fp_fingerprint', fingerprint)
+        _set_issue_value(
+            issue,
+            'issue_kind',
+            _issue_kind_for(issue),
+        )
 
     recall_floor_enabled = _review_env_bool('REVIEW_RECALL_FLOOR', False)
     ai_filter_diagnostics["recall_floor_enabled"] = recall_floor_enabled
@@ -3734,6 +3847,18 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
         ai_filter_diagnostics["recall_floor_applied"] = False
 
     return issues, ai_filter_diagnostics
+
+
+def _issue_kind_for(issue) -> str:
+    source = str(_issue_value(issue, 'source', '') or '').lower()
+    rule = str(_issue_value(issue, 'rule', '') or '').upper()
+    if 'visual' in rule or source == 'visual':
+        return 'visual'
+    if rule.startswith('PARSE-') or _issue_value(issue, 'parse_diagnostic', None):
+        return 'parse'
+    if source in {'rule', 'spellcheck', 'term'} or rule:
+        return 'deterministic' if source in {'rule', 'spellcheck', 'term'} else 'ai_assisted'
+    return 'ai_assisted'
 
 
 def _build_review_execution_summary(mode, provider, ai_review_trace, ai_calls, ai_degraded, ai_degraded_reason, ai_budget_exceeded):
@@ -3866,33 +3991,60 @@ def _issue_judgment_signatures(issue):
 
 
 def _is_issue_hidden_by_judgment(issue):
-    return str(getattr(issue, 'status', '') or '').lower() in {'false_positive', 'ignored'}
+    return issue_visibility(issue) == HIDDEN
 
 
 def _is_pdf_duplicate_word_extraction_noise(issue):
-    rule = str(getattr(issue, 'rule', '') or '')
-    if rule != 'R024':
-        return False
-    original = str(getattr(issue, 'original_text', '') or '')
-    context = str(getattr(issue, 'context', '') or '')
-    tokens = re.findall(r'\b\w+\b', original.lower())
-    if len(tokens) != 2 or tokens[0] != tokens[1]:
-        return False
-    if re.search(r'\n\s*\n', original):
-        return True
-    return bool(re.search(r'\b(?:Table|Figure|Cat\.\s*No\.|Recommended brand|Library Type|condition)\b', context, re.IGNORECASE))
+    return str(getattr(issue, 'rule', '') or '').strip().upper() == 'R024' and issue_visibility(issue) == HIDDEN
 
 
 def _visible_review_issues(issues):
-    return [issue for issue in issues if not _is_issue_hidden_by_judgment(issue) and not _is_pdf_duplicate_word_extraction_noise(issue)]
+    return visibility_visible_issues(issues)
 
 
 def _review_issues_for_display(issues):
+    return visibility_visible_issues(issues)
+
+
+def _issues_for_report(issues):
+    """报告入口接收可见与待裁定项，隐藏项与禁用页级通道残留排除。"""
     return [
-        issue for issue in issues
-        if str(getattr(issue, 'status', '') or '').lower() != 'ignored'
-        and not _is_pdf_duplicate_word_extraction_noise(issue)
+        issue for issue in _filter_disabled_page_review_issues(issues)
+        if issue_visibility(issue) in {VISIBLE, HOLD}
     ]
+
+
+def _with_issue_visibility(issue, *, page_review_enabled=None):
+    """补齐 ORM 对象的发布态与可见性，供响应序列化直接消费。"""
+    if isinstance(issue, dict):
+        payload = dict(issue)
+    else:
+        payload = {
+            key: getattr(issue, key, None)
+            for key in (
+                'id', 'review_id', 'severity', 'category', 'rule', 'chapter',
+                'original_text', 'context', 'suggestion', 'description',
+                'audit_basis', 'confidence', 'source', 'status', 'position',
+                'providers', 'publish_state', 'hold_reason', 'issue_kind',
+                'confidence_score', 'confidence_level', 'parse_diagnostic', 'fp_fingerprint',
+                'page_number',
+                'anchor_text', 'anchor_bbox', 'section_path', 'evidence_type',
+                'created_at', 'updated_at',
+            )
+        }
+    meta = _decode_issue_position(payload.get('position', ''))
+    if not str(payload.get('publish_state') or '').strip():
+        payload['publish_state'] = (
+            meta.get('publish_state')
+            or (HOLD if (
+                bool(payload.get('needs_human_review'))
+                or bool(meta.get('needs_human_review'))
+            ) else 'confirmed')
+        )
+    if str(payload.get('publish_state') or '').strip().lower() == 'hold':
+        payload['hold_reason'] = payload.get('hold_reason') or meta.get('hold_reason')
+    payload['visibility'] = issue_visibility(payload, page_review_enabled=page_review_enabled)
+    return payload
 
 
 def _issue_position_start(issue):
@@ -4018,6 +4170,20 @@ def _normalize_review_issue_display(issues, content=None):
         chunk_index = meta.get('chunk_index')
         if chunk_index not in (None, '') and getattr(issue, 'chunk_index', None) in (None, ''):
             issue.chunk_index = chunk_index
+    for issue in issues:
+        visibility = _with_issue_visibility(issue)
+        if isinstance(issue, dict):
+            issue['visibility'] = visibility['visibility']
+            if not str(issue.get('publish_state') or '').strip():
+                issue['publish_state'] = visibility['publish_state']
+            if issue.get('publish_state') == HOLD and not issue.get('hold_reason'):
+                issue['hold_reason'] = visibility.get('hold_reason')
+        else:
+            issue.visibility = visibility['visibility']
+            if not str(getattr(issue, 'publish_state', '') or '').strip():
+                issue.publish_state = visibility['publish_state']
+            if getattr(issue, 'publish_state', '') == HOLD and not getattr(issue, 'hold_reason', None):
+                issue.hold_reason = visibility.get('hold_reason')
     return issues
 
 
@@ -4045,7 +4211,13 @@ def _load_false_positive_signatures_for_document(db: Session, document_id: int):
 def _sync_false_positive_memory(db: Session, issue):
     status = str(getattr(issue, 'status', '') or '').lower()
     if status == 'false_positive':
-        upsert_false_positive_memory_for_issue(db, issue, _issue_judgment_signatures(issue))
+        fingerprint = str(getattr(issue, 'fp_fingerprint', '') or '') or _fp_fingerprint_for_issue(issue)
+        upsert_false_positive_memory_for_issue(
+            db,
+            issue,
+            _issue_judgment_signatures(issue),
+            fingerprint=fingerprint,
+        )
         return
     delete_false_positive_memory_for_issue(db, issue.id)
 
@@ -4346,14 +4518,15 @@ def _match_known_pdf_false_positive(issue):
     return None
 
 
-def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: bytes) -> str:
+def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: bytes, suffix: str = "") -> str:
     """把已渲染的页面 PNG 落到运行时目录，供 issue.visual_verification 引用。"""
     if not png_bytes:
         return ""
     try:
         folder = runtime_root() / "visual_evidence" / str(int(review_id or 0))
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"page_{int(page_number or 0):04d}.png"
+        suffix_part = f"_{suffix}" if suffix else ""
+        path = folder / f"page_{int(page_number or 0):04d}{suffix_part}.png"
         path.write_bytes(png_bytes)
         return str(path)
     except Exception as exc:
@@ -4361,7 +4534,12 @@ def _persist_visual_evidence_png(review_id: int, page_number: int, png_bytes: by
         return ""
 
 
-def _render_pdf_page_png_bytes(file_path: Path, page_number: int, scale: float | None = None):
+def _render_pdf_page_png_bytes(
+    file_path: Path,
+    page_number: int,
+    scale: float | None = None,
+    bbox=None,
+):
     if not file_path or not file_path.exists() or int(page_number or 0) <= 0:
         return None
     try:
@@ -4375,11 +4553,63 @@ def _render_pdf_page_png_bytes(file_path: Path, page_number: int, scale: float |
             if page_number > len(doc):
                 return None
             page = doc.load_page(page_number - 1)
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            clip = None
+            if bbox and len(bbox) >= 4:
+                try:
+                    x0, y0, x1, y1 = [float(value) for value in bbox[:4]]
+                    page_rect = page.rect
+                    padding_x = max(12.0, (x1 - x0) * 0.08)
+                    padding_y = max(12.0, (y1 - y0) * 0.08)
+                    clip = fitz.Rect(
+                        max(page_rect.x0, x0 - padding_x),
+                        max(page_rect.y0, y0 - padding_y),
+                        min(page_rect.x1, x1 + padding_x),
+                        min(page_rect.y1, y1 + padding_y),
+                    )
+                    if clip.is_empty or clip.width < 1 or clip.height < 1:
+                        clip = None
+                except (TypeError, ValueError):
+                    clip = None
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False, clip=clip)
             return pix.tobytes('png')
     except Exception as exc:
         print(f"[审核] PDF 页面渲染失败 page={page_number}: {exc}")
         return None
+
+
+def _issue_bbox(issue):
+    for key in ('anchor_bbox',):
+        raw = _issue_value(issue, key, None)
+        parsed = _decode_visual_bbox(raw)
+        if parsed:
+            return parsed
+    meta = _decode_issue_position(_issue_value(issue, 'position', ''))
+    for raw in (meta.get('bbox'), meta.get('rect'), (meta.get('anchor') or {}).get('bbox')):
+        parsed = _decode_visual_bbox(raw)
+        if parsed:
+            return parsed
+    return None
+
+
+def _decode_visual_bbox(raw):
+    if raw in (None, ''):
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None
+    if isinstance(raw, dict):
+        raw = raw.get('bbox') or raw.get('rect')
+    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+        return None
+    try:
+        x0, y0, x1, y1 = float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])
+    except (TypeError, ValueError):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return [x0, y0, x1, y1]
 
 
 def _visual_provider_available(provider: str) -> bool:
@@ -4485,6 +4715,8 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
         'skipped_count': 0,
         'page_candidate_count': 0,
         'page_issue_count': 0,
+        'crop_used_count': 0,
+        'fullpage_count': 0,
         'items': [],
     }
     from app.review_engine.visual import apply_visual_verification, build_visual_verification, map_visual_status, visual_provider_chain
@@ -4498,8 +4730,8 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
     if not enabled:
         diagnostics['reason'] = 'disabled'
         for issue in issues:
-            apply_visual_verification(issue, build_visual_verification(status='skipped', error_code='disabled'))
-            issue['visual_verification'] = build_visual_verification(status='skipped', error_code='disabled')
+            apply_visual_verification(issue, build_visual_verification(status='disabled', error_code='disabled'))
+            issue['visual_verification'] = build_visual_verification(status='disabled', error_code='disabled')
         diagnostics['held_visual_count'] = _hold_unverifiable_visual_issues(
             issues, 'disabled', getattr(document, 'file_type', '')
         )
@@ -4580,7 +4812,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
     visual_chain = visual_provider_chain()
     if not any(_visual_provider_available(name) for name in visual_chain):
         diagnostics['reason'] = 'provider_unavailable'
-        diagnostics['visual_status'] = 'provider_unavailable'
+        diagnostics['visual_status'] = 'visual:unavailable'
         diagnostics['provider_chain'] = visual_chain
         diagnostics['skipped_count'] = len(candidates) + len(page_candidates)
         print(
@@ -4605,7 +4837,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
                 'page_number': int(page_candidate.get('page_number') or 0),
                 'decision': 'needs_manual_review',
                 'reason': 'visual_model_unavailable',
-                'visual_status': 'provider_unavailable',
+                'visual_status': 'visual:unavailable',
                 'page_candidate': True,
                 'candidate_reasons': page_candidate.get('reasons') or [],
             }
@@ -4628,9 +4860,15 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
 
     rejected_ids = set()
     for issue, page_number in candidates:
-        png_bytes = _render_pdf_page_png_bytes(source_path, page_number)
+        bbox = _issue_bbox(issue)
+        crop_enabled = _review_env_bool('REVIEW_VISUAL_CROP', default=True)
+        crop_bbox = bbox if crop_enabled else None
+        png_bytes = _render_pdf_page_png_bytes(source_path, page_number, bbox=crop_bbox)
+        if not png_bytes and crop_bbox:
+            crop_bbox = None
+            png_bytes = _render_pdf_page_png_bytes(source_path, page_number)
         if not png_bytes:
-            visual = build_visual_verification(status='failed', error_code='render_failed', evidence_page=page_number)
+            visual = build_visual_verification(status='render_failed', error_code='render_failed', evidence_page=page_number)
             issue['visual_verification'] = visual
             issue['status'] = 'blocked'
             _mark_issue_hold(issue, 'visual:render_failed')
@@ -4638,6 +4876,8 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             diagnostics['skipped_count'] += 1
             diagnostics['items'].append({'page_number': page_number, 'decision': 'failed', 'reason': 'render_failed', 'status': 'failed'})
             continue
+        crop_used = bool(crop_bbox)
+        diagnostics['crop_used_count' if crop_used else 'fullpage_count'] += 1
 
         result = _verify_review_issue_visually(
             png_bytes,
@@ -4662,7 +4902,12 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             'provider': result.get('provider') or '',
             'attempts': result.get('attempts') or 1,
             'evidence_page': page_number,
-            'evidence_path': _persist_visual_evidence_png(review_id, page_number, png_bytes),
+            'evidence_path': _persist_visual_evidence_png(
+                review_id, page_number, png_bytes, suffix='crop' if crop_used else 'fullpage'
+            ),
+            'crop_used': 'crop' if crop_used else 'fullpage',
+            'crop_source': 'bbox' if crop_used else 'fullpage',
+            'bbox': bbox,
         }
         visual = build_visual_verification(
             status=compact_result['visual_status'],
@@ -4674,6 +4919,9 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             decision=decision,
             reason=compact_result['reason'],
             is_extraction_artifact=compact_result['is_extraction_artifact'],
+            crop_used=compact_result['crop_used'],
+            crop_source=compact_result['crop_source'],
+            bbox=compact_result['bbox'],
         )
         compact_result.update(visual)
         issue['visual_verification'] = visual
@@ -4706,6 +4954,7 @@ def _apply_pdf_visual_verification(review_id: int, document, content: str, issue
             diagnostics['skipped_count'] += 1
             continue
         diagnostics['uncertain_count'] += 1
+        _mark_issue_hold(issue, 'visual:uncertain')
 
     page_issues = []
     for page_candidate in page_candidates:
@@ -6060,11 +6309,30 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
     diagnostics["enabled"] = True
     diagnostics["page_count"] = len(page_records)
     diagnostics["pages"] = page_records
+    try:
+        parse_diagnostics = diagnose_pdf_pages(source_path) if source_path else []
+        by_page = {int(item.get("page_number") or 0): item for item in parse_diagnostics}
+        for record in page_records:
+            record["parse_diagnostic"] = by_page.get(int(record.get("page_number") or 0)) or {}
+        diagnostics["parse_diagnostics"] = parse_diagnostics
+        diagnostics["parse_diagnostic_summary"] = {
+            "page_count": len(parse_diagnostics),
+            "poor_count": sum(1 for item in parse_diagnostics if item.get("grade") == "poor"),
+            "image_only_count": sum(1 for item in parse_diagnostics if item.get("grade") == "image_only"),
+            "ocr_route_count": sum(1 for item in parse_diagnostics if item.get("route") == "ocr_page"),
+        }
+    except Exception as exc:
+        diagnostics["parse_diagnostics"] = []
+        diagnostics["parse_diagnostic_error"] = str(exc)[:200]
     return diagnostics
 
 
 def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
     pages = page_metadata.get("pages") or []
+    parse_by_page = {
+        int(item.get("page_number") or 0): item
+        for item in (page_metadata.get("parse_diagnostics") or [])
+    }
     # L1 几何扫描：纯 fitz，零 API 成本。疑点只作候选页排序信号，
     # 不直接产出 issue（避免撑大 issue 分母、拉低 precision）。
     # L2 视觉模型复核有 key 时会复核这些候选页；无 key 时在日志里明确 blocked。
@@ -6083,6 +6351,9 @@ def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
     candidates = []
     for page in pages:
         reasons = list(geometry_by_page.get(int(page.get("page_number") or 0), []))
+        parse_diagnostic = parse_by_page.get(int(page.get("page_number") or 0)) or page.get("parse_diagnostic") or {}
+        if parse_diagnostic.get("grade") in {"poor", "image_only"}:
+            reasons.append("parse_poor" if parse_diagnostic.get("grade") == "poor" else "parse_image_only")
         text = " ".join([
             str(page.get("text_preview") or ""),
             " ".join(str(item or "") for item in page.get("footer_preview") or []),
@@ -6125,6 +6396,7 @@ def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
                 "table_blocks": table_blocks,
                 "line_count": line_count,
                 "layout_signals": signals,
+                "parse_diagnostic": parse_diagnostic,
             })
 
     return {
@@ -6132,6 +6404,8 @@ def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
         "candidate_count": len(candidates),
         "candidates": candidates,
         "page_count": int(page_metadata.get("page_count") or 0),
+        "parse_diagnostics": list(page_metadata.get("parse_diagnostics") or []),
+        "parse_diagnostic_summary": dict(page_metadata.get("parse_diagnostic_summary") or {}),
     }
 
 
@@ -7263,14 +7537,22 @@ def _report_issue_to_dict(issue):
         'id', 'review_id', 'severity', 'category', 'rule', 'chapter', 'original_text',
         'context', 'suggestion', 'description', 'audit_basis', 'confidence', 'source',
         'position', 'status', 'created_at', 'updated_at',
-        'publish_state', 'hold_reason', 'page_number', 'anchor_text', 'anchor_bbox',
+        'publish_state', 'hold_reason', 'issue_kind', 'confidence_score', 'confidence_level',
+        'parse_diagnostic', 'fp_fingerprint',
+        'page_number', 'anchor_text', 'anchor_bbox',
         'section_path', 'evidence_type',
     ]
     payload = {key: _issue_value(issue, key, '') for key in keys}
     # page_number / needs_human_review 在旧库中可能只在 position meta 中。
     meta = _decode_issue_position(payload.get('position', ''))
     if payload.get('publish_state') in (None, ''):
-        payload['publish_state'] = 'hold' if _issue_value(issue, 'needs_human_review', False) else 'confirmed'
+        payload['publish_state'] = (
+            meta.get('publish_state')
+            or ('hold' if (
+                _issue_value(issue, 'needs_human_review', False)
+                or meta.get('needs_human_review')
+            ) else 'confirmed')
+        )
     if payload.get('hold_reason') in (None, ''):
         payload['hold_reason'] = meta.get('hold_reason') or ''
     page_number = payload.get('page_number') or meta.get('page_number') or meta.get('page') or meta.get('page_no')
@@ -7281,6 +7563,7 @@ def _report_issue_to_dict(issue):
     payload['needs_human_review'] = bool(
         _issue_value(issue, 'needs_human_review', False) or meta.get('needs_human_review')
     )
+    payload['visibility'] = issue_visibility(payload)
     return payload
 
 
@@ -7698,9 +7981,10 @@ def _prepare_report_issues(issues, content, section_index=None):
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
-        is_hold = str(item.get('publish_state') or '').lower() == 'hold'
-        if str(item.get('status') or '').lower() == 'ignored':
+        visibility = item.get('visibility')
+        if visibility == HIDDEN:
             continue
+        is_hold = visibility == HOLD
         if not is_hold:
             if _should_drop_punctuation_issue(item):
                 continue
@@ -7774,6 +8058,12 @@ _HOLD_REASON_LABELS = {
     'evidence:speculative_completion': '疑似补全推断，缺原文依据，待人工核实',
     'pipeline:deterministic_rule_dropped': '确定性规则已拦截，保留留痕供复核',
     'visual:provider_unavailable': '需看页面渲染才能判定，视觉通道未配置',
+    'visual:unavailable': '视觉服务不可用，需人工复核',
+    'visual:uncertain': '视觉复核不确定，需人工复核',
+    'parse:poor': 'PDF 解析质量差，需人工复核',
+    'parse:image_only': 'PDF 图片页需 OCR/视觉复核',
+    'evidence:low': '证据不足，待人工复核',
+    'fp:suppressed': '命中误报指纹，待人工确认',
     'ruled_fp:soft_filter': '命中已知误报特征，降权保留，待人工确认',
     'style:subjective_rewrite': '风格改写建议，未计入确认问题',
 }
@@ -7789,12 +8079,58 @@ def _hold_reason_label(issue):
         ('style:', '风格改写建议，未计入确认问题'),
         ('evidence:', '证据不足，待人工复核'),
         ('visual:', '需页面渲染核实，视觉通道未配置'),
+        ('parse:', 'PDF 解析质量差，待人工复核'),
+        ('fp:', '命中误报指纹，待人工确认'),
         ('ruled_fp:', '命中已知误报特征，待人工确认'),
         ('pipeline:', '流水线已拦截，保留留痕供复核'),
     ):
         if raw.startswith(prefix):
             return label
     return '证据不足，待人工复核'
+
+
+def _build_pdf_parse_quality_issue(item):
+    from app.review_engine.visual import build_visual_verification
+
+    page_number = int(item.get('page_number') or 0)
+    if not page_number:
+        return None
+    parse_grade = str(item.get('grade') or 'poor')
+    parse_hold_reason = f'parse:{parse_grade}'
+    return {
+        'severity': 'suggestion',
+        'category': '解析质量',
+        'rule': 'PARSE-PDF-001',
+        'chapter': f'第{page_number}页',
+        'original_text': f'第{page_number}页解析质量={item.get("grade")}',
+        'context': '; '.join(str(note) for note in (item.get('notes') or []))[:300],
+        'suggestion': '请人工复核该页 PDF 文本层与页面渲染结果',
+        'description': 'PDF 逐页解析诊断发现文本层质量不足，仅作待复核提示',
+        'audit_basis': 'PDF 逐页解析诊断',
+        'confidence': 70,
+        'source': 'rule',
+        'status': 'pending',
+        'publish_state': 'hold',
+        'hold_reason': parse_hold_reason,
+        'issue_kind': 'parse',
+        'confidence_score': 60,
+        'confidence_level': 'medium',
+        'page_number': page_number,
+        'anchor_text': f'第{page_number}页',
+        'parse_diagnostic': item,
+        'visual_verification': build_visual_verification(
+            status='skipped',
+            error_code='parse_poor' if parse_grade == 'poor' else 'parse_image_only',
+            evidence_page=page_number,
+        ),
+        'position': json.dumps({
+            'page_number': page_number,
+            'publish_state': 'hold',
+            'hold_reason': parse_hold_reason,
+            'needs_human_review': True,
+        }, ensure_ascii=False),
+        'needs_human_review': True,
+    }
 
 
 # 报告维度单一数据源：_issue_dimension 的返回值必须都在这里，避免各处列表漏改。
@@ -9170,12 +9506,12 @@ def _build_category_ratio_rows(issues):
         confirmed = sum(
             1 for issue in issues
             if _ratio_category_label(issue) == category
-            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() != 'hold'
+            and issue_visibility(issue) == VISIBLE
         )
         hold = sum(
             1 for issue in issues
             if _ratio_category_label(issue) == category
-            and str(_issue_value(issue, 'publish_state', 'confirmed') or 'confirmed').lower() == 'hold'
+            and issue_visibility(issue) == HOLD
         )
         rows.append({
             'category': category,
@@ -9785,19 +10121,19 @@ def _generate_review_html_content(review, doc, issues):
     ]
     unlocated_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() != 'hold'
+        if issue.get('visibility') == VISIBLE
         and not issue.get('style_hint')
         and str(issue.get('location_status') or '').lower() == 'unlocated'
         and not _is_spelling_like_original(issue)
     ]
     hold_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() == 'hold'
+        if issue.get('visibility') == HOLD
         and not issue.get('style_hint')
     ]
     report_issues = [
         issue for issue in all_report_issues
-        if str(issue.get('publish_state') or '').lower() != 'hold'
+        if issue.get('visibility') == VISIBLE
         and not issue.get('style_hint')
         and not (str(issue.get('location_status') or '').lower() == 'unlocated'
                  and not _is_spelling_like_original(issue))
@@ -16685,6 +17021,20 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 issues.extend(hints)
                 pdf_visual_verification = dict(pdf_visual_verification or {})
                 pdf_visual_verification['geometry_hint_count'] = len(hints)
+            parse_summary = (pdf_suspicious_pages or {}).get('parse_diagnostic_summary') or {}
+            parse_pages = (pdf_suspicious_pages or {}).get('parse_diagnostics') or []
+            parse_bad = [
+                item for item in parse_pages
+                if item.get('grade') in {'poor', 'image_only'}
+            ]
+            if parse_bad:
+                for item in parse_bad:
+                    parse_issue = _build_pdf_parse_quality_issue(item)
+                    if parse_issue:
+                        issues.append(parse_issue)
+                pdf_visual_verification = dict(pdf_visual_verification or {})
+                pdf_visual_verification['parse_poor_issue_count'] = len(parse_bad)
+                pdf_visual_verification['parse_diagnostic_summary'] = parse_summary
         visual_dropped = _stage_input_counts.get("pdf_visual_verification", len(issues)) - len(issues)
         _end_stage("pdf_visual_verification", output_count=len(issues), dropped_count=visual_dropped)
 
@@ -16790,6 +17140,8 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             })
             if issue.get("check_type"):
                 persisted_position["check_type"] = issue["check_type"]
+            if issue.get("parse_diagnostic"):
+                persisted_position["parse_diagnostic"] = issue["parse_diagnostic"]
             page_number = _issue_page_number(issue, persisted_position)
             anchor_bbox = issue.get("anchor_bbox")
             if not anchor_bbox:
@@ -16813,6 +17165,12 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 providers=issue.get("providers", None),
                 publish_state=_review_issue_publish_state(issue),
                 hold_reason=str(issue.get("hold_reason") or ""),
+                issue_kind=str(issue.get("issue_kind") or ""),
+                confidence_score=int(issue.get("confidence_score") or 0),
+                confidence_level=str(issue.get("confidence_level") or ""),
+                parse_diagnostic=json.dumps(issue.get("parse_diagnostic") or {}, ensure_ascii=False)
+                if issue.get("parse_diagnostic") else "",
+                fp_fingerprint=str(issue.get("fp_fingerprint") or ""),
                 page_number=page_number,
                 anchor_text=str(issue.get("original_text") or ""),
                 anchor_bbox=str(anchor_bbox or ""),
@@ -18510,6 +18868,26 @@ async def get_review_parsed_text(
     }
 
 
+@router.get("/{review_id}/source-pdf")
+async def get_review_source_pdf(
+    review_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserOut = Depends(get_current_active_user),
+):
+    """返回审核对应的原始 PDF，供前端 PDF.js 定位高亮使用。"""
+    review, document = _require_review_access(db, review_id, current_user)
+    if str(getattr(document, "file_type", "") or "").lower() != "pdf":
+        raise HTTPException(status_code=400, detail="该审核任务的源文件不是 PDF")
+    source_path = _get_document_upload_path(document)
+    if not source_path:
+        raise HTTPException(status_code=404, detail="原始 PDF 文件不存在")
+    return FileResponse(
+        str(source_path),
+        media_type="application/pdf",
+        filename=getattr(document, "filename", "") or f"review_{review_id}.pdf",
+    )
+
+
 @router.post("/{review_id}/gold-compare")
 async def compare_review_with_gold(
     review_id: int,
@@ -18765,19 +19143,26 @@ async def read_review(
 @router.get("/{review_id}/issues", response_model=list[Issue])
 async def read_review_issues(
     review_id: int,
-    include_hold: bool = Query(False, description="是否包含待裁定（hold）问题"),
+    scope: str = Query(default="visible"),
+    include_hold: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: UserOut = Depends(get_current_active_user),
 ):
     review, doc = _require_review_access(db, review_id, current_user)
     issues = get_issues(db, review_id=review_id)
-    display_issues = _display_issues_for_review(issues)
-    if not include_hold:
-        display_issues = [
-            issue for issue in display_issues
-            if _issue_publish_state(issue) != "hold"
+    normalized_scope = str(scope or "visible").strip().lower()
+    if include_hold and normalized_scope == "visible":
+        normalized_scope = "triage"
+    if normalized_scope == "all":
+        selected = issues
+    elif normalized_scope == "triage":
+        selected = [
+            issue for issue in _filter_disabled_page_review_issues(issues)
+            if issue_visibility(issue) in {VISIBLE, HOLD}
         ]
-    return _normalize_review_issue_display(display_issues, getattr(doc, 'content', None))
+    else:
+        selected = _visible_issues_for_review(issues)
+    return _normalize_review_issue_display(selected, getattr(doc, 'content', None))
 
 
 @router.post("/{review_id}/issues/manual", response_model=Issue)
@@ -18888,7 +19273,7 @@ async def create_manual_review_issue(
     review.total_issues = total
     db.commit()
     db.refresh(created)
-    return created
+    return _with_issue_visibility(created)
 
 
 def _migrate_hold_publish_state(issue, status):
@@ -18917,7 +19302,7 @@ async def update_issue_status(
         db.commit()
         db.refresh(issue)
     _sync_false_positive_memory(db, issue)
-    return issue
+    return _with_issue_visibility(issue)
 
 
 @router.post("/{review_id}/judge")
@@ -18958,7 +19343,7 @@ async def export_review_html(
 ):
     """导出 HTML 报告 (包含所有问题及人工判定状态)"""
     review, doc = _require_review_access(db, review_id, current_user)
-    issues = _normalize_review_issue_display(_visible_issues_for_review(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
+    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html = _generate_compare_review_html_content(review, doc)
     elif getattr(doc, 'file_type', '') == 'xlsx':
@@ -18976,7 +19361,7 @@ async def export_review_result(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _normalize_review_issue_display(_visible_issues_for_review(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
+    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
     if document.file_type == "docx":
         export_path, export_name, media_type = _export_review_docx(review, document, issues)
     elif document.file_type == "xlsx":
@@ -18995,7 +19380,7 @@ async def generate_report(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_issues_for_review(get_issues(db, review_id=review_id))
+    issues = _issues_for_report(get_issues(db, review_id=review_id))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html_content = _generate_compare_review_html_content(review, document)
     elif getattr(document, 'file_type', '') == 'xlsx':
@@ -19023,7 +19408,7 @@ async def get_aggregated_report(
     """
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _visible_issues_for_review(get_issues(db, review_id=review_id))
+    issues = _issues_for_report(get_issues(db, review_id=review_id))
     issue_dicts = [_report_issue_to_dict(i) for i in issues]
     summary_raw = _load_review_summary(review.summary)
 
