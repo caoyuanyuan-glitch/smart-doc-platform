@@ -2103,6 +2103,10 @@ watch(filteredDialogIssues, (list) => {
   }
 })
 
+watch(issueViewTab, () => {
+  issuePage.value = 1
+})
+
 watch(historyReviews, (list) => {
   const maxPage = Math.max(1, Math.ceil(list.length / taskPageSize.value) || 1)
   if (taskPage.value > maxPage) {
@@ -3271,7 +3275,9 @@ th{background:#f8f9fa;font-weight:bold}
     html += `</div><h2>问题详情</h2><table><thead><tr>
 <th>级别</th><th>分类</th><th>章节</th><th>原文</th><th>上下文</th><th>修改建议</th><th>审核依据</th></tr></thead><tbody>`
 
-    filterTaskIssues(taskId).forEach(issue => {
+    filterTaskIssues(taskId)
+      .filter(issue => String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold')
+      .forEach(issue => {
       html += `<tr class="issue-row"><td>${getSeverityLabel(issue.severity)}</td>
 <td>${issue.category || '-'}</td><td>${issue.chapter || '-'}</td>
 <td>${issue.original_text || '-'}</td>
@@ -3734,6 +3740,7 @@ async function openIssueDialog(row) {
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
+  issueViewTab.value = 'visible'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false
@@ -3774,6 +3781,7 @@ async function openIssueDialogByDoc(documentId) {
   issueFilter.status = ''
   issueFilter.severity = ''
   issueFilter.source = ''
+  issueViewTab.value = 'visible'
   selectedIssueIds.value = []
   issuePage.value = 1
   showAuditTraces.value = false

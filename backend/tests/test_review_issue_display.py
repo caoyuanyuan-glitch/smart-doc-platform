@@ -197,7 +197,8 @@ class ReviewReportFalsePositiveTestCase(unittest.TestCase):
             content = (
                 "REALMARKERTOKEN appears in the body. "
                 + filler
-                + " FALSEMARKERTOKEN is judged as a false positive."
+                + " FALSEMARKERTOKEN is judged as a false positive. "
+                + "HOLDMARKERTOKEN is waiting for a ruling."
             )
             document = Document(
                 filename="report-demo.pdf",
@@ -225,6 +226,7 @@ class ReviewReportFalsePositiveTestCase(unittest.TestCase):
             for severity, rule, original, status in (
                 ("general", "TERM-001", "REALMARKERTOKEN", "pending"),
                 ("general", "TERM-001", "FALSEMARKERTOKEN", "false_positive"),
+                ("general", "TERM-001", "HOLDMARKERTOKEN", "pending"),
             ):
                 start = content.find(original)
                 db.add(Issue(
@@ -241,6 +243,8 @@ class ReviewReportFalsePositiveTestCase(unittest.TestCase):
                     confidence=90,
                     source="rule",
                     status=status,
+                    publish_state="hold" if original == "HOLDMARKERTOKEN" else "confirmed",
+                    hold_reason="ruled_fp:soft_filter" if original == "HOLDMARKERTOKEN" else None,
                     position=f'{{"start": {start}, "end": {start + len(original)}}}',
                 ))
             db.commit()
@@ -264,6 +268,19 @@ class ReviewReportFalsePositiveTestCase(unittest.TestCase):
         all_originals = {issue["original_text"]: issue["visibility"] for issue in all_issues.json()}
         assert all_originals["REALMARKERTOKEN"] == "visible"
         assert all_originals["FALSEMARKERTOKEN"] == "hidden"
+        assert all_originals["HOLDMARKERTOKEN"] == "hold"
+
+    def test_issue_list_can_include_hold_for_judgment(self):
+        response = self.client.get(
+            f"/api/review/{self.review_id}/issues?include_hold=1",
+            headers=self.headers,
+        )
+
+        assert response.status_code == 200
+        originals = {issue["original_text"] for issue in response.json()}
+        assert "HOLDMARKERTOKEN" in originals
+        assert "REALMARKERTOKEN" in originals
+        assert "FALSEMARKERTOKEN" not in originals
 
     def test_reports_and_exports_exclude_judged_false_positives(self):
         for path in ("report", "export-html"):

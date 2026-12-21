@@ -37,6 +37,22 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         else:
             os.environ["REVIEW_RULED_FP_STRICT"] = self._old_strict
 
+    def test_strict_rules_enabled_by_default(self):
+        import os
+        old_value = os.environ.pop("REVIEW_RULED_FP_STRICT", None)
+        try:
+            issue = {
+                "source": "ai",
+                "original_text": "µL",
+                "suggestion": "μL",
+                "description": "单位写法不统一",
+            }
+            self.assertTrue(should_force_drop_ruled_fp(issue))
+            self.assertTrue(should_drop_ruled_fp(issue))
+        finally:
+            if old_value is not None:
+                os.environ["REVIEW_RULED_FP_STRICT"] = old_value
+
     @unittest.skipUnless(HAS_FIXTURES, "需要本地 POSEQ/MGIDL 实测 issues.json 样例")
     def test_real_reported_warning_templates_dropped(self):
         """MGIDL 中文 4 条警示模板句：实测误报。"""
