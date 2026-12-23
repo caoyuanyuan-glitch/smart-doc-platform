@@ -102,3 +102,49 @@ def test_normalize_display_adds_backend_visibility_to_dict_and_orm_like_items():
     assert normalized[0]["publish_state"] == "confirmed"
     assert normalized[1].visibility == HOLD
     assert normalized[1].publish_state == "hold"
+
+
+def test_ai_default_hold_switch_defaults_off(monkeypatch):
+    monkeypatch.delenv("REVIEW_AI_DEFAULT_HOLD", raising=False)
+    issue = _issue(
+        source="ai",
+        rule="AI-GENERAL-001",
+        publish_state="confirmed",
+    )
+
+    issues = review_api._hold_ai_suggestions_by_default([issue])
+
+    assert issues[0].publish_state == "confirmed"
+    assert issue_visibility(issues[0]) == VISIBLE
+
+
+def test_ai_default_hold_switch_holds_and_logs_rule_distribution(monkeypatch, capsys):
+    monkeypatch.setenv("REVIEW_AI_DEFAULT_HOLD", "1")
+    first = _issue(
+        source="ai",
+        rule="AI-GENERAL-001",
+        publish_state="confirmed",
+    )
+    second = _issue(
+        source="ai",
+        rule="AI-GENERAL-002",
+        publish_state="confirmed",
+    )
+    deterministic = _issue(
+        source="rule",
+        rule="DOC-GRAMMAR-002",
+        publish_state="confirmed",
+    )
+
+    issues = review_api._hold_ai_suggestions_by_default(
+        [first, second, deterministic]
+    )
+
+    assert issues[0].publish_state == "hold"
+    assert issues[0].hold_reason == "ai:default_hold"
+    assert issues[1].publish_state == "hold"
+    assert issues[2].publish_state == "confirmed"
+    output = capsys.readouterr().out
+    assert "AI建议默认转HOLD: 2 个" in output
+    assert "AI-GENERAL-001=1" in output
+    assert "AI-GENERAL-002=1" in output

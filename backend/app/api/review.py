@@ -603,9 +603,16 @@ def _mark_issue_suppressed(issue, reason=""):
     return issue
 
 
+def _review_ai_default_hold_enabled():
+    return _review_env_bool('REVIEW_AI_DEFAULT_HOLD', False)
+
+
 def _hold_ai_suggestions_by_default(issues):
-    """B2：AI 建议默认 HOLD，确定性高价值项与版式视觉通道独立保留。"""
+    """AI 建议默认 HOLD，确定性高价值项与版式视觉通道独立保留。"""
+    if not _review_ai_default_hold_enabled():
+        return issues
     held = 0
+    held_rules = {}
     for issue in issues or []:
         if str(_issue_value(issue, "source", "") or "").lower() != "ai":
             continue
@@ -619,8 +626,13 @@ def _hold_ai_suggestions_by_default(issues):
             continue
         _mark_issue_hold(issue, "ai:default_hold")
         held += 1
+        rule = str(_issue_value(issue, "rule", "") or "unknown")
+        held_rules[rule] = held_rules.get(rule, 0) + 1
     if held:
-        print(f"[审核] AI建议默认转HOLD: {held} 个")
+        distribution = ', '.join(
+            f"{rule}={count}" for rule, count in sorted(held_rules.items())
+        )
+        print(f"[审核] AI建议默认转HOLD: {held} 个 ({distribution})")
     return issues
 
 
