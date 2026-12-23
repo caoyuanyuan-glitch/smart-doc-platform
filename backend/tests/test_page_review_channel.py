@@ -284,7 +284,7 @@ def _patch_page_review_chat(monkeypatch, payloads):
     monkeypatch.setattr(review_api_module.ai_client, "chat_with_provider", fake_chat_with_provider)
 
 
-def test_page_review_quota_marks_suppressed_and_keeps_pool(monkeypatch):
+def test_page_review_quota_marks_hold_and_keeps_pool(monkeypatch):
     monkeypatch.setenv("REVIEW_PAGE_REVIEW_ENABLED", "1")
     monkeypatch.setenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "3")
     monkeypatch.delenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", raising=False)
@@ -310,11 +310,13 @@ def test_page_review_quota_marks_suppressed_and_keeps_pool(monkeypatch):
     # 评测池不能截断：结果仍是全部去重后的 issue
     assert len(result) == 6
     assert stats["issues_total"] == 6
-    visible = [i for i in result if i.get("publish_state") != "suppressed"]
-    suppressed = [i for i in result if i.get("publish_state") == "suppressed"]
+    visible = [i for i in result if i.get("publish_state") != "hold"]
+    held = [i for i in result if i.get("publish_state") == "hold"]
     assert len(visible) == 3
-    assert len(suppressed) == 3
-    assert all(i.get("hold_reason") == "page_quota" for i in suppressed)
+    assert len(held) == 3
+    assert all(i.get("hold_reason") == "page_quota" for i in held)
+    assert stats["held_by_quota"] == 3
+    assert stats["suppressed_by_quota"] == 0
     # 每页最多 2 条
     per_page_visible = {}
     for item in visible:

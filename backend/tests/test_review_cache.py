@@ -2675,7 +2675,7 @@ def test_category_ratio_rows_counts_confirmed_and_hold():
     assert by_category['标点符号']['hold'] == 1
     assert by_category['标点符号']['percent'] == 66.7
     html = review_api._build_category_ratio_html(rows, len(issues))
-    assert '问题分类比例（含 HOLD）' in html
+    assert '问题分类比例（含待裁定）' in html
     assert '标点符号' in html
 
 

@@ -571,6 +571,9 @@ def _mark_issue_hold(issue, reason=""):
     这是“看见但不确定”的一等容器：问题仍保留原文、描述和建议，供人工裁定；
     报告层据此单独成表，不混入已确认问题。
     """
+    # 致命级必须是明确的已确认阻断项，不能落入待裁定区。
+    if str(_issue_value(issue, "severity", "") or "").strip().lower() == "fatal":
+        return issue
     reason = str(reason or "needs_human_review").strip() or "needs_human_review"
     _set_issue_value(issue, "publish_state", "hold")
     _set_issue_value(issue, "hold_reason", reason)
@@ -668,6 +671,8 @@ def _issue_page_number(issue, position_meta=None):
 
 
 def _review_issue_publish_state(issue):
+    if str(_issue_value(issue, "severity", "") or "").strip().lower() == "fatal":
+        return "confirmed"
     state = str(_issue_value(issue, "publish_state", "") or "").strip().lower()
     if state == "suppressed":
         return "suppressed"
@@ -4214,6 +4219,8 @@ def _with_issue_visibility(issue, *, page_review_enabled=None):
             )
         }
     meta = _decode_issue_position(payload.get('position', ''))
+    if str(payload.get('severity') or '').strip().lower() == 'fatal':
+        payload['publish_state'] = 'confirmed'
     if not str(payload.get('publish_state') or '').strip():
         payload['publish_state'] = (
             meta.get('publish_state')
@@ -7744,6 +7751,8 @@ def _report_issue_to_dict(issue):
     payload['needs_human_review'] = bool(
         _issue_value(issue, 'needs_human_review', False) or meta.get('needs_human_review')
     )
+    if str(payload.get('severity') or '').strip().lower() == 'fatal':
+        payload['publish_state'] = 'confirmed'
     payload['visibility'] = issue_visibility(payload)
     return payload
 
@@ -8048,6 +8057,11 @@ def _aggregate_report_issues(issues, content, section_index=None):
     buckets = {}
     passthrough = []
     for issue in sorted(issues, key=_issue_sort_key):
+        # 抑制项只参与三态核对；待裁定项需逐条保留真实原因，
+        # 两者都不参与同问题聚合，避免三态条数与明细失真。
+        if _issue_value(issue, 'visibility', '') in {HIDDEN, HOLD}:
+            passthrough.append(issue)
+            continue
         key = _report_aggregate_key(issue)
         if not key:
             passthrough.append(issue)
@@ -8162,7 +8176,7 @@ def _prepare_report_issues(issues, content, section_index=None):
     for issue in issues:
         item = _report_issue_to_dict(issue)
         visibility = item.get('visibility')
-        if visibility == HIDDEN:
+        if visibility == HIDDEN and str(item.get('rule') or '').upper() == 'AI-PAGE-REVIEW':
             continue
         is_hold = visibility == HOLD
         item['severity'] = _report_severity(item)
@@ -8175,7 +8189,8 @@ def _prepare_report_issues(issues, content, section_index=None):
         # 拼写错误/粘连类问题原文本身就是错的、自然定位不到，必须保留在
         # 确认清单——这是问题本身，不是误报。
         if (
-            not is_hold
+            visibility == VISIBLE
+            and not is_hold
             and str(item.get('location_status') or '').lower() != 'unlocated'
             and not _is_spelling_like_original(item)
             and _is_subjective_style_issue(item)
@@ -8250,6 +8265,7 @@ _HOLD_REASON_LABELS = {
     'style:low_value': '低价值风格提示，待人工确认',
     'quality:punctuation': '标点类低价值提示，待人工确认',
     'style:subjective_rewrite': '风格改写建议，未计入确认问题',
+    'page_quota': '超出每页可见配额，未展开，待人工裁定',
 }
 
 
@@ -8269,7 +8285,7 @@ def _hold_reason_label(issue):
         ('pipeline:', '流水线已拦截，保留留痕供复核'),
         ('ai:', 'AI 建议默认待人工裁定'),
         ('quality:', '低价值提示，待人工确认'),
-        ('page_quota', '超出每页可见配额，机器已抑制'),
+        ('page_quota', '超出每页可见配额，未展开，待人工裁定'),
     ):
         if raw.startswith(prefix):
             return label
@@ -8320,47 +8336,38 @@ def _build_pdf_parse_quality_issue(item):
     }
 
 
-# 报告维度单一数据源：_issue_dimension 的返回值必须都在这里，避免各处列表漏改。
+# 报告维度单一数据源：键是报告展示名，判据只按 rule_id 白名单映射；
+# 未命中的规则统一归“其他”，不按 category 文本猜测，避免语法类被误归安全合规。
+_REPORT_DIMENSION_SPECS = (
+    ('内容准确性', '#0ea5e9', ('DET-SPACE', 'DOC-CATNO')),
+    ('术语一致性', '#8b5cf6', ('TERM', 'ENG-CN', 'LEARN-PATCH')),
+    ('语言质量', '#22c55e', ('SPELL', 'GRAMMAR', 'PUNCT', 'STYLE', 'DOC-GRAMMAR', 'DOC-BRACKET')),
+    ('格式规范', '#64748b', ('UNIT', 'HR', 'DOC-SPACE', 'DOC-FMT')),
+    ('完整性', '#f59e0b', ('CHECKLIST',)),
+    ('可用性', '#14b8a6', ()),
+    ('安全合规', '#ef4444', ('SAFE', 'DANGER', 'WARNING', 'CAUTION')),
+    ('逻辑完整性', '#3b82f6', ('LOGIC', 'DOC-DUP')),
+    ('交叉引用', '#ec4899', ('REF',)),
+    ('其他', '#94a3b8', ()),
+)
 _REPORT_DIMENSIONS = [
-    '内容准确性', '术语一致性', '语言质量', '格式规范',
-    '完整性', '可用性', '安全合规', '逻辑完整性', '交叉引用',
+    name for name, _, _ in _REPORT_DIMENSION_SPECS
 ]
-# 各维度占比条配色，便于一眼区分（与 _REPORT_DIMENSIONS 一一对应）
-_DIMENSION_COLORS = {
-    '内容准确性': '#0ea5e9', '术语一致性': '#8b5cf6', '语言质量': '#22c55e',
-    '格式规范': '#64748b', '完整性': '#f59e0b', '可用性': '#14b8a6',
-    '安全合规': '#ef4444', '逻辑完整性': '#3b82f6', '交叉引用': '#ec4899',
-}
+_DIMENSION_COLORS = {name: color for name, color, _ in _REPORT_DIMENSION_SPECS}
+# 顺序有意义：更具体的 DOC-GRAMMAR / DOC-BRACKET 放在 GRAMMAR 等短前缀前。
+_RULE_DIMENSION_PREFIXES = tuple(
+    (prefix, name)
+    for name, _, prefixes in _REPORT_DIMENSION_SPECS
+    for prefix in prefixes
+)
 
 
 def _issue_dimension(issue):
     rule = str(_issue_value(issue, 'rule', '') or '').upper()
-    category = str(_issue_value(issue, 'category', '') or '')
-    text = f'{rule} {category}'
-    # 内容准确性：技术参数、配置、功能描述与事实是否一致
-    # （内存/OS 版本、机械臂构型、参数冲突、货号）。只认精确类别词，
-    # 不把"单位空格"这类格式问题吸进来。
-    if any(token in text for token in ['数值与单位写法', '数字与单位格式', '货号写法',
-                                       '参数冲突', '配置不符', '功能描述', '事实不一致']):
-        return '内容准确性'
-    if any(token in text for token in ['SPELL', 'GRAMMAR', 'PUNCT', '时态', '标点', '语法', '拼写', '风格']):
-        return '语言质量'
-    if any(token in text for token in ['TERM', '术语', '英文文档中文混入', 'ENG-CN']):
-        return '术语一致性'
-    if any(token in text for token in ['LOGIC', '结构', '长句', '步骤连续性', '逻辑完整性', '重复内容']):
-        return '逻辑完整性'
-    if any(token in text for token in ['SAFE', 'WARNING', 'CAUTION', 'DANGER', '安全', '合规']):
-        return '安全合规'
-    if any(token in text for token in ['REF', '引用', '交叉']):
-        return '交叉引用'
-    # 完整性 / 可用性：从原先"格式规范"兜底桶里拆出，避免 45% 全归一类。
-    if any(token in text for token in ['信息不完整', '信息完整性', '信息缺失', '缺项', '完整性']):
-        return '完整性'
-    if any(token in text for token in ['操作步骤', '步骤', '可执行性', '可用性']):
-        return '可用性'
-    if any(token in text for token in ['表述不准确', '句子成分', '可读性']):
-        return '语言质量'
-    return '格式规范'
+    for prefix, dimension in _RULE_DIMENSION_PREFIXES:
+        if rule.startswith(prefix):
+            return dimension
+    return '其他'
 
 
 def _build_dimension_summary(issues):
@@ -9727,7 +9734,7 @@ def _build_category_ratio_html(rows, total):
             '</tr>'
         )
     return (
-        '<h3>问题分类比例（含 HOLD）</h3>'
+        '<h3>问题分类比例（含待裁定）</h3>'
         '<table id="category-ratio-table">'
         '<thead><tr><th>问题分类</th><th>检出数</th><th>占比</th><th>已确认</th><th>HOLD</th></tr></thead>'
         '<tbody>' + ''.join(body) + '</tbody></table>'
@@ -9751,18 +9758,31 @@ def _build_problem_summary_rows(issues):
 
 
 def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, verdict):
-    """第一节总体数据：问题总数 / 分级占比% / 维度占比降序 / 待裁定 / 放行结论。
+    """第一节总体数据：问题总数 / 分级占比% / 三态核对 / 未展开 / 放行结论。
 
-    统计口径与模板一致：分母为已确认问题（report_issues），HOLD 单列不计入。
+    统计口径：分级占比分母为已确认问题（report_issues），HOLD 单列。
+    `可见 + 待裁定 + 抑制 = 总数` 必须可核对；suppressed_total 用来传入
+    报告入口过滤前的抑制数，避免把“看不到”的条目从核对项里漏掉。
     """
-    total = len(report_issues)
+    visible_total = len(report_issues)
+    hold_total = len(hold_issues or [])
+    all_total = len(all_report_issues or [])
+    suppressed_total = sum(
+        1 for issue in (all_report_issues or [])
+        if str(issue.get('visibility') or '').lower() == 'hidden'
+        or str(issue.get('publish_state') or '').lower() == 'suppressed'
+    )
+    quota_held = sum(
+        1 for issue in (hold_issues or [])
+        if str(_issue_value(issue, 'hold_reason', '') or '') == 'page_quota'
+    )
     # 与 _format_issue_severity / 汇总表保持一致：致命/严重/一般/建议
     labels = [('fatal', '致命'), ('serious', '严重'), ('general', '一般'), ('suggestion', '建议')]
-    if total:
+    if visible_total:
         sev_parts = []
         for key, label in labels:
             n = sum(1 for i in report_issues if _issue_value(i, 'severity', '') == key)
-            sev_parts.append(f'{label} {n}（{100.0 * n / total:.1f}%）')
+            sev_parts.append(f'{label} {n}（{100.0 * n / visible_total:.1f}%）')
         sev_text = ' / '.join(sev_parts)
     else:
         sev_text = '致命 0（0%）/ 严重 0（0%）/ 一般 0（0%）/ 建议 0（0%）'
@@ -9774,12 +9794,16 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
     return (
         '<table class="framework-table">'
         '<thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>'
-        f'<tr><td>问题总数</td><td>{total} 条</td></tr>'
+        f'<tr><td>问题总数</td><td>{visible_total} 条</td></tr>'
         f'<tr><td>分级占比</td><td>{sev_text}</td></tr>'
+        f'<tr><td>三态核对</td><td>可见 {visible_total} + 待裁定 {hold_total} + 抑制 {suppressed_total} = {all_total}</td></tr>'
+        f'<tr><td>未展开</td><td>{quota_held} 条（配额溢出转 HOLD）</td></tr>'
         f'<tr><td>放行结论</td><td><span class="{verdict_class}">{html_lib.escape(str(verdict))}</span></td></tr>'
         '</tbody></table>'
         '<div class="summary-table-note">分级占比分母为已确认问题，维度分布见第四节汇总表。'
-        '待裁定疑点（HOLD）不计入问题总数与分级占比，仅在报告底部以注记提示条数，可在审核详情页逐项复核。</div>'
+        f'三态核对：可见 {visible_total} + 待裁定 {hold_total} + 抑制 {suppressed_total} = {all_total}；'
+        '待裁定疑点（HOLD）不计入已确认问题数与分级占比，'
+        '可在审核详情页逐项复核。</div>'
     )
 
 
@@ -9856,9 +9880,15 @@ def _hold_note_html(hold_issues):
     total = len(hold_issues or [])
     if not total:
         return ''
+    quota = sum(
+        1 for issue in hold_issues or []
+        if str(_issue_value(issue, 'hold_reason', '') or '') == 'page_quota'
+    )
+    unexpanded = f"未展开 {quota} 条" + ("（" + "含每页配额溢出，可展开人工复核" + "）" if quota else "")
+    quota_text = f"其中{unexpanded}；" if quota else ""
     return (
         f'<div class="summary-table-note" style="margin-bottom:14px">'
-        f'另有 {total} 条问题处于待确认（HOLD）状态，'
+        f'另有 {total} 条问题处于待裁定（HOLD）状态，{quota_text}'
         f'不计入下方详细列表；可在平台待确认清单中人工复核。</div>'
     )
 
@@ -10443,7 +10473,12 @@ def _generate_review_html_content(review, doc, issues):
         </div>
         <div class="section">
         <h2>一、审核维度与问题分布</h2>
-        {_build_overview_stats_html(report_issues, all_report_issues, hold_issues, verdict)}
+        {_build_overview_stats_html(
+            report_issues + style_issues + unlocated_issues,
+            all_report_issues,
+            hold_issues,
+            verdict,
+        )}
         </div>
         <div class="section">
         <h2>二、审核口径</h2>
@@ -10515,19 +10550,21 @@ def _generate_review_html_content(review, doc, issues):
             for issue in entries:
                 display_no = issue_index_map[id(issue)]
                 issue_status = _issue_value(issue, 'status', '') or 'pending'
+                is_fatal = str(_issue_value(issue, 'severity', 'general') or '').lower() == 'fatal'
+                display_status = 'confirmed' if is_fatal else issue_status
                 sev_class = f"badge-severity-{_issue_value(issue, 'severity', 'general')}"
                 status_class = {
                     'confirmed': 'badge-confirmed',
                     'false_positive': 'badge-false',
                     'ignored': 'badge-ignored',
                     'pending': 'badge-pending',
-                }.get(issue_status, 'badge-pending')
+                }.get(display_status, 'badge-pending')
                 status_text = {
                     'confirmed': '已确认',
                     'false_positive': '误报',
                     'ignored': '已忽略',
                     'pending': '待确认',
-                }.get(issue_status, '待确认')
+                }.get(display_status, '待确认')
                 example_html = _build_inline_example_html(issue)
                 manual_badge = ''
                 if _issue_value(issue, 'needs_human_review', False):
@@ -16380,14 +16417,14 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
         stats=stats,
     )
     # 双轨：评分池保留全量 issue（宽松 recall 需要），用户可见清单按
-    # confidence 降序、每页最多 2 条、单文档不超过 visible_cap，其余标
-    # suppressed（不删除，评测池条数不变）。
+    # confidence 降序、每页最多 2 条、单文档不超过 visible_cap，其余转
+    # HOLD（不删除，评测池条数不变；报告显示“未展开 N 条”，人工可复核）。
     try:
         visible_cap = int(os.getenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "24") or 0)
     except ValueError:
         visible_cap = 24
     visible_cap = max(0, visible_cap)
-    suppressed = 0
+    held = 0
     if visible_cap > 0 and len(result) > visible_cap:
         def _confidence(item):
             try:
@@ -16408,11 +16445,12 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
         for index, issue in enumerate(result):
             if index in keep_indexes:
                 continue
-            _mark_issue_suppressed(issue, "page_quota")
-            suppressed += 1
+            _mark_issue_hold(issue, "page_quota")
+            held += 1
     stats["visible_cap"] = visible_cap
-    stats["suppressed_by_quota"] = suppressed
-    stats["held_by_quota"] = suppressed
+    # 配额溢出一律进 HOLD（不记 suppressed）；两项统计必须分开，不能赋同一值。
+    stats["held_by_quota"] = held
+    stats["suppressed_by_quota"] = 0
     stats["issues_total"] = len(result)
     return result
 
@@ -17937,7 +17975,7 @@ def _build_review_dashboard_payload(db, time_range='7d', start_date=None, end_da
             'percentage': _dashboard_pct(count, len(issues)),
         })
 
-    # 与审核报告一致的 9 维口径（单一数据源 _REPORT_DIMENSIONS），便于两处对照。
+    # 与审核报告统一的维度口径（单一数据源 _REPORT_DIMENSIONS），便于两处对照。
     dimension_counts = Counter(_issue_dimension(issue) for issue in issues)
     dimension_distribution = [
         {
@@ -19574,7 +19612,7 @@ async def export_review_html(
 ):
     """导出 HTML 报告 (包含所有问题及人工判定状态)"""
     review, doc = _require_review_access(db, review_id, current_user)
-    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(doc, 'content', None))
+    issues = _normalize_review_issue_display(get_issues(db, review_id=review_id), getattr(doc, 'content', None))
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html = _generate_compare_review_html_content(review, doc)
     elif getattr(doc, 'file_type', '') == 'xlsx':
@@ -19592,7 +19630,7 @@ async def export_review_result(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _normalize_review_issue_display(_issues_for_report(get_issues(db, review_id=review_id)), getattr(document, 'content', None))
+    issues = _normalize_review_issue_display(get_issues(db, review_id=review_id), getattr(document, 'content', None))
     if document.file_type == "docx":
         export_path, export_name, media_type = _export_review_docx(review, document, issues)
     elif document.file_type == "xlsx":
@@ -19611,7 +19649,7 @@ async def generate_report(
 ):
     review, document = _require_review_access(db, review_id, current_user)
 
-    issues = _issues_for_report(get_issues(db, review_id=review_id))
+    issues = get_issues(db, review_id=review_id)
     if str(getattr(review, 'mode', '') or '').startswith('compare:'):
         html_content = _generate_compare_review_html_content(review, document)
     elif getattr(document, 'file_type', '') == 'xlsx':
