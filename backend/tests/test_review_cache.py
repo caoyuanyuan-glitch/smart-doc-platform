@@ -4448,9 +4448,12 @@ def test_finalize_review_issues_filters_known_false_positives_by_default():
 
     originals = {issue['original_text'] for issue in filtered}
     space_issue = next(issue for issue in filtered if issue['original_text'] == '空格')
+    placeholder_issue = next(issue for issue in filtered if issue['original_text'] == 'XXXXXXXXXXX')
     assert space_issue.get('possible_false_positive') is True
     assert '物质的名' not in originals
-    assert 'XXXXXXXXXXX' not in originals
+    assert 'XXXXXXXXXXX' in originals
+    assert placeholder_issue.get('possible_false_positive') is True
+    assert placeholder_issue.get('publish_state') == 'hold'
     assert diagnostics['after_known_false_positive_ai'] == 1
 
 
@@ -4500,7 +4503,11 @@ def test_prepare_report_issues_filters_generic_punctuation_noise_before_aggregat
 
     prepared = review_api._prepare_report_issues(issues, 'Overview。 Scope，')
 
-    assert prepared == []
+    originals = [review_api._issue_value(item, 'original_text', '') for item in prepared]
+    assert '。' in originals
+    assert '，' in originals
+    assert all(item.get('visibility') != 'hidden' for item in prepared)
+    assert all(item.get('publish_state') in (None, '', 'confirmed') for item in prepared)
 
 
 def test_normalize_review_issue_display_falls_back_to_description_when_suggestion_missing():
@@ -4553,7 +4560,10 @@ def test_rulebook_false_positive_drops_official_global_site():
     }
 
     filtered, _diagnostics = review_api._finalize_review_issues([issue], "Visit https://global-mgitech.com/", set())
-    assert filtered == []
+    assert len(filtered) == 1
+    assert filtered[0]['original_text'] == "https://global-mgitech.com/"
+    assert filtered[0].get('possible_false_positive') is True
+    assert filtered[0].get('publish_state') == 'hold'
 
 
 def test_rulebook_false_positive_drops_english_email_only_contact():

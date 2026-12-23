@@ -561,6 +561,7 @@ def _mark_possible_false_positive(issue, reason=""):
     end = int(position.get("end") or 0)
     meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
     _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
+    _mark_issue_hold(issue, f"fp:{reason}" if reason else "fp:possible")
     return issue
 
 
@@ -585,6 +586,56 @@ def _mark_issue_hold(issue, reason=""):
     return issue
 
 
+def _mark_issue_suppressed(issue, reason=""):
+    """把机器判定低价值的 issue 标成 suppressed，保留留痕供 scope=all 与评测。"""
+    reason = str(reason or "suppressed").strip() or "suppressed"
+    _set_issue_value(issue, "publish_state", "suppressed")
+    _set_issue_value(issue, "hold_reason", reason)
+    _set_issue_value(issue, "suppressed_reason", reason)
+    _set_issue_value(issue, "needs_human_review", False)
+    position = _decode_issue_position(_issue_value(issue, "position", ""))
+    position["publish_state"] = "suppressed"
+    position["hold_reason"] = reason
+    start = int(position.get("start") or 0)
+    end = int(position.get("end") or 0)
+    meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
+    _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
+    return issue
+
+
+def _hold_ai_suggestions_by_default(issues):
+    """B2：AI 建议默认 HOLD，确定性高价值项与版式视觉通道独立保留。"""
+    held = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, "source", "") or "").lower() != "ai":
+            continue
+        if _is_deterministic_review_rule(issue):
+            continue
+        if _is_high_value_ai_review_issue(issue):
+            continue
+        if _issue_requires_visual_evidence(issue, "pdf"):
+            continue
+        if _review_issue_publish_state(issue) not in {"confirmed", "hold"}:
+            continue
+        _mark_issue_hold(issue, "ai:default_hold")
+        held += 1
+    if held:
+        print(f"[审核] AI建议默认转HOLD: {held} 个")
+    return issues
+
+
+def _mark_unverifiable_visual_hold(issue, reason=""):
+    """视觉 provider 不可用时保留条目并转 HOLD，不静默删除。"""
+    visual = _issue_value(issue, "visual_verification", {}) or ""
+    if isinstance(visual, dict):
+        visual = json.dumps(visual, ensure_ascii=False)
+    if _should_drop_unverified_visual_hold(issue) or "provider_unavailable" in str(visual):
+        _mark_issue_hold(issue, "visual:provider_unavailable")
+    elif reason:
+        _mark_issue_hold(issue, f"visual:{reason}")
+    return issue
+
+
 def _issue_page_number(issue, position_meta=None):
     for key in ("page_number", "page", "page_no"):
         value = _issue_value(issue, key, None)
@@ -606,11 +657,65 @@ def _issue_page_number(issue, position_meta=None):
 
 def _review_issue_publish_state(issue):
     state = str(_issue_value(issue, "publish_state", "") or "").strip().lower()
+    if state == "suppressed":
+        return "suppressed"
+    if state == "hold":
+        return "hold"
     if state:
         return state
-    if bool(_issue_value(issue, "needs_human_review", False)):
+    position = _decode_issue_position(_issue_value(issue, "position", ""))
+    meta_state = str(position.get("publish_state") or "").strip().lower()
+    if meta_state == "suppressed":
+        return "suppressed"
+    if meta_state == "hold":
+        return "hold"
+    if meta_state:
+        return meta_state
+    if (
+        bool(_issue_value(issue, "needs_human_review", False))
+        or bool(_issue_value(issue, "possible_false_positive", False))
+        or bool(position.get("possible_false_positive"))
+    ):
+        return "hold"
+    if bool(position.get("needs_human_review")):
         return "hold"
     return "confirmed"
+
+
+def _suppress_low_confidence_ai_issues(issues, *, file_type="pdf"):
+    """按置信度门控把低置信 AI 建议标为 suppressed，保留评测池全量。"""
+    enabled = str(os.getenv("REVIEW_SUPPRESS_LOW_CONFIDENCE", "0") or "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not enabled:
+        return issues
+    try:
+        threshold = int(os.getenv("REVIEW_SUPPRESS_CONFIDENCE_MAX", "75") or 75)
+    except (TypeError, ValueError):
+        threshold = 75
+    suppressed = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, "source", "") or "").lower() != "ai":
+            continue
+        if _review_issue_publish_state(issue) == "suppressed":
+            continue
+        if str(_issue_value(issue, "category", "") or "") not in {"表达与句式", "逻辑与结构"}:
+            continue
+        try:
+            confidence = int(_issue_value(issue, "confidence", 0) or 0)
+        except (TypeError, ValueError):
+            confidence = 0
+        if confidence >= threshold:
+            continue
+        if _issue_requires_visual_evidence(issue, file_type):
+            continue
+        if _is_high_value_ai_review_issue(issue):
+            continue
+        _mark_issue_suppressed(issue, "ai:low_confidence")
+        suppressed += 1
+    if suppressed:
+        print(f"[审核] 低置信AI建议转suppressed: {suppressed} 个")
+    return issues
 
 
 def _should_drop_unverified_visual_hold(issue):
@@ -1285,6 +1390,8 @@ def _empty_judgment_stats():
         "false_positive": 0,
         "pending": 0,
         "manual": 0,
+        "visible": 0,
+        "hold": 0,
     }
 
 
@@ -1350,8 +1457,13 @@ def _judgment_stats_map(db: Session, review_ids):
             "hold_reason": hold_reason,
         }
         payload = _with_issue_visibility(payload)
-        if issue_visibility(payload) != VISIBLE:
+        visibility = issue_visibility(payload)
+        if visibility == HIDDEN:
             continue
+        if visibility == HOLD:
+            bucket["hold"] += 1
+            continue
+        bucket["visible"] += 1
         status_value = str(status or "pending").strip().lower() or "pending"
         if str(publish_state or "confirmed").strip().lower() == "hold":
             continue
@@ -3252,11 +3364,12 @@ def _filter_review_false_positives(issues):
 
 def _filter_known_review_false_positives(issues):
     filtered = []
+    held = 0
     dropped = 0
     for issue in issues:
         if _is_noop_chinese_baseline_issue(issue):
-            dropped += 1
-            continue
+            _mark_issue_hold(issue, "style:baseline_noop")
+            held += 1
         if (
             _is_forbidden_space_term_false_positive(issue)
             or _is_rohs_table_title_fragment_false_positive(issue)
@@ -3265,8 +3378,8 @@ def _filter_known_review_false_positives(issues):
             _mark_possible_false_positive(issue, "known_false_positive")
             dropped += 1
         filtered.append(issue)
-    if dropped:
-        print(f'[审核] 已知误报过滤: 删除空操作 {dropped} 个, 其余改为标记后剩余 {len(filtered)} 个')
+    if dropped or held:
+        print(f'[审核] 已知误报过滤: 空操作转HOLD {held} 个, 标记疑似误报 {dropped} 个, 剩余 {len(filtered)} 个')
     return filtered
 
 
@@ -3279,6 +3392,53 @@ def _is_noop_chinese_baseline_issue(issue):
     if not original or not suggestion:
         return False
     return not validate_suggestion(original, suggestion)
+
+
+def _quote_relookup_issues(issues, content):
+    """落库前复核原文片段能在正文找到；定位失败转 HOLD，不删除。"""
+    lookup_text = _normalize_for_lookup(content)
+    if not lookup_text:
+        return issues
+    held = 0
+    for issue in issues or []:
+        original = str(_issue_value(issue, "original_text", "") or "").strip()
+        if len(_normalize_for_lookup(original)) < 4:
+            continue
+        if _normalize_for_lookup(original) in lookup_text:
+            continue
+        _mark_issue_hold(issue, "evidence:quote_not_found")
+        held += 1
+    if held:
+        print(f"[审核] 原文片段回查失败转HOLD: {held} 个")
+    return issues
+
+
+def _style_baseline_held(issue):
+    category = str(_issue_value(issue, "category", "") or "")
+    rule = str(_issue_value(issue, "rule", "") or "").upper()
+    if not (
+        category in {"表达与句式", "风格", "语气", "英文微编辑", "英文规范"}
+        or "STYLE" in rule
+        or "GRAMMAR" in rule
+        or _is_subjective_style_issue(issue)
+    ):
+        return False
+    if _is_high_value_ai_review_issue(issue):
+        return False
+    return True
+
+
+def _hold_style_baseline_issues(issues):
+    held = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, "publish_state", "") or "") == "hold":
+            continue
+        if _style_baseline_held(issue):
+            _mark_issue_hold(issue, "style:baseline")
+            held += 1
+    if held:
+        print(f"[审核] 风格基线判定转HOLD: {held} 个")
+    return issues
 
 
 def _should_drop_low_value_review_issue(issue, rule_counts):
@@ -3416,11 +3576,11 @@ def _filter_low_value_review_issues(issues):
     rule_counts = defaultdict(int)
     for issue in issues:
         if _should_drop_low_value_review_issue(issue, rule_counts):
+            _mark_issue_hold(issue, "style:low_value")
             dropped += 1
-            continue
         filtered.append(issue)
     if dropped:
-        print(f'[审核] 低价值提示降噪: 过滤 {dropped} 个, 剩余 {len(filtered)} 个')
+        print(f'[审核] 低价值提示降噪: 转HOLD {dropped} 个, 剩余 {len(filtered)} 个')
     return filtered
 
 
@@ -3642,6 +3802,11 @@ def _filter_ai_evidence_keep_diagnostic(issues, content):
         if reason in _AI_EVIDENCE_HARD_REJECT_REASONS:
             dropped_by_reason[reason] = dropped_by_reason.get(reason, 0) + 1
             continue
+        if reason in {"original_text_not_found", "truncated_word_fragment"}:
+            _mark_issue_hold(issue, f"evidence:{reason}")
+            filtered.append(issue)
+            held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
+            continue
         # 其余全部转 HOLD：语义风险、视觉不确定、低价值改写、描述缺失等，
         # 不再由证据过滤器硬删。
         _mark_issue_hold(issue, f"evidence:{reason}")
@@ -3760,6 +3925,7 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     ai_filter_diagnostics["after_known_false_positive_ai"] = _count_ai_issues(issues)
     issues = _sanitize_issue_suggestions(issues)
     ai_filter_diagnostics["after_sanitize_ai"] = _count_ai_issues(issues)
+    issues = _hold_style_baseline_issues(issues)
 
     use_legacy_post_filters = _review_env_bool('REVIEW_USE_LEGACY_POST_FILTERS', False)
     ai_filter_diagnostics["legacy_post_filters_enabled"] = use_legacy_post_filters
@@ -3798,6 +3964,7 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     issues = pipeline_select_review_issues(issues)
     ai_filter_diagnostics["pipeline_drop_reasons"] = pipeline_drain_drop_reasons()
     issues = _restore_high_value_rule_issues(issues, pre_pipeline_issues + initial_issues)
+    issues = _quote_relookup_issues(issues, content)
     ai_filter_diagnostics["after_pipeline_ai"] = _count_ai_issues(issues)
     print(f"[审核] 统一审核流水线过滤: 过滤 {before_pipeline_count - len(issues)} 个, 剩余 {len(issues)} 个")
     before_collapse = len(issues)
@@ -3846,6 +4013,8 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     else:
         ai_filter_diagnostics["recall_floor_applied"] = False
 
+    issues = _hold_ai_suggestions_by_default(issues)
+    issues = _suppress_low_confidence_ai_issues(issues)
     return issues, ai_filter_diagnostics
 
 
@@ -4009,7 +4178,7 @@ def _review_issues_for_display(issues):
 def _issues_for_report(issues):
     """报告入口接收可见与待裁定项，隐藏项与禁用页级通道残留排除。"""
     return [
-        issue for issue in _filter_disabled_page_review_issues(issues)
+        issue for issue in issues
         if issue_visibility(issue) in {VISIBLE, HOLD}
     ]
 
@@ -4697,7 +4866,7 @@ def _hold_unverifiable_visual_issues(issues, reason, file_type):
         )
         issue['visual_verification'] = visual
         issue['status'] = 'blocked'
-        _mark_issue_hold(issue, f'visual:{reason}')
+        _mark_unverifiable_visual_hold(issue, reason)
         held += 1
     return held
 
@@ -6251,7 +6420,7 @@ def _compact_page_preview(text: str, limit: int = 220) -> str:
     return preview[:limit]
 
 
-def _extract_pdf_page_metadata(document, content: str) -> dict:
+def _extract_pdf_page_metadata(document, content: str, extracted: dict | None = None) -> dict:
     diagnostics = {
         "enabled": False,
         "source": "content",
@@ -6267,16 +6436,19 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
     diagnostics["source_path"] = str(source_path) if source_path else ""
     block_counts_by_page: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     layout_signals_by_page: dict[int, dict] = {}
+    extracted = extracted if isinstance(extracted, dict) else None
     if source_path and source_path.exists():
-        try:
-            extracted = extract_pdf(str(source_path))
+        if extracted is None:
+            try:
+                extracted = extract_pdf(str(source_path))
+            except Exception as exc:
+                diagnostics["error"] = str(exc)[:200]
+        if extracted is not None:
             for block in extracted.get("blocks", []) or []:
                 page_num = int(getattr(block, "page_num", 0) or 0) + 1
                 block_type = str(getattr(block, "block_type", "body") or "body")
                 block_counts_by_page[page_num][block_type] += 1
             diagnostics["source"] = "pdf_blocks"
-        except Exception as exc:
-            diagnostics["error"] = str(exc)[:200]
         try:
             from app.review_engine.pdf_layout_signals import collect_pdf_layout_signals
             layout_signals_by_page = collect_pdf_layout_signals(source_path)
@@ -6310,7 +6482,7 @@ def _extract_pdf_page_metadata(document, content: str) -> dict:
     diagnostics["page_count"] = len(page_records)
     diagnostics["pages"] = page_records
     try:
-        parse_diagnostics = diagnose_pdf_pages(source_path) if source_path else []
+        parse_diagnostics = diagnose_pdf_pages(source_path, extracted=extracted) if source_path else []
         by_page = {int(item.get("page_number") or 0): item for item in parse_diagnostics}
         for record in page_records:
             record["parse_diagnostic"] = by_page.get(int(record.get("page_number") or 0)) or {}
@@ -6908,10 +7080,7 @@ def _run_excel_review_audit(db: Session, document, max_length=30):
 
 
 def _select_export_issues(issues):
-    visible_issues = [
-        issue for issue in _visible_review_issues(_filter_disabled_page_review_issues(issues))
-        if not _should_drop_known_false_positive_issue(issue)
-    ]
+    visible_issues = _visible_issues_for_review(issues)
     selected = pipeline_select_review_issues(visible_issues, status_filter=True)
     if len(selected) != len(visible_issues):
         print(f"[审核] 导出统一流水线过滤: 过滤 {len(visible_issues) - len(selected)} 个, 剩余 {len(selected)} 个")
@@ -7977,7 +8146,6 @@ def _is_spelling_like_original(issue):
 
 
 def _prepare_report_issues(issues, content, section_index=None):
-    issues = pipeline_select_review_issues(_filter_disabled_page_review_issues(issues), status_filter=False)
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
@@ -7985,11 +8153,6 @@ def _prepare_report_issues(issues, content, section_index=None):
         if visibility == HIDDEN:
             continue
         is_hold = visibility == HOLD
-        if not is_hold:
-            if _should_drop_punctuation_issue(item):
-                continue
-            if _should_drop_known_false_positive_issue(item):
-                continue
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
         item['audit_basis'] = _report_audit_basis(item)
@@ -8006,8 +8169,6 @@ def _prepare_report_issues(issues, content, section_index=None):
             and _is_subjective_style_issue(item)
         ):
             item['style_hint'] = True
-        if not is_hold and _should_drop_low_value_ai_report_issue(item):
-            continue
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
             item['location_override'] = '1. Introduction（第2页）'
         item['_document_content'] = content
@@ -8056,15 +8217,26 @@ _HOLD_REASON_LABELS = {
     'evidence:aggressive_rewrite': '改写幅度较大，可能改变原意，需人工确认',
     'evidence:protected_meaning_changed': '建议改动涉及受保护语义，需人工裁定',
     'evidence:speculative_completion': '疑似补全推断，缺原文依据，待人工核实',
+    'evidence:original_text_not_found': '原文片段定位失败，待人工核对',
+    'evidence:truncated_word_fragment': '片段截断不完整，待人工核对',
+    'evidence:quote_not_found': '原文片段回查失败，待人工核对',
     'pipeline:deterministic_rule_dropped': '确定性规则已拦截，保留留痕供复核',
     'visual:provider_unavailable': '需看页面渲染才能判定，视觉通道未配置',
     'visual:unavailable': '视觉服务不可用，需人工复核',
     'visual:uncertain': '视觉复核不确定，需人工复核',
+    'ai:default_hold': 'AI 建议默认待人工裁定',
+    'ai:low_confidence': 'AI 低置信建议，待人工确认',
     'parse:poor': 'PDF 解析质量差，需人工复核',
     'parse:image_only': 'PDF 图片页需 OCR/视觉复核',
     'evidence:low': '证据不足，待人工复核',
     'fp:suppressed': '命中误报指纹，待人工确认',
+    'fp:possible': '疑似误报，待人工确认',
+    'fp:report_soft': '报告层软过滤命中，待人工确认',
     'ruled_fp:soft_filter': '命中已知误报特征，降权保留，待人工确认',
+    'style:baseline_noop': '风格基线判定为空操作，待人工确认',
+    'style:baseline': '风格基线建议，待人工确认',
+    'style:low_value': '低价值风格提示，待人工确认',
+    'quality:punctuation': '标点类低价值提示，待人工确认',
     'style:subjective_rewrite': '风格改写建议，未计入确认问题',
 }
 
@@ -8083,6 +8255,9 @@ def _hold_reason_label(issue):
         ('fp:', '命中误报指纹，待人工确认'),
         ('ruled_fp:', '命中已知误报特征，待人工确认'),
         ('pipeline:', '流水线已拦截，保留留痕供复核'),
+        ('ai:', 'AI 建议默认待人工裁定'),
+        ('quality:', '低价值提示，待人工确认'),
+        ('page_quota', '超出每页可见配额，机器已抑制'),
     ):
         if raw.startswith(prefix):
             return label
@@ -9669,14 +9844,9 @@ def _hold_note_html(hold_issues):
     total = len(hold_issues or [])
     if not total:
         return ''
-    quota = sum(
-        1 for issue in hold_issues
-        if str(_issue_value(issue, 'hold_reason', '') or '') == 'page_quota'
-    )
-    extra = f"，其中 {quota} 条因每页问题配额未展开" if quota else ""
     return (
         f'<div class="summary-table-note" style="margin-bottom:14px">'
-        f'另有 {total} 条问题处于待确认（HOLD）状态{extra}，'
+        f'另有 {total} 条问题处于待确认（HOLD）状态，'
         f'不计入下方详细列表；可在平台待确认清单中人工复核。</div>'
     )
 
@@ -16071,24 +16241,30 @@ def _page_review_enabled() -> bool:
 
 
 def _filter_disabled_page_review_issues(issues: list) -> list:
-    """逐页通道关闭时，在持久化前丢弃其残留问题。
+    """逐页通道关闭时，把残留问题标为 suppressed（状态位，不删除）。
 
     逐页泛评默认关闭；该守卫覆盖缓存、历史重放等绕过调用点门控的路径。
+    降噪必须可逆：不在此处按 rule 删除，读路径交给 visibility.py 判定；
+    这里只补齐持久化状态位，确保评测池条数不变。
     """
+    items = list(issues or [])
     if _page_review_enabled():
-        return list(issues or [])
-    return [
-        issue for issue in (issues or [])
-        if str(_issue_value(issue, "rule", "") or "").strip().upper() != "AI-PAGE-REVIEW"
-    ]
+        return items
+    for issue in items:
+        if str(_issue_value(issue, "rule", "") or "").strip().upper() != "AI-PAGE-REVIEW":
+            continue
+        if _review_issue_publish_state(issue) == "suppressed":
+            continue
+        _mark_issue_suppressed(issue, "channel_disabled")
+    return items
 
 
 def _visible_issues_for_review(issues: list) -> list:
-    return _visible_review_issues(_filter_disabled_page_review_issues(issues))
+    return _visible_review_issues(issues)
 
 
 def _display_issues_for_review(issues: list) -> list:
-    return _review_issues_for_display(_filter_disabled_page_review_issues(issues))
+    return _review_issues_for_display(issues)
 
 
 def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "", stats_out: dict | None = None) -> list:
@@ -16177,24 +16353,44 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
         workers=workers,
         on_error=_on_error,
         max_per_page=page_cap,
-        max_per_doc=doc_cap,
+        max_per_doc=0,
         dedupe_mode=os.getenv("REVIEW_PAGE_DEDUPE_MODE", "text"),
         stats=stats,
     )
-    # 双轨：评分池保留全量 issue（宽松 recall 需要），用户可见清单只放前 N 条，
-    # 其余转 HOLD。不等同于截断——评测器不看 publish_state，A 口径不受影响。
+    # 双轨：评分池保留全量 issue（宽松 recall 需要），用户可见清单按
+    # confidence 降序、每页最多 2 条、单文档不超过 visible_cap，其余标
+    # suppressed（不删除，评测池条数不变）。
     try:
-        visible_cap = int(os.getenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "120") or 0)
+        visible_cap = int(os.getenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "24") or 0)
     except ValueError:
-        visible_cap = 120
+        visible_cap = 24
     visible_cap = max(0, visible_cap)
-    held = 0
+    suppressed = 0
     if visible_cap > 0 and len(result) > visible_cap:
-        for issue in result[visible_cap:]:
-            _mark_issue_hold(issue, "page_quota")
-            held += 1
+        def _confidence(item):
+            try:
+                return int(_issue_value(item, "confidence", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        # 每页先取 confidence 最高的 2 条，再按全局 confidence 降序填满配额。
+        by_page = {}
+        for index, issue in enumerate(result):
+            by_page.setdefault(_issue_page_number(issue), []).append(index)
+        candidates = []
+        for indexes in by_page.values():
+            ranked = sorted(indexes, key=lambda i: (- _confidence(result[i]), i))
+            candidates.extend((- _confidence(result[i]), i) for i in ranked[:2])
+        candidates.sort()
+        keep_indexes = {index for _, index in candidates[:visible_cap]}
+        for index, issue in enumerate(result):
+            if index in keep_indexes:
+                continue
+            _mark_issue_suppressed(issue, "page_quota")
+            suppressed += 1
     stats["visible_cap"] = visible_cap
-    stats["held_by_quota"] = held
+    stats["suppressed_by_quota"] = suppressed
+    stats["held_by_quota"] = suppressed
     stats["issues_total"] = len(result)
     return result
 
@@ -16226,40 +16422,42 @@ def _filter_low_quality_ai_issues(issues: list) -> list:
         # 规则1: 单字符问题（去除空格和标点后）
         meaningful_chars = re.sub(r"[\s.,;:!?()\[\]{}\"'`~@#$%^&*+=|\\<>/，。；：！？…—～（）【】《》""'']", "", original)
         if len(meaningful_chars) <= 1:
+            _mark_issue_hold(issue, "quality:single_char")
             dropped_count += 1
+            filtered.append(issue)
             continue
         
         # 规则2: original == expected（空问题）
         if original and expected and original == expected:
+            _mark_issue_hold(issue, "quality:noop")
             dropped_count += 1
+            filtered.append(issue)
             continue
         
         # 规则3: 纯标点序列
         if re.match(r"^[\s.,;:!?()\[\]{}\"'`~@#$%^&*+=|\\<>/，。；：！？…—～（）【】《》""'']+$", original):
+            _mark_issue_hold(issue, "quality:punctuation_only")
             dropped_count += 1
+            filtered.append(issue)
             continue
         
         # 规则4: 标点类规则 + 短文本
         punctuation_keywords = ["标点", "punctuation", "punct", "punctuation"]
         if any(kw in rule or kw in category or kw in issue_type for kw in punctuation_keywords):
             if len(meaningful_chars) < 3:
+                _mark_issue_hold(issue, "quality:punct_short")
                 dropped_count += 1
+                filtered.append(issue)
                 continue
         
         # 规则5: 低置信度且未被多模型交叉验证
         if confidence < 50 and not cross_validated:
-            issue["needs_human_review"] = True
-            position = _decode_issue_position(issue.get("position"))
-            position["needs_human_review"] = True
-            start = int(position.get("start") or 0)
-            end = int(position.get("end") or 0)
-            meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
-            issue["position"] = _encode_issue_position_with_meta(start, end, **meta)
+            _mark_issue_hold(issue, "quality:low_confidence")
         
         filtered.append(issue)
     
     if dropped_count > 0:
-        print(f"[质量过滤] 共过滤 {dropped_count} 个低质量问题，通过 {len(filtered)} 个")
+        print(f"[质量过滤] 共标记待裁定 {dropped_count} 个低质量问题，保留 {len(filtered)} 个")
     
     return filtered
 
@@ -16422,6 +16620,7 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             set_progress(review_id, 'failed', '文档不存在', 0, f'文档ID={document_id}不存在')
             update_review_status(db, review_id, "failed", 0, "Document not found")
             return
+        pdf_metadata_cache: dict[int, dict] = {}
 
         issues = []
         content = document.content or ""
@@ -16460,7 +16659,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                     f"[审核] 未审核页码: {content_truncation['unscanned_page_start']}"
                     f"-{content_truncation['unscanned_page_end']}"
                 )
-        pdf_page_metadata = _extract_pdf_page_metadata(document, content)
+        if str(getattr(document, "file_type", "") or "").lower() == "pdf":
+            pdf_metadata_cache[int(document_id)] = _extract_pdf_page_metadata(document, content)
+        pdf_page_metadata = pdf_metadata_cache.get(int(document_id)) or _extract_pdf_page_metadata(document, content)
         if content_truncation.get("truncated"):
             pdf_page_metadata["content_truncation"] = content_truncation
         pdf_suspicious_pages = _collect_pdf_suspicious_pages(pdf_page_metadata)
@@ -17005,7 +17206,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             if pairing.pairing_status == 'paired' and visual_doc is not None and str(getattr(visual_doc, 'file_type', '') or '').lower() == 'pdf':
                 visual_target = visual_doc
                 visual_content = visual_doc.content or content
-                visual_pages = _collect_pdf_suspicious_pages(_extract_pdf_page_metadata(visual_doc, visual_content))
+                visual_doc_id = int(getattr(visual_doc, "id", 0) or 0)
+                visual_metadata = pdf_metadata_cache.get(visual_doc_id)
+                if visual_metadata is None:
+                    visual_metadata = _extract_pdf_page_metadata(visual_doc, visual_content)
+                    if visual_doc_id:
+                        pdf_metadata_cache[visual_doc_id] = visual_metadata
+                visual_pages = _collect_pdf_suspicious_pages(visual_metadata)
             issues, pdf_visual_verification = _apply_pdf_visual_verification(review_id, visual_target, visual_content, issues, visual_pages)
             from app.review_engine.visual import build_visual_verification
             for issue in issues:
@@ -17111,10 +17318,14 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                         _mark_issue_hold(issue, "ruled_fp:soft_filter")
                         print(f"[审核] 已裁定软过滤转HOLD: {issue.get('rule') or issue.get('category', '')} | "
                               f"{str(issue.get('original_text') or '')[:40]!r}")
-                    else:
-                        print(f"[审核] 已裁定误报丢弃: {issue.get('rule') or issue.get('category', '')} | "
+                    elif should_force_drop_ruled_fp(issue):
+                        print(f"[审核] 已裁定误报强制丢弃: {issue.get('rule') or issue.get('category', '')} | "
                               f"{str(issue.get('original_text') or '')[:40]!r}")
                         continue
+                    else:
+                        _mark_issue_suppressed(issue, "ruled_fp:strict")
+                        print(f"[审核] 已裁定误报抑制: {issue.get('rule') or issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
             except ImportError:
                 pass
             issue = canonicalize_issue_rule(issue)
@@ -17125,9 +17336,11 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                     should_hold_ruled_fp as _hold_fp,
                 )
                 if _drop_fp(issue, content) and not (_hold_fp(issue) and not _force_drop_fp(issue)):
-                    print(f"[审核] 误报最终拦截: {issue.get('category', '')} | "
-                          f"{str(issue.get('original_text') or '')[:40]!r}")
-                    continue
+                    if _force_drop_fp(issue):
+                        print(f"[审核] 误报最终拦截: {issue.get('category', '')} | "
+                              f"{str(issue.get('original_text') or '')[:40]!r}")
+                        continue
+                    _mark_issue_suppressed(issue, "ruled_fp:strict")
             except ImportError:
                 pass
             persisted_position = _decode_issue_position(issue.get("position", ""))
@@ -17531,10 +17744,7 @@ def _dashboard_average_review_minutes(completed_reviews, issues):
 def _dashboard_quality_metrics(raw_issues):
     from app.review_engine.dashboard_metrics import compute_quality_rates
 
-    scored_issues = [
-        issue for issue in raw_issues
-        if not _should_drop_known_false_positive_issue(issue)
-    ]
+    scored_issues = list(raw_issues or [])
     platform_issues = [issue for issue in scored_issues if str(getattr(issue, 'source', '') or '').lower() != 'manual']
     manual_issues = [issue for issue in scored_issues if str(getattr(issue, 'source', '') or '').lower() == 'manual']
     false_positive = [issue for issue in platform_issues if str(getattr(issue, 'status', '') or '').lower() == 'false_positive']
@@ -17551,8 +17761,7 @@ def _dashboard_quality_metrics(raw_issues):
 def _dashboard_visible_issues(raw_issues):
     return [
         issue for issue in raw_issues
-        if str(getattr(issue, 'status', '') or '').lower() not in {'false_positive', 'ignored'}
-        and not _should_drop_known_false_positive_issue(issue)
+        if issue_visibility(issue) == VISIBLE
     ]
 
 
@@ -19157,7 +19366,7 @@ async def read_review_issues(
         selected = issues
     elif normalized_scope == "triage":
         selected = [
-            issue for issue in _filter_disabled_page_review_issues(issues)
+            issue for issue in issues
             if issue_visibility(issue) in {VISIBLE, HOLD}
         ]
     else:

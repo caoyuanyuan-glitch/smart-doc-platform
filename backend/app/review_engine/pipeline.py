@@ -953,8 +953,10 @@ def _log_pipeline_drop(reason: str, issue: Any, score: int | None = None, thresh
 
 
 def _issue_is_hold(data: dict[str, Any]) -> bool:
+    if str(data.get("publish_state") or "").strip().lower() == "suppressed":
+        return True
     if data.get("possible_false_positive"):
-        return False
+        return True
     state = str(data.get("publish_state") or "").strip().lower()
     if state:
         return state == "hold"

@@ -21,7 +21,7 @@ class Issue(Base):
     status = Column(String, default="pending")
     position = Column(Text)
     providers = Column(Text, nullable=True)  # JSON array: ["qwen","deepseek"] — 多模型交叉验证
-    # 发布态：confirmed=可进入问题表；hold=需人工裁定；suppressed=不进入用户视图（预留 rejected 旧标签）
+    # 发布态：confirmed=可进入问题表；hold=需人工裁定；suppressed=不进入用户视图（本职方案不使用 rejected）
     publish_state = Column(String, default="confirmed", index=True)
     hold_reason = Column(String, nullable=True)
     issue_kind = Column(String, nullable=True)

@@ -227,6 +227,66 @@ def test_pdf_image_placeholder_stays_out_of_page_text():
     assert extracted["page_diagnostics"][0]["image_block_ratio"] > 0
 
 
+def test_pdf_table_context_is_collected_without_changing_page_text(tmp_path):
+    import fitz
+
+    from app.utils import document_parser
+
+    path = tmp_path / "table.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "Body text stays in the page.")
+    for index in range(3):
+        y = 150 + index * 30
+        page.draw_line(fitz.Point(100, y), fitz.Point(280, y))
+    for index in range(3):
+        x = 100 + index * 90
+        page.draw_line(fitz.Point(x, 150), fitz.Point(x, 180))
+    for row in range(2):
+        for col in range(2):
+            page.insert_text((110 + col * 90, 170 + row * 30), f"cell-{row}{col}")
+    doc.save(path)
+    doc.close()
+
+    extracted = document_parser.extract_pdf(str(path))
+
+    assert "Body text stays in the page." in extracted["full_text"]
+    assert extracted["table_context"]
+    table = extracted["table_context"][0]
+    assert table["context_only"] is True
+    assert table["page_number"] == 1
+    assert "cell-00 | cell-01" in table["text"]
+    assert extracted["table_context_note"] == ""
+
+
+def test_pdf_table_context_unavailable_returns_note(monkeypatch):
+    import fitz
+
+    from app.utils import document_parser
+
+    class _FakePage:
+        rect = type("Rect", (), {"width": 400.0, "height": 600.0})()
+
+        def get_text(self, *args, **kwargs):
+            return {"blocks": []}
+
+    class _FakeDoc:
+        page_count = 1
+
+        def __iter__(self):
+            return iter([_FakePage()])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fitz, "open", lambda *args, **kwargs: _FakeDoc())
+
+    extracted = document_parser.extract_pdf("ignored.pdf")
+
+    assert extracted["table_context"] == []
+    assert "find_tables" in extracted["table_context_note"]
+
+
 def test_pdf_ocr_routing_only_replaces_image_only_and_richer_poor(monkeypatch):
     from app.utils import document_parser
 
@@ -345,3 +405,5 @@ def test_judgment_stats_reads_legacy_hold_from_position_meta():
 
     assert stats[7]["confirmed"] == 1
     assert stats[7]["pending"] == 0
+    assert stats[7]["visible"] == 1
+    assert stats[7]["hold"] == 1

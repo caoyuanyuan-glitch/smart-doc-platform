@@ -145,6 +145,8 @@ def test_judgment_stats_map_matches_visible_issue_scope():
     assert stats[7]['false_positive'] == 0
     assert stats[7]['pending'] == 1
     assert stats[7]['manual'] == 1
+    assert stats[7]['visible'] == 2
+    assert stats[7]['hold'] == 1
 
 
 class ReviewReportFalsePositiveTestCase(unittest.TestCase):
