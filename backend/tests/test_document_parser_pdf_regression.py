@@ -259,6 +259,45 @@ def test_pdf_table_context_is_collected_without_changing_page_text(tmp_path):
     assert extracted["table_context_note"] == ""
 
 
+def test_pdf_superscript_footnote_is_separated_by_font_size_and_baseline():
+    from app.utils import document_parser
+
+    block = {
+        "lines": [
+            {
+                "spans": [
+                    {"text": "DC power", "size": 9.0, "origin": (10, 489.0)},
+                    {"text": "b,c", "size": 5.25, "origin": (60, 486.0)},
+                    {"text": " 3 V (150 kHz to 80 MHz)", "size": 9.0, "origin": (80, 489.0)},
+                ]
+            }
+        ]
+    }
+
+    text = document_parser._extract_pdf_block_text(block, page_body_size=9.0)
+
+    assert text == "DC power[b,c] 3 V (150 kHz to 80 MHz)"
+
+
+def test_pdf_superscript_detection_does_not_guess_from_word_shape():
+    from app.utils import document_parser
+
+    block = {
+        "lines": [
+            {
+                "spans": [
+                    {"text": "pH and mm", "size": 9.0, "origin": (10, 100.0)},
+                    {"text": "normal", "size": 9.0, "origin": (70, 100.0)},
+                ]
+            }
+        ]
+    }
+
+    text = document_parser._extract_pdf_block_text(block, page_body_size=9.0)
+
+    assert text == "pH and mmnormal"
+
+
 def test_pdf_table_context_unavailable_returns_note(monkeypatch):
     import fitz
 

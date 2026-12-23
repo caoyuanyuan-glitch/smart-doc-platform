@@ -367,10 +367,86 @@ def _group_caption_continuations(ordered: list) -> list:
     return result
 
 
-def _extract_pdf_block_text(block: dict) -> str:
+def _pdf_page_body_font_size(page_dict: dict) -> float:
+    """Return the character-weighted median font size on a PDF page."""
+    sizes = []
+    for block in page_dict.get("blocks", []) or []:
+        for line in block.get("lines", []) or []:
+            for span in line.get("spans", []) or []:
+                text = str(span.get("text", "") or "")
+                weight = len(re.sub(r"\s+", "", text))
+                if not weight:
+                    continue
+                try:
+                    size = float(span.get("size", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if size > 0:
+                    sizes.extend([size] * weight)
+    if not sizes:
+        return 0.0
+    sizes.sort()
+    return sizes[len(sizes) // 2]
+
+
+def _pdf_span_baseline(span: dict) -> float | None:
+    origin = span.get("origin")
+    if isinstance(origin, (list, tuple)) and len(origin) > 1:
+        try:
+            return float(origin[1])
+        except (TypeError, ValueError):
+            return None
+    bbox = span.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) > 3:
+        try:
+            return float(bbox[3])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _pdf_line_body_baseline(line: dict, page_body_size: float) -> float | None:
+    spans = line.get("spans", []) or []
+    body_baselines = []
+    for span in spans:
+        try:
+            size = float(span.get("size", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if page_body_size and size < page_body_size * 0.85:
+            continue
+        baseline = _pdf_span_baseline(span)
+        if baseline is not None:
+            body_baselines.append(baseline)
+    if not body_baselines:
+        return None
+    body_baselines.sort()
+    return body_baselines[len(body_baselines) // 2]
+
+
+def _extract_pdf_block_text(block: dict, page_body_size: float = 0.0) -> str:
     lines = []
     for line in block.get("lines", []):
-        line_text = "".join(span.get("text", "") for span in line.get("spans", []))
+        body_baseline = _pdf_line_body_baseline(line, page_body_size)
+        span_texts = []
+        for span in line.get("spans", []) or []:
+            text = str(span.get("text", "") or "")
+            try:
+                size = float(span.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0.0
+            baseline = _pdf_span_baseline(span)
+            is_raised_footnote = bool(
+                page_body_size
+                and text.strip()
+                and size > 0
+                and size < page_body_size * 0.85
+                and body_baseline is not None
+                and baseline is not None
+                and baseline < body_baseline - 0.5
+            )
+            span_texts.append(f"[{text.strip()}]" if is_raised_footnote else text)
+        line_text = "".join(span_texts)
         line_text = re.sub(r'\s+', ' ', line_text).strip()
         if line_text:
             lines.append(line_text)
@@ -539,6 +615,7 @@ def extract_pdf(file_path):
             table_context_note = "当前 PyMuPDF 版本不支持 find_tables，表格上下文不可用"
 
         for page_num, page in enumerate(pages):
+            page_body_size = 0.0
             if not table_context_note:
                 if time.monotonic() > table_deadline:
                     table_context_note = (
@@ -550,6 +627,7 @@ def extract_pdf(file_path):
                     if table_error:
                         table_context_note = table_error
             page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+            page_body_size = _pdf_page_body_font_size(page_dict)
             page_blocks = []
             for block in page_dict.get("blocks", []):
                 if int(block.get("type") or 0) == 1 and "lines" not in block:
@@ -564,7 +642,7 @@ def extract_pdf(file_path):
                 if "lines" not in block:
                     continue
 
-                block_text = _extract_pdf_block_text(block)
+                block_text = _extract_pdf_block_text(block, page_body_size)
                 if not block_text:
                     continue
 
