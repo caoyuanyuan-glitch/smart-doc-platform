@@ -13981,6 +13981,16 @@ def _run_manual_engineering_audit(content, file_type=None):
 
     for match in re.finditer(r'\b(a|an)[ \t]{1,3}([A-Za-z]+)', content, re.IGNORECASE):
         art, word = match.group(1).lower(), match.group(2)
+        raw_article = match.group(1)
+        previous_index = match.start() - 1
+        while previous_index >= 0 and content[previous_index].isspace():
+            previous_index -= 1
+        previous = content[previous_index] if previous_index >= 0 else ''
+        # "Flow cell A operation", "side A inward" and similar labels use A as
+        # a product/option name. Only sentence-initial article A is a grammar hit.
+        if (raw_article == 'A' and art == 'a'
+                and (previous.isalnum() or previous in ')-]')):
+            continue
         wl = word.lower()
         if len(word) == 1 or not word.isalpha() or wl in _AN_SKIP_WORDS:
             continue
