@@ -745,6 +745,22 @@ def test_parse_quality_issue_does_not_embed_page_number_in_visible_text():
     assert "第17页" not in issue["anchor_text"]
 
 
+def test_metadata_section_count_uses_unique_outline_anchors():
+    doc = SimpleNamespace(filename="demo.pdf", file_type="pdf")
+    content = "1. Overview\nAAA\n\f\n2. Details\nBBB"
+    section_index = {
+        1: [(1, "Overview", 0, "Overview")],
+        2: [
+            (1, "Overview", 0, "Overview"),
+            (2, "Details", 0, "Overview > Details"),
+        ],
+    }
+
+    metadata = review_api._extract_document_metadata(doc, content, section_index)
+
+    assert metadata["section_count"] == 2
+
+
 def test_html_report_renders_needs_human_review_badge():
     content = "Revision History table\nAAA\n\f\nChapter 2 Overview\nBBB"
     review = SimpleNamespace(id=7, document_id=1, created_at=None, completed_at=None)

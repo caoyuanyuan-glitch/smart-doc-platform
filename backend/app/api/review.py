@@ -7237,7 +7237,7 @@ def _split_content_pages(content):
     return pages or [""]
 
 
-def _extract_document_metadata(doc, content):
+def _extract_document_metadata(doc, content, section_index=None):
     text = str(content or '')
     pages = _split_content_pages(text)
     normalized = text.replace('\f', '\n')
@@ -7251,8 +7251,20 @@ def _extract_document_metadata(doc, content):
         'language': detect_language(text),
     }
 
-    heading_hits = re.findall(r'(?m)^\s*(?:\d+(?:\.\d+)*[\.)]?\s+[A-Z][^\n]{2,}|(?:Chapter|Section)\s+\d+[^\n]*)', normalized)
-    metadata['section_count'] = len(heading_hits)
+    if section_index:
+        anchors = set()
+        for entries in section_index.values():
+            for entry in entries or []:
+                if isinstance(entry, (tuple, list)) and len(entry) >= 4:
+                    anchors.add(tuple(entry[:4]))
+                elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    anchors.add((entry[0], entry[1]))
+                else:
+                    anchors.add(str(entry))
+        metadata['section_count'] = len(anchors)
+    else:
+        heading_hits = re.findall(r'(?m)^\s*(?:\d+(?:\.\d+)*[\.)]?\s+[A-Z][^\n]{2,}|(?:Chapter|Section)\s+\d+[^\n]*)', normalized)
+        metadata['section_count'] = len(heading_hits)
 
     patterns = {
         'version': [
@@ -10375,8 +10387,8 @@ def _generate_compare_review_html_content(review, doc):
 def _generate_review_html_content(review, doc, issues):
     doc_name = doc.filename if doc else f"文档{review.document_id}"
     content = getattr(doc, 'content', '') if doc else ''
-    metadata = _extract_document_metadata(doc, content)
     section_index = _build_pdf_section_index(doc)
+    metadata = _extract_document_metadata(doc, content, section_index)
     page_texts = _build_pdf_page_texts(doc)
     all_report_issues = _prepare_report_issues(issues, content, section_index, page_texts)
     style_issues = [
