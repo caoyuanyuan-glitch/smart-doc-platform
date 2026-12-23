@@ -5697,10 +5697,11 @@ def _get_document_upload_path(document):
 
 
 def _build_pdf_section_index(document):
-    """按 PDF 大纲构建「物理页 -> 章节标题」映射。
+    """按 PDF 大纲构建「物理页 -> 章节锚点」映射。
 
     实测 15 份样本中 14 份带完整大纲（46-219 项），这是最可靠的章节来源。
     无大纲（或解析失败）时返回空字典，调用方回退到文本启发式，不影响原有行为。
+    页面条目为 ``(level, title, page_offset, path)``，其中 path 是完整书签路径。
     """
     index = {}
     try:
@@ -5720,7 +5721,8 @@ def _build_pdf_section_index(document):
         return None
 
     entries = []
-    for level, title, page in toc:
+    stack = []
+    for order, (level, title, page) in enumerate(toc):
         try:
             page_no = int(page)
         except (TypeError, ValueError):
@@ -5728,18 +5730,40 @@ def _build_pdf_section_index(document):
         text = re.sub(r"\s+", " ", str(title or "")).strip()
         if page_no <= 0 or not text:
             continue
-        entries.append((page_no, int(level or 1), text))
+        level_no = max(1, int(level or 1))
+        while stack and stack[-1][0] >= level_no:
+            stack.pop()
+        stack.append((level_no, text))
+        path = " > ".join(item[1] for item in stack)
+        entries.append((page_no, order, level_no, text, path))
     if not entries:
         return index
     entries.sort(key=lambda item: (item[0], item[1]))
+
+    pages = _split_content_pages(getattr(document, "content", "") or "")
+
+    def _title_offset(page_text, title, cursor):
+        if not page_text or not title:
+            return cursor
+        pattern = r"\s*".join(re.escape(part) for part in title.split())
+        match = re.search(pattern, page_text[cursor:], re.IGNORECASE)
+        if match is None and cursor:
+            match = re.search(pattern, page_text, re.IGNORECASE)
+        return cursor + match.start() if match else cursor
 
     cursor = 0
     inherited = None
     for page in range(1, page_count + 1):
         titles = []
+        page_text = pages[page - 1] if page <= len(pages) else ""
+        page_cursor = 0
         while cursor < len(entries) and entries[cursor][0] == page:
-            titles.append((entries[cursor][1], entries[cursor][2]))
-            inherited = (entries[cursor][1], entries[cursor][2])
+            _, _, level_no, text, path = entries[cursor]
+            offset = _title_offset(page_text, text, page_cursor)
+            entry = (level_no, text, offset, path)
+            titles.append(entry)
+            inherited = entry
+            page_cursor = offset + len(text)
             cursor += 1
         if titles:
             index[page] = titles
@@ -5747,7 +5771,10 @@ def _build_pdf_section_index(document):
             index[page] = [inherited]
     # 全书标题种类太少（实测 H-T-163/H-T-164 的大纲只有 2 项，全是封面书名），
     # 说明这份大纲不是章节结构。宁可退回纯页码，也不把书名当章节。
-    distinct = {t for items in index.values() for _, t in items if _chapter_title_usable(t)}
+    distinct = {
+        item[1] for items in index.values() for item in items
+        if _chapter_title_usable(item[1])
+    }
     if len(distinct) < 5:
         return None
     return index
@@ -5987,57 +6014,82 @@ def _toc_page_to_heading(content, page_no, min_entries=3):
 
 
 def _pick_section_title(titles, issue, content, page_no):
-    """一页存在多个大纲标题时，选与被指出原文在版面上最接近的那个。
+    """一页存在多个大纲锚点时，选命中原位置之前最近的那个并返回全路径。
 
-    没有坐标时无法比较纵坐标，这里退而比较「标题与原文在本页文本中的字符距离」。
-    实测 001409 第 17 页同时挂着 Mechanical / Component / Biological safety，
-    机械地取最后一个会把生物安全问题标成 Biological safety（碰巧对），
-    但也会把机械安全问题标错；按距离选择才能各自归位。
+    没有坐标时用页内文本偏移模拟纵向位置：同页多节按标题先后切分，
+    命中位于某个标题之后即归属该节。兼容旧的两元组 ``(level, title)`` 索引。
     """
     raw_items = list(titles or [])
     if not raw_items:
         return ""
     pairs = []
     for item in raw_items:
-        if isinstance(item, (tuple, list)) and len(item) == 2:
+        if isinstance(item, (tuple, list)) and len(item) >= 4:
             try:
-                pairs.append((int(item[0] or 1), str(item[1])))
+                level = int(item[0] or 1)
             except (TypeError, ValueError):
-                pairs.append((1, str(item[1])))
+                level = 1
+            title = str(item[1] or "").strip()
+            try:
+                offset = int(item[2] or 0)
+            except (TypeError, ValueError):
+                offset = 0
+            pairs.append((level, title, offset, str(item[3] or title).strip()))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            try:
+                level = int(item[0] or 1)
+            except (TypeError, ValueError):
+                level = 1
+            pairs.append((level, str(item[1]), 0, str(item[1])))
         else:
-            pairs.append((1, str(item)))
-    # 只取 level<=2：PDF 大纲常把图注（前视图、Top view of operation deck）
-    # 和界面页签一起列进去，层级是区分章节与图注的唯一可用信号。
-    primary = [text for level, text in pairs if level <= 2]
-    pool = primary or [text for _, text in pairs]
-    candidates = [str(t).strip() for t in pool if _chapter_title_usable(t)]
+            pairs.append((1, str(item), 0, str(item)))
+    # PDF 大纲条目本身是权威章节路径，不受“书名/图注”等正文启发式过滤影响。
+    # 例如三级书签 Safety > Symbols > User manual 的叶标题是 User manual，
+    # 按正文过滤会被当成书名误杀。
+    candidates = [
+        pair for pair in pairs
+        if pair[3] and _report_location_path_text(pair[3]) != 'document_root'
+    ]
     if not candidates:
-        return ""
+        candidates = [pair for pair in pairs if _chapter_title_usable(pair[1])]
+        if not candidates:
+            return ""
     if len(candidates) == 1:
-        return candidates[0]
+        return _report_location_path_text(candidates[0][3] or candidates[0][1])
     pages = str(content or "").split("\f")
     if not (1 <= page_no <= len(pages)):
-        return candidates[0]
+        return _report_location_path_text(candidates[0][3] or candidates[0][1])
     # PDF 抽取的页面文本换行位置不可预测，原文常跨行；先折叠空白再定位，
     # 否则 find 失败会退回「该页第一个标题」，在多标题页产生系统性偏差。
-    page_text = re.sub(r"\s+", " ", str(pages[page_no - 1] or ""))
-    anchor = re.sub(r"\s+", " ", str(_issue_value(issue, "original_text", "") or "")).strip()
+    raw_page_text = str(pages[page_no - 1] or "")
+    anchor = str(_issue_value(issue, "original_text", "") or "").strip()
     if not anchor:
-        return candidates[0]
-    anchor_pos = page_text.find(anchor)
-    if anchor_pos < 0 and len(anchor) > 16:
-        anchor_pos = page_text.find(anchor[:16])
+        return _report_location_path_text(candidates[0][3] or candidates[0][1])
+    anchor_pos = raw_page_text.find(anchor)
+    use_normalized_offsets = False
     if anchor_pos < 0:
-        return candidates[0]
-    best_title, best_distance = candidates[0], None
-    for title in candidates:
-        title_pos = page_text.find(title)
-        if title_pos < 0:
-            continue
-        distance = abs(title_pos - anchor_pos)
-        if best_distance is None or distance < best_distance:
-            best_title, best_distance = title, distance
-    return best_title
+        page_text = re.sub(r"\s+", " ", raw_page_text)
+        anchor = re.sub(r"\s+", " ", anchor)
+        anchor_pos = page_text.find(anchor)
+        use_normalized_offsets = True
+        if anchor_pos < 0 and len(anchor) > 16:
+            anchor_pos = page_text.find(anchor[:16])
+    if anchor_pos < 0:
+        return _report_location_path_text(candidates[0][3] or candidates[0][1])
+    offset_candidates = []
+    for level, title, offset, path in candidates:
+        title_pos = offset
+        if use_normalized_offsets:
+            pattern = r"\s*".join(re.escape(part) for part in title.split())
+            match = re.search(pattern, re.sub(r"\s+", " ", raw_page_text), re.IGNORECASE)
+            if match:
+                title_pos = match.start()
+        offset_candidates.append((level, title, title_pos, path))
+    preceding = [pair for pair in offset_candidates if pair[2] <= anchor_pos]
+    if not preceding:
+        return _report_location_path_text(offset_candidates[-1][3] or offset_candidates[-1][1])
+    chosen = max(preceding, key=lambda pair: (pair[2], pair[0]))
+    return _report_location_path_text(chosen[3] or chosen[1])
 
 
 # ---------------------------------------------------------------------------
@@ -6301,7 +6353,7 @@ def _mark_original_in_snippet(escaped_snippet, raw):
 
 
 def _highlight_issue_context(issue, page_texts=None):
-    """渲染「原文片段」：一律用该页文本层回填校验，定位不到就不显示。"""
+    """渲染「原文片段」：一律用该页文本层回填校验；缺失时给出明确提示。"""
     raw_values = []
     grouped_original = _issue_value(issue, 'original_override', '')
     if grouped_original:
@@ -6325,6 +6377,10 @@ def _highlight_issue_context(issue, page_texts=None):
     for raw in raw_values:
         snippet, status = _backfill_snippet_from_page(raw, page_text)
         if status == 'missing':
+            rendered.append(
+                '<span class="context subtle" data-snippet-status="missing">'
+                '文本层缺失，需人工看图</span>'
+            )
             continue
         if status == 'uncontrolled':
             rendered.append(html_lib.escape(snippet))
@@ -6344,7 +6400,7 @@ def _snippet_field_html(issue, page_texts=None):
         )
     return (
         '<div class="issue-field"><span class="issue-label">原文片段:</span>'
-        ' <span class="context subtle">该页文本层未找到对应原文，可能位于图片或表格中</span></div>'
+        ' <span class="context subtle" data-snippet-status="missing">文本层缺失，需人工看图</span></div>'
     )
 
 
@@ -7247,10 +7303,43 @@ def _infer_issue_area(issue):
     return '正文'
 
 
+def _report_location_path_text(location):
+    """把任意历史位置文本收敛为章节全路径，移除用户可见页码。"""
+    text = re.sub(r"\s+", " ", str(location or "")).strip()
+    text = re.sub(
+        r"[（(]\s*(?:第\s*\d+\s*页|(?:page|p\.?)\s*\d+)\s*[）)]",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    text = re.sub(r"第\s*\d+\s*页", "", text).strip()
+    text = re.sub(r"(?:^|\s)(?:page|p\.?)\s*\d+(?=\s|$)", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" ,;，；")
+    return text or "document_root"
+
+
+def _report_sanitize_issue_pages(issue):
+    """清洗报告可见字段里的历史页码，内部 position.page_number 保持原值。"""
+    issue['chapter'] = _report_location_path_text(issue.get('chapter'))
+    issue['section_path'] = _report_location_path_text(issue.get('section_path'))
+    if _report_rule(issue.get('rule')) == 'PARSE-PDF-001':
+        issue['original_text'] = re.sub(
+            r"第\s*\d+\s*页",
+            "",
+            str(issue.get('original_text') or ''),
+        ).strip() or '解析质量提示'
+        issue['anchor_text'] = re.sub(
+            r"第\s*\d+\s*页",
+            "",
+            str(issue.get('anchor_text') or ''),
+        ).strip() or '解析质量提示'
+    return issue
+
+
 def _format_issue_location(issue, content):
     location_override = _issue_value(issue, 'location_override', '')
     if location_override:
-        return html_lib.escape(str(location_override))
+        return html_lib.escape(_report_location_path_text(str(location_override)))
 
     position = _issue_value(issue, 'position', '')
     original = str(_issue_value(issue, 'original_text', '') or '').strip()
@@ -7262,31 +7351,24 @@ def _format_issue_location(issue, content):
                 position = _encode_issue_position(found, found + len(original))
 
     page_no = _issue_page_number(issue, content)
-    page_text = f'第{page_no}页' if page_no else ''
     rule = _report_rule(_issue_value(issue, 'rule', ''))
     if rule in {'DOC-REV-001', 'DOC-REV-002', 'CHECKLIST-COPYRIGHT-YEAR', 'CHECKLIST-YEAR'}:
-        return f'Revision history（{page_text}）' if page_text else 'Revision history'
+        return 'Revision history'
     raw_chapter = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
     if _is_structural_heading_text(raw_chapter) and not _is_table_cell_like(raw_chapter):
-        return f'{raw_chapter}（{page_text}）' if page_text else raw_chapter
+        return raw_chapter
     effective_issue = dict(issue)
     effective_issue['position'] = position
     chapter = _resolve_issue_heading(effective_issue, content)
-    if chapter != '-' and page_text:
-        return f'{chapter}（{page_text}）'
     if chapter != '-':
         return chapter
     page_heading = _extract_primary_structural_heading(content, position) or _extract_previous_structural_heading(content, position)
-    if page_heading and page_text:
-        return f'{page_heading}（{page_text}）'
     if page_heading:
         return page_heading
     area = _infer_issue_area(issue)
     if area == '正文':
         area = '内容段落'
-    if area and page_text:
-        return f'{page_text}，{area}'
-    return page_text or area or '-'
+    return area or 'document_root'
 
 
 def _format_issue_chapter(issue):
@@ -7922,13 +8004,9 @@ def _report_resolve_chapter(issue, content, section_index=None):
     # section_index）时会被早返回吞掉，位置退化成空（PR223 引入的回归）。
     if rule == 'CHECKLIST-TRADEMARK' and original.upper() == 'DNBSEQ':
         return '1. Introduction'
-    if rule == 'PDF-VISUAL-001':
-        page_no = _issue_page_number(issue, content)
-        if page_no:
-            return f'第{page_no}页'
     # 无可用大纲时不再用文本启发式猜章节（会产出假章节），只留上面的确定性规则。
     if section_index is None:
-        return ''
+        return 'document_root'
     if section_index:
         page_no = _issue_page_number(issue, content)
         if page_no:
@@ -7949,8 +8027,8 @@ def _report_resolve_chapter(issue, content, section_index=None):
                 and not re.search(r'\btable of contents\b|目录', chapter, re.IGNORECASE)):
             return chapter
     if existing != '-' and _chapter_title_usable(existing):
-        return existing
-    return ''
+        return _report_location_path_text(existing)
+    return 'document_root'
 
 
 def _report_unique_values(values):
@@ -7971,19 +8049,14 @@ def _report_unique_values(values):
 def _compact_report_location_text(location):
     text = re.sub(r'\s+', ' ', str(location or '')).strip()
     if not text:
-        return text
+        return 'document_root'
 
-    page_suffix = ''
-    page_match = re.search(r'(（第\d+页）)$', text)
-    if page_match:
-        page_suffix = page_match.group(1)
-        text = text[:page_match.start()].strip()
-
+    text = _report_location_path_text(text)
     text = re.split(r'\b(?:Refer to|Follow the|For details|See)\b', text, maxsplit=1, flags=re.IGNORECASE)[0].strip()
     text = re.sub(r'\s+(?:and|to|for|with|using)$', '', text, flags=re.IGNORECASE).strip()
     if len(text) > 80:
         text = text[:77].rstrip() + '...'
-    return f'{text}{page_suffix}' if text else str(location or '').strip()
+    return text or 'document_root'
 
 
 def _report_key_text(value):
@@ -8171,13 +8244,42 @@ def _is_spelling_like_original(issue):
     return False
 
 
-def _prepare_report_issues(issues, content, section_index=None):
+def _report_issue_has_missing_snippet(issue, page_texts):
+    if not page_texts:
+        return False
+    raw_values = []
+    grouped_original = _issue_value(issue, 'original_override', '')
+    if grouped_original:
+        raw_values = [value.strip() for value in re.split(r"[、\n]", str(grouped_original)) if value.strip()]
+    else:
+        original = str(_issue_value(issue, 'original_text', '') or '').strip()
+        if original:
+            raw_values = [original]
+    if not raw_values:
+        return False
+    page_no = _issue_page_number(issue, '')
+    if not page_no:
+        return False
+    page_text = page_texts.get(int(page_no), '') if isinstance(page_texts, dict) else ''
+    for raw in raw_values:
+        _, status = _backfill_snippet_from_page(raw, page_text)
+        if status == 'missing':
+            return True
+    return False
+
+
+def _prepare_report_issues(issues, content, section_index=None, page_texts=None):
     prepared = []
     for issue in issues:
         item = _report_issue_to_dict(issue)
+        _report_sanitize_issue_pages(item)
         visibility = item.get('visibility')
         if visibility == HIDDEN and str(item.get('rule') or '').upper() == 'AI-PAGE-REVIEW':
             continue
+        if _report_issue_has_missing_snippet(item, page_texts):
+            _mark_issue_hold(item, 'snippet:missing')
+            item['visibility'] = issue_visibility(item)
+            visibility = item['visibility']
         is_hold = visibility == HOLD
         item['severity'] = _report_severity(item)
         item['category'] = _report_category(item)
@@ -8197,7 +8299,7 @@ def _prepare_report_issues(issues, content, section_index=None):
         ):
             item['style_hint'] = True
         if _report_rule(item.get('rule')) == 'CHECKLIST-TRADEMARK' and str(item.get('original_text', '')).strip().upper() == 'DNBSEQ':
-            item['location_override'] = '1. Introduction（第2页）'
+            item['location_override'] = '1. Introduction'
         item['_document_content'] = content
         _ensure_issue_report_guidance(item)
         merged = False
@@ -8266,6 +8368,7 @@ _HOLD_REASON_LABELS = {
     'quality:punctuation': '标点类低价值提示，待人工确认',
     'style:subjective_rewrite': '风格改写建议，未计入确认问题',
     'page_quota': '超出每页可见配额，未展开，待人工裁定',
+    'snippet:missing': '文本层缺失，需人工看图',
 }
 
 
@@ -8285,6 +8388,7 @@ def _hold_reason_label(issue):
         ('pipeline:', '流水线已拦截，保留留痕供复核'),
         ('ai:', 'AI 建议默认待人工裁定'),
         ('quality:', '低价值提示，待人工确认'),
+        ('snippet:', '文本层缺失，需人工看图'),
         ('page_quota', '超出每页可见配额，未展开，待人工裁定'),
     ):
         if raw.startswith(prefix):
@@ -8304,8 +8408,8 @@ def _build_pdf_parse_quality_issue(item):
         'severity': 'suggestion',
         'category': '解析质量',
         'rule': 'PARSE-PDF-001',
-        'chapter': f'第{page_number}页',
-        'original_text': f'第{page_number}页解析质量={item.get("grade")}',
+        'chapter': 'document_root',
+        'original_text': f'解析质量={item.get("grade")}',
         'context': '; '.join(str(note) for note in (item.get('notes') or []))[:300],
         'suggestion': '请人工复核该页 PDF 文本层与页面渲染结果',
         'description': 'PDF 逐页解析诊断发现文本层质量不足，仅作待复核提示',
@@ -8319,7 +8423,7 @@ def _build_pdf_parse_quality_issue(item):
         'confidence_score': 60,
         'confidence_level': 'medium',
         'page_number': page_number,
-        'anchor_text': f'第{page_number}页',
+        'anchor_text': 'document_root',
         'parse_diagnostic': item,
         'visual_verification': build_visual_verification(
             status='skipped',
@@ -9808,72 +9912,20 @@ def _build_overview_stats_html(report_issues, all_report_issues, hold_issues, ve
 
 
 def _report_location(issue, content, section_index=None):
-    """报告专用位置：章节名 + PDF物理页。
-
-    章节来源优先级：
-      ① PDF 大纲（物理页 -> 大纲标题），最权威；
-      ② 正文目录按页码兜底（大纲缺失或该页无条目时）；
-      ③ 可信形态的章节名（多级编号 / Step / 【】/ 单级编号 / 标准章节词），
-         且必须通过样板过滤，避免「1.0 For Research Use Only」这类假章节。
-    都没有时只显示 PDF 物理页。
-    """
+    """报告专用位置：只输出章节全路径，无章节时用 document_root 占位。"""
     page_no = _issue_page_number(issue, content)
-    page_text = f'第{page_no}页' if page_no else ''
+    override = str(_issue_value(issue, 'location_override', '') or '').strip()
+    if override:
+        return _report_location_path_text(override)
     if section_index and page_no:
         toc_title = _pick_section_title(section_index.get(int(page_no)), issue, content, int(page_no))
         if toc_title:
-            return f'{toc_title}（{page_text}）' if page_text else toc_title
+            return _report_location_path_text(toc_title)
     if section_index is None:
-        # 该文档明确没有可用大纲：只用正文目录兜底，不信 AI 猜的章节名，
-        # 否则会产出「1.0 For Research Use Only（第3页）」这类假章节。
         toc_heading = _toc_page_to_heading(content, page_no) if (page_no and content) else ""
         if toc_heading:
-            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
-        return page_text or '-'
-
-    loc = str(_format_issue_location(issue, content) or '').strip()
-    m = re.match(r'^(.+?)（第\d+页）$', loc)
-    chapter = m.group(1).strip() if m else (loc if '（第' not in loc else '')
-    chapter = re.sub(r'\s+\d{1,3}$', '', chapter).strip()
-    toc = _toc_heading_titles(str(content or '').replace('\f', '\n'))
-    outline_titles = set()
-    if isinstance(section_index, dict):
-        for items in section_index.values():
-            for item in items:
-                if isinstance(item, (tuple, list)) and len(item) == 2:
-                    outline_titles.add(_normalize_toc_title(str(item[1])))
-    # 多级编号只是"像章节"的必要条件，不是充分条件：页眉
-    # "1.0 For Research Use Only" 也匹配 ^\d+\.\d+，必须再过样板标题过滤，
-    # 否则报告会显示假章节。
-    chapter_ok = bool(
-        chapter
-        and not _is_table_cell_like(chapter)
-        and _chapter_title_usable(chapter)
-        and not _is_prose_chapter_text(chapter)
-        and _chapter_form_trusted(chapter, toc)
-        and _chapter_outline_consistent(chapter, outline_titles)
-    )
-    if chapter_ok:
-        return f'{chapter}（{page_text}）' if page_text else chapter
-    # 原始 chapter 字段：可信形态同样放行（含无编号的标准章节名）
-    raw = re.sub(r'\s+', ' ', str(_issue_value(issue, 'chapter', '') or '')).strip()
-    raw = re.sub(r'\s+\d{1,3}$', '', raw).strip()
-    if (raw and raw != chapter and not _is_table_cell_like(raw)
-            and _chapter_title_usable(raw) and _chapter_form_trusted(raw, toc) and not _is_prose_chapter_text(raw)            and _chapter_outline_consistent(raw, outline_titles)):
-        return f'{raw}（{page_text}）' if page_text else raw
-    # 正文目录按页码兜底（大纲存在但该页无条目时）
-    if page_no and content:
-        toc_heading = _toc_page_to_heading(content, page_no)
-        if toc_heading:
-            return f'{toc_heading}（{page_text}）' if page_text else toc_heading
-    # 按页兜底：取本页/前页的结构标题
-    for finder in (_extract_primary_structural_heading, _extract_previous_page_heading):
-        heading = finder(str(content or ''), _issue_value(issue, 'position', ''))
-        heading = re.sub(r'\s+', ' ', str(heading or '')).strip()
-        if (heading and not _is_table_cell_like(heading)
-                and _chapter_title_usable(heading) and _chapter_form_trusted(heading, toc) and not _is_prose_chapter_text(heading)                and _chapter_outline_consistent(heading, outline_titles)):
-            return f'{heading}（{page_text}）' if page_text else heading
-    return page_text or '-'
+            return _report_location_path_text(toc_heading)
+    return 'document_root'
 
 
 def _hold_note_html(hold_issues):
@@ -10326,7 +10378,7 @@ def _generate_review_html_content(review, doc, issues):
     metadata = _extract_document_metadata(doc, content)
     section_index = _build_pdf_section_index(doc)
     page_texts = _build_pdf_page_texts(doc)
-    all_report_issues = _prepare_report_issues(issues, content, section_index)
+    all_report_issues = _prepare_report_issues(issues, content, section_index, page_texts)
     style_issues = [
         issue for issue in all_report_issues
         if issue.get('style_hint')
