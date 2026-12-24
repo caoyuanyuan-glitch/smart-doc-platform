@@ -11389,7 +11389,7 @@ def _generate_review_html_content(review, doc, issues):
 
     html += f"""
         </div>
-        <div class="summary-table-note" style="margin:24px 40px 0">定位口径：章节名（PDF 物理页）；页码为 PDF 物理页，非印刷页。统计由问题清单复算，未修改源文件。<br>
+        <div class="summary-table-note" style="margin:24px 40px 0">
         上方问题总数不含两类折叠区：①「表达与句式」建议，需逐条判断是否采纳；②「原文未在正文定位到」的疑似误报，需展开核对。两类均保留在文末折叠区，均不计入上方问题总数。</div>
         <div class="footer">{_review_report_footer()}</div>
     </div>
