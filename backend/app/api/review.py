@@ -13190,6 +13190,28 @@ _HEADING_FUNCTION_WORD_RE = (
 _SAFETY_SECTION_HEADING_RE = re.compile(
     rf'^(?!{_HEADING_FUNCTION_WORD_RE})[A-Z][A-Za-z0-9 ,/&\-]{{2,58}}$'
 )
+_SAFETY_NEGATION_CUE_RE = re.compile(
+    r'\b(?:free\s+(?:of|from)|without|avoid(?:ing)?|no|absence\s+of)\b'
+    r'|避免|不含|无',
+    re.IGNORECASE,
+)
+_SAFETY_NEGATION_WORD_LIMIT = 16
+
+
+def _hazard_is_in_negated_scope(text, index):
+    """Return True when a hazard word is listed inside a protective negation."""
+    window_start = max(0, index - 260)
+    segment_start = window_start
+    for cursor in range(index - 1, window_start - 1, -1):
+        if _is_sentence_end_at(text, cursor):
+            segment_start = cursor + 1
+            break
+    segment = text[segment_start:index]
+    for cue in _SAFETY_NEGATION_CUE_RE.finditer(segment):
+        words = re.findall(r"[A-Za-z]+|[\u4e00-\u9fff]", segment[cue.end():])
+        if len(words) <= _SAFETY_NEGATION_WORD_LIMIT:
+            return True
+    return False
 
 
 def _hazard_has_enclosing_safety_label(normalized, position, document_content=None):
@@ -13248,6 +13270,8 @@ def _run_safety_compliance_audit(content, document_language='en'):
 
     hazard_pattern = re.compile(r'\b(biohazard|flammable|high voltage|corrosive|laser radiation)\b', re.IGNORECASE)
     for match in hazard_pattern.finditer(normalized):
+        if _hazard_is_in_negated_scope(normalized, match.start()):
+            continue
         window = normalized[max(0, match.start() - 80):min(len(normalized), match.end() + 80)]
         if re.search(r'WARNING|CAUTION|DANGER|警告|注意|危险', window, re.IGNORECASE):
             continue

@@ -4692,6 +4692,31 @@ def test_run_safety_compliance_audit_keeps_hazard_without_label():
     )
 
 
+def test_run_safety_compliance_audit_skips_hazards_in_negated_scope():
+    content = (
+        "Ensure that the laboratory is free of dust, corrosive and flammable gas, "
+        "and heat and wind sources.\n"
+    )
+
+    issues = review_api._run_safety_compliance_audit(content, "en")
+
+    assert not any(issue["rule"] == "SAFE-002" for issue in issues)
+
+
+def test_run_safety_compliance_audit_keeps_hazard_outside_negated_scope():
+    content = (
+        "Ensure that the laboratory is free of dust and heat sources. "
+        "The device contains corrosive liquid that must be handled with care.\n"
+    )
+
+    issues = review_api._run_safety_compliance_audit(content, "en")
+
+    assert any(
+        issue["rule"] == "SAFE-002" and issue["original_text"] == "corrosive"
+        for issue in issues
+    )
+
+
 def test_run_safety_compliance_audit_keeps_hazard_after_new_heading():
     # 标题与风险词之间出现新段落标题说明已跨章节，仍需提示缺少安全标注
     content = (
