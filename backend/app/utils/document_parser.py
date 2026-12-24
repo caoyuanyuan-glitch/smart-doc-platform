@@ -206,8 +206,11 @@ def _normalize_pdf_extraction_artifacts(text: str) -> str:
     text = re.sub(r'(?<=\d)\s*([<>]=?|=)\s*(?=[A-Za-z])', r' \1 ', text)
     text = re.sub(r'\b(μ|u)\s+L\b', lambda m: f"{m.group(1)}L", text, flags=re.IGNORECASE)
     text = re.sub(r'\b([mknpμu])\s+(L|g|m)\b', r'\1\2', text, flags=re.IGNORECASE)
-    text = re.sub(r'(?<=\d)\s*(?:℃|°\s*C)\b', ' °C', text)
-    text = re.sub(r'(?<=\d)(μL|uL|mL|ng|mg|g|bp|kb|rpm|min|sec|s|h)\b', r' \1', text, flags=re.IGNORECASE)
+    # 注意：不要在这里把「数字 + 单位」规整成带空格的形式（54min -> 54 min、
+    # ＞300bp -> ＞300 bp、2℃ -> 2 °C）。审核规则 DOC-SPACE-003/006 检的正是
+    # 「数字与单位连写」「温度写法不一致」，解析阶段先插空格会把待检缺陷抹掉，
+    # 表现为规则永远报不出来（实测中文手册 54min/300bp 均被此前的规整改写）。
+    # PDF 折行导致的 5\nmL 已由 _paragraph_join_separator 在拼接时补空格，不会误判。
     text = re.sub(r'\b(Cat\.)\s*(No\.)\s*:', r'\1 \2:', text, flags=re.IGNORECASE)
     text = re.sub(r'\b(PCR|DNB|DNA|RNA)\s+([A-Z]{2,})\b', r'\1 \2', text)
     return text

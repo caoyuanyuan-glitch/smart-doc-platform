@@ -4029,10 +4029,16 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     pipeline_drain_drop_reasons()
     issues = pipeline_select_review_issues(issues)
     ai_filter_diagnostics["pipeline_drop_reasons"] = pipeline_drain_drop_reasons()
+    after_pipeline_count = len(issues)
     issues = _restore_high_value_rule_issues(issues, pre_pipeline_issues + initial_issues)
+    # 恢复逻辑会加回条目，直接拿 before - len(issues) 会算出负数，分开统计。
+    restored_count = len(issues) - after_pipeline_count
     issues = _quote_relookup_issues(issues, content)
     ai_filter_diagnostics["after_pipeline_ai"] = _count_ai_issues(issues)
-    print(f"[审核] 统一审核流水线过滤: 过滤 {before_pipeline_count - len(issues)} 个, 剩余 {len(issues)} 个")
+    print(
+        f"[审核] 统一审核流水线过滤: 过滤 {before_pipeline_count - after_pipeline_count} 个, "
+        f"恢复 {max(restored_count, 0)} 个, 剩余 {len(issues)} 个"
+    )
     before_collapse = len(issues)
     issues = _collapse_repeated_ai_findings(issues)
     ai_filter_diagnostics["after_repeated_ai_collapse"] = _count_ai_issues(issues)
@@ -14663,7 +14669,7 @@ def _run_manual_engineering_audit(content, file_type=None):
     _UNIT_AFTER_NUMBER_RE = re.compile(
         r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(µL|uL|μL|mL|ml|mg|µg|ug|μg|ng|kg|"
         r"mm|cm|µm|um|μm|nm|mM|µM|uM|μM|nM|pmol|fmol|nmol|µmol|umol|μmol|mmol|"
-        r"mol|°C|℃|min|sec|hr|hrs|rpm|kb|bp|Mb|Gb|kHz|MHz|GHz|Gbps|Mbps|"
+        r"mol|°C|℃|min|sec|hr|hrs|rpm|kb|bp|Mb|Gb|GB|TB|kHz|MHz|GHz|Gbps|Mbps|"
         r"m|L|g|h)(?![A-Za-z0-9])"
     )
     for match in _UNIT_AFTER_NUMBER_RE.finditer(content):
