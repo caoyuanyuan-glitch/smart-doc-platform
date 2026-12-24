@@ -4515,8 +4515,11 @@ def test_prepare_report_issues_filters_generic_punctuation_noise_before_aggregat
     originals = [review_api._issue_value(item, 'original_text', '') for item in prepared]
     assert '。' in originals
     assert '，' in originals
+    # 泛化话术的纯标点噪声不占确认表，但也不能静默删除：
+    # 标记为 HOLD + 原因，进待裁定区可复核。
     assert all(item.get('visibility') != 'hidden' for item in prepared)
-    assert all(item.get('publish_state') in (None, '', 'confirmed') for item in prepared)
+    assert all(item.get('publish_state') == 'hold' for item in prepared)
+    assert all(item.get('hold_reason') == 'quality:punctuation' for item in prepared)
 
 
 def test_normalize_review_issue_display_falls_back_to_description_when_suggestion_missing():

@@ -866,3 +866,16 @@ def test_t14_hold_issue_bypasses_pipeline_noise_and_threshold():
 
     assert len(issues) == 1
     assert issues[0].get("publish_state") == "hold"
+
+
+def test_report_location_display_translates_internal_sentinel():
+    issue = {"rule": "SPELL-001", "original_text": "alpha", "page_number": 3}
+
+    assert review_api._report_location_display(issue, "alpha", {}) == "全文（未定位到章节）"
+    assert review_api._report_location_display(
+        {"rule": "DOC-DUP-001", "original_text": "alpha"},
+        "alpha",
+        None,
+    ) == "全文（未定位到章节）"
+    # 有章节路径时原样透出，不受兜底文案影响
+    assert review_api._report_location_path_text("Safety > Symbols") == "Safety > Symbols"
