@@ -663,6 +663,10 @@ def extract_pdf(file_path):
             page_text = _join_page_blocks(text_blocks, page.rect.width)
             blocks.extend(page_blocks)
             page_texts.append(page_text)
+            raw_page_text = "\n".join(
+                block.text for block in text_blocks
+                if str(block.text or "").strip()
+            )
             text_without_images = "".join(block.text for block in text_blocks)
             page_area = max(float(page.rect.width or 0.0) * float(page.rect.height or 0.0), 1.0)
             text_area = sum(
@@ -680,6 +684,8 @@ def extract_pdf(file_path):
                 'garble_ratio': round(garble_chars / max(len(non_whitespace), 1), 4),
                 'char_count': len(text_without_images),
                 'line_count': len([line for line in text_without_images.splitlines() if line.strip()]),
+                'page_kind': '',
+                'page_kind_reason': '',
                 'image_block_count': sum(
                     1 for block in page_blocks if block.block_type == 'image'
                 ),
@@ -689,8 +695,52 @@ def extract_pdf(file_path):
                     for block_type in ('body', 'table', 'table_row', 'header', 'footer', 'caption', 'title', 'image')
                 },
                 'text': text_without_images,
+                'raw_text': raw_page_text,
                 'cleaned_text': clean_pdf_text(text_without_images),
             })
+
+        try:
+            from app.review_engine.page_kind import classify_page
+            table_counts: dict[int, int] = {}
+            table_rows: dict[int, int] = {}
+            table_areas: dict[int, float] = {}
+            page_areas = {
+                page_num + 1: max(
+                    float(page.rect.width or 0.0) * float(page.rect.height or 0.0),
+                    1.0,
+                )
+                for page_num, page in enumerate(pages)
+            }
+            for item in table_context:
+                page_number = int(item.get('page_number') or 0)
+                table_counts[page_number] = table_counts.get(page_number, 0) + 1
+                table_rows[page_number] = table_rows.get(page_number, 0) + int(item.get('rows') or 0)
+                bbox = item.get('bbox') or (0.0, 0.0, 0.0, 0.0)
+                try:
+                    x0, y0, x1, y1 = (float(value or 0.0) for value in bbox[:4])
+                    area_ratio = max(0.0, x1 - x0) * max(0.0, y1 - y0) / page_areas.get(page_number, 1.0)
+                except (TypeError, ValueError):
+                    area_ratio = 0.0
+                table_areas[page_number] = table_areas.get(page_number, 0.0) + area_ratio
+            for item in page_diagnostics:
+                page_number = int(item.get('page_number') or 0)
+                classification_text = str(
+                    item.get('raw_text') or item.get('text') or ''
+                )
+                page_kind, reason = classify_page(
+                    classification_text,
+                    block_counts=dict(item.get('block_types') or {}),
+                    line_count=int(item.get('line_count') or 0),
+                    table_context_count=table_counts.get(page_number, 0),
+                    table_row_count=table_rows.get(page_number, 0),
+                    table_area_ratio=min(1.0, table_areas.get(page_number, 0.0)),
+                )
+                item['page_kind'] = page_kind
+                item['page_kind_reason'] = reason
+        except Exception:
+            for item in page_diagnostics:
+                item.setdefault('page_kind', 'body')
+                item.setdefault('page_kind_reason', '')
 
         _attach_repeated_noise_ratio(page_diagnostics)
 

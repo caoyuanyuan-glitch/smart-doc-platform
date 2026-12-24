@@ -225,6 +225,8 @@ def test_pdf_image_placeholder_stays_out_of_page_text():
     assert "[IMAGE]" not in extracted["full_text"]
     assert extracted["page_diagnostics"][0]["image_block_count"] == 1
     assert extracted["page_diagnostics"][0]["image_block_ratio"] > 0
+    assert extracted["page_diagnostics"][0]["page_kind"] == "body"
+    assert "Real page text" in extracted["page_diagnostics"][0]["raw_text"]
 
 
 def test_pdf_table_context_is_collected_without_changing_page_text(tmp_path):

@@ -4555,6 +4555,62 @@ def _backfill_issue_page_numbers(issues, content):
     return filled
 
 
+def _page_kind_by_page(page_metadata):
+    kinds = {}
+    for page in (page_metadata or {}).get("pages") or []:
+        try:
+            page_no = int(page.get("page_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if page_no:
+            kinds[page_no] = str(page.get("page_kind") or "body")
+    return kinds
+
+
+def _apply_page_kind_policy(issues, page_metadata):
+    """Attach page kind and route region-inapplicable issues to HOLD.
+
+    Policy findings stay in the evaluation pool: this pass only annotates
+    ``position`` and changes publish state. TOC pages only run directory
+    integrity rules; table-heavy pages only retain terminology, units, and
+    numeric checks.
+    """
+    from app.review_engine.page_kind import (
+        normalize_page_kind,
+        page_kind_allows_rule,
+        page_kind_hold_reason,
+    )
+
+    kinds = _page_kind_by_page(page_metadata)
+    counts = {"visible": 0, "hold": 0}
+    for issue in issues or []:
+        page_no = _issue_page_number(issue, "")
+        if not page_no:
+            continue
+        kind = normalize_page_kind(kinds.get(int(page_no), "body"))
+        _normalize_issue_position_meta(
+            issue,
+            page_number=int(page_no),
+            page_kind=kind,
+            page_kind_reason=(
+                next(
+                    (
+                        page.get("page_kind_reason") or ""
+                        for page in (page_metadata or {}).get("pages") or []
+                        if int(page.get("page_number") or 0) == int(page_no)
+                    ),
+                    "",
+                )
+            ),
+        )
+        if page_kind_allows_rule(_issue_value(issue, "rule", ""), kind):
+            counts["visible"] += 1
+            continue
+        _mark_issue_hold(issue, page_kind_hold_reason(kind))
+        counts["hold"] += 1
+    return counts
+
+
 def _should_visual_verify_issue(issue, file_type):
     if str(file_type or '').lower() != 'pdf':
         return False
@@ -6226,12 +6282,30 @@ def _flatten_page_text(page_text):
     return "".join(flat_chars), flat_index
 
 
-def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
+def _table_row_snippet(raw, page_text, key):
+    """Restore one source line without flattening or joining table cells."""
+    source = str(page_text or "")
+    if not source:
+        return ""
+    for match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", source):
+        line = match.group(0)
+        if not line:
+            continue
+        line_key = re.sub(r"\s+", "", line).translate(_LOOKUP_TRANS).lower()
+        if line_key and key in line_key:
+            return line.rstrip("\r\n")
+        if match.end() >= len(source):
+            break
+    return ""
+
+
+def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX, page_kind="body"):
     """在该页文本里定位 raw 并扩展成完整句。
 
-    返回 (片段, 状态)：ok / exact / uncontrolled / missing
+    返回 (片段, 状态)：ok / exact / uncontrolled / missing / unreliable_region
     - exact：页面里确实有这个片段，但扩句不可靠（短引用、目录页、超预算），只显示原片段
     - missing：该页文本层找不到，报告不显示原文
+    - unreliable_region：目录/表格密集页，不适合做整句扩写
     """
     raw_text = _normalize_for_lookup(raw)
     if not raw_text:
@@ -6242,6 +6316,20 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX):
     key = re.sub(r"\s+", "", raw_text).translate(_LOOKUP_TRANS).lower()
     if not key or not flat_index:
         return raw_text, "uncontrolled"
+
+    from app.review_engine.page_kind import (
+        normalize_page_kind,
+        page_kind_is_unreliable_region,
+    )
+    if page_kind_is_unreliable_region(page_kind):
+        pos = flat.find(key)
+        if pos < 0:
+            return "", "missing"
+        if normalize_page_kind(page_kind) == "table_heavy":
+            restored = _table_row_snippet(raw_text, page_text, key)
+            if restored:
+                return restored, "unreliable_region"
+        return raw_text, "unreliable_region"
 
     pos = flat.find(key)
     if pos < 0 and len(key) > 20:
@@ -6366,6 +6454,7 @@ def _highlight_issue_context(issue, page_texts=None):
         return ''
 
     page_no = _issue_page_number(issue, None)
+    page_kind = str(_issue_meta(issue).get('page_kind') or 'body')
     page_text = ''
     if page_texts and page_no:
         try:
@@ -6375,7 +6464,7 @@ def _highlight_issue_context(issue, page_texts=None):
 
     rendered = []
     for raw in raw_values:
-        snippet, status = _backfill_snippet_from_page(raw, page_text)
+        snippet, status = _backfill_snippet_from_page(raw, page_text, page_kind=page_kind)
         if status == 'missing':
             rendered.append(
                 '<span class="context subtle" data-snippet-status="missing">'
@@ -6384,6 +6473,13 @@ def _highlight_issue_context(issue, page_texts=None):
             continue
         if status == 'uncontrolled':
             rendered.append(html_lib.escape(snippet))
+            continue
+        if status == 'unreliable_region':
+            rendered.append(
+                '<span class="context subtle" data-snippet-status="unreliable_region">'
+                + html_lib.escape(snippet)
+                + '</span>'
+            )
             continue
         escaped = html_lib.escape(snippet).replace('\n', ' ')
         rendered.append(_mark_original_in_snippet(escaped, raw))
@@ -6511,6 +6607,9 @@ def _extract_pdf_page_metadata(document, content: str, extracted: dict | None = 
     diagnostics["source_path"] = str(source_path) if source_path else ""
     block_counts_by_page: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     layout_signals_by_page: dict[int, dict] = {}
+    parsed_by_page: dict[int, dict] = {}
+    pages = _split_content_pages(content)
+    offsets = _page_offsets_from_pages(content)
     extracted = extracted if isinstance(extracted, dict) else None
     if source_path and source_path.exists():
         if extracted is None:
@@ -6523,6 +6622,11 @@ def _extract_pdf_page_metadata(document, content: str, extracted: dict | None = 
                 page_num = int(getattr(block, "page_num", 0) or 0) + 1
                 block_type = str(getattr(block, "block_type", "body") or "body")
                 block_counts_by_page[page_num][block_type] += 1
+            parsed_by_page = {
+                int(item.get("page_number") or 0): item
+                for item in (extracted.get("page_diagnostics") or [])
+                if int(item.get("page_number") or 0) > 0
+            }
             diagnostics["source"] = "pdf_blocks"
         try:
             from app.review_engine.pdf_layout_signals import collect_pdf_layout_signals
@@ -6531,12 +6635,23 @@ def _extract_pdf_page_metadata(document, content: str, extracted: dict | None = 
             if not diagnostics.get("error"):
                 diagnostics["error"] = str(exc)[:200]
 
-    pages = _split_content_pages(content)
-    offsets = _page_offsets_from_pages(content)
     page_records = []
     for index, page_text in enumerate(pages, start=1):
         lines = [line.strip() for line in str(page_text or "").splitlines() if line.strip()]
         block_counts = dict(block_counts_by_page.get(index) or {})
+        parsed_page = parsed_by_page.get(index) or {}
+        page_kind = str(parsed_page.get("page_kind") or "")
+        page_kind_reason = str(parsed_page.get("page_kind_reason") or "")
+        if not page_kind:
+            try:
+                from app.review_engine.page_kind import classify_page
+                page_kind, page_kind_reason = classify_page(
+                    str(parsed_page.get("raw_text") or page_text or ""),
+                    block_counts=block_counts,
+                    line_count=len(lines),
+                )
+            except Exception:
+                page_kind, page_kind_reason = "body", ""
         table_like_lines = [line for line in lines if " | " in line or "  |  " in line]
         footer_candidates = lines[-4:] if lines else []
         start, end = offsets[index - 1]
@@ -6547,6 +6662,8 @@ def _extract_pdf_page_metadata(document, content: str, extracted: dict | None = 
             "char_count": len(page_text),
             "line_count": len(lines),
             "block_counts": block_counts,
+            "page_kind": page_kind,
+            "page_kind_reason": page_kind_reason,
             "table_like_line_count": len(table_like_lines),
             "footer_preview": footer_candidates,
             "text_preview": _compact_page_preview(page_text),
@@ -6637,6 +6754,8 @@ def _collect_pdf_suspicious_pages(page_metadata: dict) -> dict:
             candidates.append({
                 "page_number": page.get("page_number"),
                 "reasons": sorted(set(reasons)),
+                "page_kind": page.get("page_kind") or "body",
+                "page_kind_reason": page.get("page_kind_reason") or "",
                 "char_start": page.get("char_start"),
                 "char_end": page.get("char_end"),
                 "text_preview": page.get("text_preview"),
@@ -7837,6 +7956,7 @@ def _report_issue_to_dict(issue):
         )
     if payload.get('hold_reason') in (None, ''):
         payload['hold_reason'] = meta.get('hold_reason') or ''
+    payload['page_kind'] = str(meta.get('page_kind') or 'body')
     page_number = payload.get('page_number') or meta.get('page_number') or meta.get('page') or meta.get('page_no')
     try:
         payload['page_number'] = int(page_number) if page_number not in (None, '') else None
@@ -8273,8 +8393,9 @@ def _report_issue_has_missing_snippet(issue, page_texts):
     if not page_no:
         return False
     page_text = page_texts.get(int(page_no), '') if isinstance(page_texts, dict) else ''
+    page_kind = str(_issue_meta(issue).get('page_kind') or 'body')
     for raw in raw_values:
-        _, status = _backfill_snippet_from_page(raw, page_text)
+        _, status = _backfill_snippet_from_page(raw, page_text, page_kind=page_kind)
         if status == 'missing':
             return True
     return False
@@ -8381,6 +8502,8 @@ _HOLD_REASON_LABELS = {
     'style:subjective_rewrite': '风格改写建议，未计入确认问题',
     'page_quota': '超出每页可见配额，未展开，待人工裁定',
     'snippet:missing': '文本层缺失，需人工看图',
+    'region:toc': '来自目录页的非目录问题，已隔离，待人工确认',
+    'region:table_heavy': '来自表格密集页的非术语/单位/数值问题，已隔离，待人工确认',
 }
 
 
@@ -8401,6 +8524,7 @@ def _hold_reason_label(issue):
         ('ai:', 'AI 建议默认待人工裁定'),
         ('quality:', '低价值提示，待人工确认'),
         ('snippet:', '文本层缺失，需人工看图'),
+        ('region:', '来自非正文区域，已隔离，待人工确认'),
         ('page_quota', '超出每页可见配额，未展开，待人工裁定'),
     ):
         if raw.startswith(prefix):
@@ -16390,7 +16514,14 @@ def _display_issues_for_review(issues: list) -> list:
     return _review_issues_for_display(issues)
 
 
-def _run_page_level_review(review_id: int, content: str, existing_issues: list, document_name: str = "", stats_out: dict | None = None) -> list:
+def _run_page_level_review(
+    review_id: int,
+    content: str,
+    existing_issues: list,
+    document_name: str = "",
+    stats_out: dict | None = None,
+    page_kinds: dict[int, str] | None = None,
+) -> list:
     """逐页 LLM 送审（规则号 AI-PAGE-REVIEW，2026-12-09）。
 
     与离线 88% 实测配置对齐：单页 ≤8 条、单文档默认封顶 24 条（可由环境变量调整）、
@@ -16422,6 +16553,15 @@ def _run_page_level_review(review_id: int, content: str, existing_issues: list, 
     if len(pages) < 2:
         stats.update({"enabled": False, "error": "not_paginated", "issues_total": 0})
         return []
+    page_kinds = {
+        int(page_no): str(kind or "body")
+        for page_no, kind in (page_kinds or {}).items()
+    } if isinstance(page_kinds, dict) else {}
+    if page_kinds:
+        pages = [
+            "" if page_kinds.get(index, "body") in {"toc", "cover", "table_heavy"} else page
+            for index, page in enumerate(pages, start=1)
+        ]
     try:
         max_pages = int(os.getenv("REVIEW_PAGE_MAX_PAGES", "0") or 0)
     except ValueError:
@@ -17256,6 +17396,8 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填(去重前): {filled} 条")
+            region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
+            print(f"[审核] 非正文区策略: 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
 
         if (
             _page_review_enabled()
@@ -17267,6 +17409,7 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 page_review_stats["placement"] = "before_finalize"
                 _fused_issues = _run_page_level_review(
                     review_id, content, issues, document.filename or '', stats_out=page_review_stats,
+                    page_kinds=_page_kind_by_page(pdf_page_metadata),
                 )
                 if _fused_issues:
                     issues.extend(_fused_issues)
@@ -17297,6 +17440,8 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
+            region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
+            print(f"[审核] 非正文区策略(终检): 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
 
         if (
             _page_review_enabled()
@@ -17308,10 +17453,12 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 page_review_stats["placement"] = "after_finalize"
                 page_level_issues = _run_page_level_review(
                     review_id, content, issues, document.filename or '', stats_out=page_review_stats,
+                    page_kinds=_page_kind_by_page(pdf_page_metadata),
                 )
                 if page_level_issues:
                     print(f"[审核] 逐页送审新增问题: {len(page_level_issues)} 个（规则 AI-PAGE-REVIEW）")
                     issues.extend(page_level_issues)
+                _apply_page_kind_policy(issues, pdf_page_metadata)
             except Exception as page_level_err:
                 print(f"[审核] 逐页送审失败(非致命): {page_level_err}")
         if page_review_stats:
