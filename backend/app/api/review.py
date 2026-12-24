@@ -6949,6 +6949,46 @@ def _attach_snippet_anchors(issues, content):
     return issues
 
 
+def _cluster_occurrences_html(issue, content="", section_index=None):
+    """聚合问题逐处位置：聚类把 N 处并成一条后，卡片上要能看到每一处在哪。
+
+    位置来自 _cluster_merge_issues 写入的 position.positions（page/chapter/quote），
+    不重新扫描全文，因此不增加报告生成耗时。
+    """
+    meta = _issue_meta(issue)
+    positions = meta.get("positions") or []
+    if not isinstance(positions, list) or len(positions) < 2:
+        return ""
+    rows = []
+    for entry in positions[:20]:
+        if not isinstance(entry, dict):
+            continue
+        page = entry.get("page") or ""
+        chapter = str(entry.get("chapter") or "").strip()
+        quote = str(entry.get("quote") or "").strip()
+        label = []
+        if page:
+            label.append(f"p{page}")
+        if chapter:
+            label.append(chapter)
+        meta_text = " · ".join(label)
+        rows.append(
+            '<li>'
+            f'<span class="occ-pos">{html_lib.escape(meta_text or "位置未知")}</span>'
+            f'<span class="occ-quote">{html_lib.escape(quote[:120])}</span>'
+            '</li>'
+        )
+    if not rows:
+        return ""
+    total = len(positions)
+    more = f"（仅列前 {len(rows)} 处）" if total > len(rows) else ""
+    return (
+        '<details class="issue-occurrences">'
+        f'<summary>同类问题 {total} 处{more} · 逐处位置</summary>'
+        f'<ul>{"".join(rows)}</ul></details>'
+    )
+
+
 def _issue_context_html(issue, content, radius=_SNIPPET_CONTEXT_RADIUS):
     """原文前后文：报告里直接给可读上下文，避免只看到一个孤立片段。"""
     start, end = _parse_issue_position(_issue_value(issue, "position", ""))
@@ -11213,6 +11253,12 @@ def _generate_review_html_content(review, doc, issues):
         .context-before, .context-after {{ color: #555; }}
         .ctx-hit {{ background: #fff3bf; font-weight: 600; padding: 0 2px; border-radius: 3px; }}
         .issue-desc-more {{ margin-top: 4px; color: #555; font-size: 13px; }}
+        .issue-occurrences {{ margin-top: 6px; font-size: 13px; }}
+        .issue-occurrences summary {{ cursor: pointer; color: #2f76c9; }}
+        .issue-occurrences ul {{ margin: 6px 0 0; padding-left: 18px; }}
+        .issue-occurrences li {{ margin: 2px 0; }}
+        .occ-pos {{ color: #606266; margin-right: 8px; font-weight: 600; }}
+        .occ-quote {{ color: #444; font-family: 'Courier New', monospace; }}
         .issue-desc-more summary {{ cursor: pointer; color: #2f76c9; }}
         .ctx-ellipsis {{ color: #98a2b3; margin: 0 3px; }}
         .problem-highlight {{ color: #d93025; background: #fff1f0; font-weight: 700; padding: 1px 3px; border-radius: 3px; }}
@@ -11386,6 +11432,7 @@ def _generate_review_html_content(review, doc, issues):
             <div class="issue-field"{_report_location_title_attr(issue, content, section_index)}><span class="issue-label">位置:</span> {html_lib.escape(_report_location_display(issue, content, section_index))}</div>
             {_snippet_field_html(issue, page_texts)}
             {_issue_context_html(issue, content)}
+            {_cluster_occurrences_html(issue, content, section_index)}
             {_location_status_html(issue)}
             <div class="issue-field"><span class="issue-label">问题说明:</span> {desc_html}</div>
             <div class="issue-field"><span class="issue-label">审核依据:</span> {html_lib.escape(_issue_value(issue, 'audit_basis', '-') or '-')}</div>
