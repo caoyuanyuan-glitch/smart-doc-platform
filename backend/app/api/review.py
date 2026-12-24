@@ -6156,10 +6156,17 @@ def _pick_section_title(titles, issue, content, page_no):
 _PDF_TEXT_CACHE = {}
 _PDF_TEXT_CACHE_MAX = 8
 _PRIVATE_USE_RE = re.compile(r"[\uf000-\uf8ff]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 _DOT_LEADER_RE = re.compile(r"[.·…]{2,}")
-_SNIPPET_LEFT = 50
-_SNIPPET_RIGHT = 160
-_SNIPPET_MAX = 320
+_SOFT_HYPHEN = "\u00ad"
+_SNIPPET_SENTENCE_MAX = 200
+_SNIPPET_WINDOW_LEFT = 60
+_SNIPPET_WINDOW_RIGHT = 90
+_SNIPPET_UNIQUE_MAX = 240
+_SNIPPET_SEARCH_MAX = 320
+_SNIPPET_MIN_LENGTH = 40
+_SNIPPET_MAX = _SNIPPET_UNIQUE_MAX
+_BULLET_CHARS = "\uf097\uf0b7\u2022\u25cf\u25aa\u25a0"
 
 
 def _build_pdf_page_texts(document):
@@ -6190,10 +6197,25 @@ def _build_pdf_page_texts(document):
 
 
 def _normalize_for_lookup(text):
-    value = _PRIVATE_USE_RE.sub("", str(text or ""))
+    value = str(text or "").replace(_SOFT_HYPHEN, "")
+    value = _PRIVATE_USE_RE.sub("", value)
+    value = _CONTROL_CHAR_RE.sub("", value)
     value = value.replace("\u00a0", " ").replace("\u3000", " ")
     value = _DOT_LEADER_RE.sub(" ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def _clean_snippet_text(text):
+    value = str(text or "").replace(_SOFT_HYPHEN, "")
+    value = _PRIVATE_USE_RE.sub("", value)
+    value = _CONTROL_CHAR_RE.sub("", value)
+    value = value.replace("\u00a0", " ").replace("\u3000", " ")
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _snippet_lookup_key(text):
+    normalized = _normalize_for_lookup(text)
+    return re.sub(r"\s+", "", normalized).translate(_LOOKUP_TRANS).lower()
 
 
 _LOOKUP_TRANS = str.maketrans({
@@ -6201,9 +6223,6 @@ _LOOKUP_TRANS = str.maketrans({
     "\uff05": "%", "\uff0c": ",", "\uff1a": ":", "\uff1b": ";",
     "\uff08": "(", "\uff09": ")", "\u3001": ",",
 })
-_SNIPPET_BUDGET_BASE = 60
-_SNIPPET_BUDGET_RATIO = 4
-_SNIPPET_BUDGET_WORD = 200
 
 
 
@@ -6275,7 +6294,9 @@ def _flatten_page_text(page_text):
     flat_chars = []
     flat_index = []
     for i, ch in enumerate(str(page_text or "")):
-        if ch.isspace():
+        if ch.isspace() or ch == _SOFT_HYPHEN:
+            continue
+        if "\ue000" <= ch <= "\uf8ff" or _CONTROL_CHAR_RE.match(ch):
             continue
         flat_chars.append(ch.translate(_LOOKUP_TRANS).lower())
         flat_index.append(i)
@@ -6291,7 +6312,7 @@ def _table_row_snippet(raw, page_text, key):
         line = match.group(0)
         if not line:
             continue
-        line_key = re.sub(r"\s+", "", line).translate(_LOOKUP_TRANS).lower()
+        line_key = _snippet_lookup_key(line)
         if line_key and key in line_key:
             return line.rstrip("\r\n")
         if match.end() >= len(source):
@@ -6299,23 +6320,192 @@ def _table_row_snippet(raw, page_text, key):
     return ""
 
 
-def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX, page_kind="body"):
-    """在该页文本里定位 raw 并扩展成完整句。
+def _newline_before_bullet(text, index):
+    if index < 0 or index >= len(text) or text[index] != "\n":
+        return False
+    cursor = index + 1
+    while cursor < len(text) and text[cursor] in " \t\r\n":
+        cursor += 1
+    if cursor >= len(text):
+        return False
+    return bool(
+        text[cursor] in _BULLET_CHARS
+        or text.startswith(("- ", "* "), cursor)
+    )
 
-    返回 (片段, 状态)：ok / exact / uncontrolled / missing / unreliable_region
-    - exact：页面里确实有这个片段，但扩句不可靠（短引用、目录页、超预算），只显示原片段
-    - missing：该页文本层找不到，报告不显示原文
-    - unreliable_region：目录/表格密集页，不适合做整句扩写
-    """
-    raw_text = _normalize_for_lookup(raw)
+
+def _is_snippet_sentence_end(text, index):
+    if _is_sentence_end_at(text, index) or _newline_before_bullet(text, index):
+        return True
+    return False
+
+
+def _snippet_sentence_bounds(page_text, start, end, header_end):
+    left_limit = header_end if header_end and start >= header_end else 0
+    left = start
+    while left > left_limit:
+        if _is_snippet_sentence_end(page_text, left - 1):
+            break
+        left -= 1
+    left_boundary = left <= left_limit or _is_snippet_sentence_end(page_text, left - 1)
+
+    right = end
+    right_boundary = end > start and _is_snippet_sentence_end(page_text, end - 1)
+    if not right_boundary:
+        while right < len(page_text):
+            right += 1
+            if _is_snippet_sentence_end(page_text, right - 1):
+                right_boundary = True
+                break
+    return left, right, left_boundary, right_boundary
+
+
+def _snippet_window_bounds(page_text, start, end, header_end):
+    left_limit = header_end if header_end and start >= header_end else 0
+    left = max(left_limit, start - _SNIPPET_WINDOW_LEFT)
+    while (
+        left > left_limit
+        and left < start
+        and _is_word_char(page_text[left - 1])
+        and _is_word_char(page_text[left])
+    ):
+        left -= 1
+    right = min(len(page_text), end + _SNIPPET_WINDOW_RIGHT)
+    while (
+        right < len(page_text)
+        and right > end
+        and _is_word_char(page_text[right - 1])
+        and _is_word_char(page_text[right])
+    ):
+        right += 1
+    return left, right
+
+
+def _document_page_text_values(page_text, document_texts):
+    if isinstance(document_texts, dict):
+        values = [str(value or "") for value in document_texts.values()]
+    elif isinstance(document_texts, (list, tuple)):
+        values = [str(value or "") for value in document_texts]
+    elif isinstance(document_texts, str) and document_texts:
+        values = [document_texts]
+    else:
+        values = [str(page_text or "")]
+    return values
+
+
+def _snippet_occurrence_count(snippet, page_text, document_texts=None):
+    needle_key = _snippet_lookup_key(snippet)
+    if not needle_key:
+        return 0
+    count = 0
+    for value in _document_page_text_values(page_text, document_texts):
+        haystack_key = _snippet_lookup_key(value)
+        if not haystack_key:
+            continue
+        cursor = 0
+        while True:
+            found = haystack_key.find(needle_key, cursor)
+            if found < 0:
+                break
+            count += 1
+            cursor = found + 1
+    return count
+
+
+def _expand_snippet_span(page_text, left, right, header_end, max_len):
+    current_len = right - left
+    if current_len >= max_len:
+        return left, right
+    target_len = min(max_len, current_len + 40)
+    extra = target_len - current_len
+    left_limit = header_end if header_end and left >= header_end else 0
+    left_extra = min(extra // 2, left - left_limit)
+    right_extra = min(extra - left_extra, len(page_text) - right)
+    remaining = extra - left_extra - right_extra
+    if remaining:
+        add_left = min(remaining, left - left_limit - left_extra)
+        left_extra += add_left
+        remaining -= add_left
+        right_extra += min(remaining, len(page_text) - right - right_extra)
+
+    new_left = left - left_extra
+    while (
+        new_left < left
+        and _is_word_char(page_text[new_left - 1])
+        and _is_word_char(page_text[new_left])
+    ):
+        new_left += 1
+    new_right = right + right_extra
+    while (
+        new_right > right
+        and new_right < len(page_text)
+        and _is_word_char(page_text[new_right - 1])
+        and _is_word_char(page_text[new_right])
+    ):
+        new_right -= 1
+    if new_left == left and new_right == right:
+        return left, right
+    return new_left, new_right
+
+
+def _backfill_snippet_details(
+    raw,
+    page_text,
+    max_len=_SNIPPET_MAX,
+    page_kind="body",
+    document_texts=None,
+):
+    """Build a searchable snippet and its status for one issue."""
+    raw_text = _clean_snippet_text(raw)
     if not raw_text:
-        return "", "missing"
+        return {
+            "snippet": "",
+            "status": "missing",
+            "occurrences": 0,
+            "search_text": "",
+            "left_cut": False,
+            "right_cut": False,
+        }
     if not page_text:
-        return raw_text, "uncontrolled"
+        if document_texts:
+            return {
+                "snippet": "",
+                "status": "missing",
+                "occurrences": 0,
+                "search_text": "",
+                "left_cut": False,
+                "right_cut": False,
+            }
+        fallback_status = (
+            "sentence"
+            if len(raw_text) >= _SNIPPET_MIN_LENGTH
+            and _is_sentence_end_at(raw_text, len(raw_text) - 1)
+            else "window"
+            if len(raw_text) >= _SNIPPET_MIN_LENGTH
+            else "too_short"
+        )
+        return {
+            "snippet": raw_text,
+            "status": fallback_status,
+            "occurrences": _snippet_occurrence_count(
+                raw_text, page_text, document_texts
+            ),
+            "search_text": raw_text,
+            "left_cut": False,
+            "right_cut": False,
+        }
+
+    key = _snippet_lookup_key(raw_text)
     flat, flat_index = _flatten_page_text(page_text)
-    key = re.sub(r"\s+", "", raw_text).translate(_LOOKUP_TRANS).lower()
     if not key or not flat_index:
-        return raw_text, "uncontrolled"
+        return {
+            "snippet": "",
+            "status": "missing",
+            "occurrences": 0,
+            "search_text": "",
+            "left_cut": False,
+            "right_cut": False,
+        }
 
     from app.review_engine.page_kind import (
         normalize_page_kind,
@@ -6324,12 +6514,39 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX, page_kind=
     if page_kind_is_unreliable_region(page_kind):
         pos = flat.find(key)
         if pos < 0:
-            return "", "missing"
+            return {
+                "snippet": "",
+                "status": "missing",
+                "occurrences": 0,
+                "search_text": "",
+                "left_cut": False,
+                "right_cut": False,
+            }
         if normalize_page_kind(page_kind) == "table_heavy":
             restored = _table_row_snippet(raw_text, page_text, key)
             if restored:
-                return restored, "unreliable_region"
-        return raw_text, "unreliable_region"
+                restored = _clean_snippet_text(restored)
+                return {
+                    "snippet": restored,
+                    "status": "unreliable_region",
+                    "occurrences": _snippet_occurrence_count(
+                        raw_text, page_text, document_texts
+                    ),
+                    "search_text": raw_text,
+                    "table_search": True,
+                    "left_cut": False,
+                    "right_cut": False,
+                }
+        return {
+            "snippet": raw_text,
+            "status": "unreliable_region",
+            "occurrences": _snippet_occurrence_count(
+                raw_text, page_text, document_texts
+            ),
+            "search_text": raw_text,
+            "left_cut": False,
+            "right_cut": False,
+        }
 
     pos = flat.find(key)
     if pos < 0 and len(key) > 20:
@@ -6340,104 +6557,228 @@ def _backfill_snippet_from_page(raw, page_text, max_len=_SNIPPET_MAX, page_kind=
             pos = flat.find(core)
             key = core
     if pos < 0:
-        return "", "missing"
+        return {
+            "snippet": "",
+            "status": "missing",
+            "occurrences": 0,
+            "search_text": "",
+            "left_cut": False,
+            "right_cut": False,
+        }
 
-    # 若命中落在页首运行页眉（页码+章节名）里，跳过页眉后在正文重新定位，
-    # 否则片段会被扩成 "01 Safety This chapter ..."。
     header_end = _running_header_end(page_text)
     if header_end:
         while pos >= 0 and flat_index[pos] < header_end:
             pos = flat.find(key, pos + len(key))
         if pos < 0:
-            # 正文里找不到，说明该引用本身就是页眉标题：直接原样展示，不扩句。
-            return raw_text, "exact"
-
-    # 原文本身已经是完整句：页面里确认存在后原样展示，不去改写它。
-    if len(raw_text) >= 20 and _is_sentence_end_at(raw_text, len(raw_text) - 1):
-        return raw_text, "exact"
+            status = "too_short" if len(raw_text) < _SNIPPET_MIN_LENGTH else "sentence"
+            return {
+                "snippet": raw_text,
+                "status": status,
+                "occurrences": _snippet_occurrence_count(
+                    raw_text, page_text, document_texts
+                ),
+                "search_text": raw_text,
+                "left_cut": False,
+                "right_cut": False,
+            }
 
     start = flat_index[pos]
     end = flat_index[min(pos + len(key) - 1, len(flat_index) - 1)] + 1
-
-    left = start
-    left_limit = max(0, start - _SNIPPET_LEFT)
-    # 页首运行页眉（页码+章节名）不应拼进正文片段：把左扩下限钳到页眉之后。
-    if header_end and start >= header_end:
-        left_limit = max(left_limit, header_end)
-    while left > left_limit:
-        if _is_sentence_end_at(page_text, left - 1):
-            break
-        left -= 1
-    # 左扩若停在预算上限（没遇到句界），说明句子过长；此时退到最近的空白，
-    # 避免从单词中间截断（"Open" 被切成 "en"/"Op"）。
-    if left == left_limit and left > 0:
-        while left < start and not page_text[left - 1].isspace():
-            left += 1
-        while left < start and page_text[left].isspace():
-            left += 1
-
-    right = end
-    right_limit = min(len(page_text), end + _SNIPPET_RIGHT)
-    while right < right_limit:
-        ch = page_text[right]
-        right += 1
-        if _is_sentence_end_at(page_text, right - 1):
-            break
-    # 右扩若停在预算上限，退到最近的词边界，避免截断单词。
-    if right == right_limit and right < len(page_text):
-        while right > end and not page_text[right - 1].isspace():
-            right -= 1
-        if right <= end:
-            right = min(len(page_text), right_limit)
-
-    snippet = re.sub(r"\s+", " ", page_text[left:right]).strip()
-    if not snippet:
-        return raw_text, "exact"
-    # 自校验：扩出来的句子必须真的包含原片段，否则说明定位跑偏
-    #（实测 p17/p64 出现过扩到相邻段落的情况），宁可只显示原片段。
-    flat_snippet = re.sub(r"\s+", "", snippet).translate(_LOOKUP_TRANS).lower()
-    if key not in flat_snippet:
-        return raw_text, "exact"
-    # 扩句预算：目录页、表格密集页会把短引用扩成一大段无关内容，
-    # 宁可只显示原片段，也不拿新错误换旧错误。
-    # 纯英文/数字的单词型片段（openssl、10GB、Q.G）本身没有语义完整性，必须扩句；
-    # 中文短引用（表 11）在目录页会被扩成整段目录，保持收紧。
-    compact = re.sub(r"\s+", "", raw_text)
-    if re.fullmatch(r"[A-Za-z0-9._\-/]{2,12}", compact):
-        budget = _SNIPPET_BUDGET_WORD
+    sentence_left, sentence_right, left_boundary, right_boundary = (
+        _snippet_sentence_bounds(page_text, start, end, header_end)
+    )
+    sentence_snippet = _clean_snippet_text(page_text[sentence_left:sentence_right])
+    use_sentence = (
+        left_boundary
+        and right_boundary
+        and len(sentence_snippet) <= _SNIPPET_SENTENCE_MAX
+        and key in _snippet_lookup_key(sentence_snippet)
+    )
+    if use_sentence:
+        left, right = sentence_left, sentence_right
+        status = "sentence"
+        left_cut = False
+        right_cut = False
     else:
-        budget = max(_SNIPPET_BUDGET_BASE, len(raw_text) * _SNIPPET_BUDGET_RATIO + 40)
-    if len(snippet) > budget:
-        return raw_text, "exact"
-    if len(snippet) > max_len:
-        snippet = snippet[:max_len].rstrip() + "\u2026"
-    status = "exact" if snippet == raw_text else "ok"
-    return snippet, status
+        left, right = _snippet_window_bounds(page_text, start, end, header_end)
+        status = "window"
+        left_limit = header_end if header_end and start >= header_end else 0
+        left_cut = left > left_limit
+        right_cut = right < len(page_text)
 
+    snippet = _clean_snippet_text(page_text[left:right])
+    if not snippet or key not in _snippet_lookup_key(snippet):
+        return {
+            "snippet": "",
+            "status": "missing",
+            "occurrences": 0,
+            "search_text": "",
+            "left_cut": False,
+            "right_cut": False,
+        }
 
-def _mark_original_in_snippet(escaped_snippet, raw):
-    """在回填出的整句里把被指出的原片段标红。"""
-    needle = html_lib.escape(re.sub(r"\s+", " ", _normalize_for_lookup(raw)))
-    if not needle:
-        return escaped_snippet
-    parts = [re.escape(piece) for piece in needle.split(" ") if piece]
-    if not parts:
-        return escaped_snippet
-    pattern = r"\s*".join(parts)
-    # 片段被吞进更长的词里（c -v 落在 zarc -v、Q.G 落在 FASTQ.GZ）时不标红，
-    # 否则读者会以为标错了位置；此时整句照常展示。
-    guarded = "(?<![A-Za-z0-9])(" + pattern + ")(?![A-Za-z0-9])"
-    try:
-        marked = re.sub(
-            guarded,
-            r'<span class="problem-highlight">\1</span>',
-            escaped_snippet,
-            count=1,
-            flags=re.IGNORECASE,
+    occurrences = _snippet_occurrence_count(snippet, page_text, document_texts)
+    while occurrences > 1 and (right - left) < max_len:
+        new_left, new_right = _expand_snippet_span(
+            page_text, left, right, header_end, max_len
         )
-        return marked
-    except re.error:
-        return escaped_snippet
+        if new_left == left and new_right == right:
+            break
+        candidate = _clean_snippet_text(page_text[new_left:new_right])
+        if not candidate or key not in _snippet_lookup_key(candidate):
+            break
+        left, right = new_left, new_right
+        snippet = candidate
+        occurrences = _snippet_occurrence_count(snippet, page_text, document_texts)
+        if status == "sentence":
+            status = "window"
+            left_limit = header_end if header_end and start >= header_end else 0
+            left_cut = left > left_limit
+            right_cut = right < len(page_text)
+
+    if status != "unreliable_region" and len(snippet) < _SNIPPET_MIN_LENGTH:
+        status = "too_short"
+
+    search_text = snippet
+    if occurrences > 1 and len(snippet) < _SNIPPET_SEARCH_MAX:
+        search_left, search_right = left, right
+        while (
+            _snippet_occurrence_count(search_text, page_text, document_texts) > 1
+            and (search_right - search_left) < _SNIPPET_SEARCH_MAX
+        ):
+            new_left, new_right = _expand_snippet_span(
+                page_text,
+                search_left,
+                search_right,
+                header_end,
+                _SNIPPET_SEARCH_MAX,
+            )
+            if new_left == search_left and new_right == search_right:
+                break
+            candidate = _clean_snippet_text(page_text[new_left:new_right])
+            if not candidate or key not in _snippet_lookup_key(candidate):
+                break
+            search_left, search_right = new_left, new_right
+            search_text = candidate
+
+    return {
+        "snippet": snippet,
+        "status": status,
+        "occurrences": occurrences,
+        "search_text": search_text,
+        "left_cut": left_cut,
+        "right_cut": right_cut,
+    }
+
+
+def _backfill_snippet_from_page(
+    raw,
+    page_text,
+    max_len=_SNIPPET_MAX,
+    page_kind="body",
+    document_texts=None,
+):
+    """Return ``(snippet, status)`` for tests and non-HTML callers."""
+    details = _backfill_snippet_details(
+        raw,
+        page_text,
+        max_len=max_len,
+        page_kind=page_kind,
+        document_texts=document_texts,
+    )
+    return details["snippet"], details["status"]
+
+
+def _split_snippet_context(snippet, raw):
+    """Split one source snippet around the exact source spelling of the hit."""
+    snippet = str(snippet or "")
+    raw = str(raw or "")
+    if not snippet or not raw:
+        return snippet, "", ""
+    key = _snippet_lookup_key(raw)
+    if not key:
+        return snippet, "", ""
+    flat, flat_index = _flatten_page_text(snippet)
+    pos = flat.find(key)
+    if pos < 0:
+        core = key.strip(".,;:()[]{}\"'")
+        if core and core != key:
+            pos = flat.find(core)
+            key = core
+    if pos < 0 or not flat_index:
+        return snippet, "", ""
+    start = flat_index[pos]
+    end = flat_index[min(pos + len(key) - 1, len(flat_index) - 1)] + 1
+    return snippet[:start], snippet[start:end], snippet[end:]
+
+
+def _snippet_copy_button_html(copy_text, label="复制"):
+    return (
+        f'<button type="button" class="snippet-copy-btn" '
+        f'data-copy-text="{html_lib.escape(str(copy_text or ""), quote=True)}">'
+        f'{html_lib.escape(label)}</button>'
+    )
+
+
+def _render_snippet_detail(details, raw):
+    snippet = str(details.get("snippet") or "")
+    status = str(details.get("status") or "missing")
+    if status == "missing" or not snippet:
+        return (
+            '<span class="context subtle" data-snippet-status="missing">'
+            '文本层缺失，需人工看图</span>'
+        )
+    before, hit, after = _split_snippet_context(snippet, raw)
+    if hit:
+        copy_html = (
+            f'<span class="context-before">{html_lib.escape(before)}</span>'
+            f'<mark class="problem-highlight">{html_lib.escape(hit)}</mark>'
+            f'<span class="context-after">{html_lib.escape(after)}</span>'
+        )
+    else:
+        copy_html = (
+            f'<span class="context-before">{html_lib.escape(snippet)}</span>'
+            '<mark class="problem-highlight"></mark>'
+            '<span class="context-after"></span>'
+        )
+    if status == "unreliable_region":
+        search_text = str(details.get("search_text") or raw or "")
+        search_html = ""
+        if search_text and (
+            details.get("table_search") or search_text != snippet
+        ):
+            search_label = (
+                "单元格搜索串" if details.get("table_search") else "搜索串"
+            )
+            search_html = (
+                '<span class="snippet-search-note">'
+                f'{search_label}：'
+                f'<span class="snippet-search-text">{html_lib.escape(search_text)}</span> '
+                f'{_snippet_copy_button_html(search_text, "复制搜索串")}</span>'
+            )
+        return (
+            '<span class="context subtle snippet-box" '
+            f'data-snippet-status="unreliable_region">'
+            f'<span class="ctx-copy">{copy_html}</span></span> '
+            f'{_snippet_copy_button_html(snippet)}'
+            f'{search_html}'
+        )
+
+    left_ellipsis = (
+        '<span class="ctx-ellipsis" aria-hidden="true">…</span>'
+        if details.get("left_cut") else ""
+    )
+    right_ellipsis = (
+        '<span class="ctx-ellipsis" aria-hidden="true">…</span>'
+        if details.get("right_cut") else ""
+    )
+    return (
+        f'<span class="context snippet-box" data-snippet-status="{status}">'
+        f'{left_ellipsis}<span class="ctx-copy">{copy_html}</span>'
+        f'{right_ellipsis}</span> '
+        f'{_snippet_copy_button_html(snippet)}'
+    )
 
 
 def _highlight_issue_context(issue, page_texts=None):
@@ -6462,27 +6803,27 @@ def _highlight_issue_context(issue, page_texts=None):
         except (TypeError, ValueError):
             page_text = ''
 
+    document_texts = page_texts if isinstance(page_texts, dict) and page_no else None
     rendered = []
     for raw in raw_values:
-        snippet, status = _backfill_snippet_from_page(raw, page_text, page_kind=page_kind)
-        if status == 'missing':
-            rendered.append(
-                '<span class="context subtle" data-snippet-status="missing">'
-                '文本层缺失，需人工看图</span>'
+        details = _backfill_snippet_details(
+            raw,
+            page_text,
+            page_kind=page_kind,
+            document_texts=document_texts,
+        )
+        parts = [_render_snippet_detail(details, raw)]
+        occurrences = int(details.get("occurrences") or 0)
+        if occurrences > 1 and details.get("snippet"):
+            search_text = str(details.get("search_text") or details.get("snippet") or "")
+            parts.append(
+                '<span class="snippet-search-note" '
+                f'data-snippet-occurrences="{occurrences}">'
+                f'该片段在文中出现 {occurrences} 次；可复制搜索串：'
+                f'<span class="snippet-search-text">{html_lib.escape(search_text)}</span> '
+                f'{_snippet_copy_button_html(search_text, "复制搜索串")}</span>'
             )
-            continue
-        if status == 'uncontrolled':
-            rendered.append(html_lib.escape(snippet))
-            continue
-        if status == 'unreliable_region':
-            rendered.append(
-                '<span class="context subtle" data-snippet-status="unreliable_region">'
-                + html_lib.escape(snippet)
-                + '</span>'
-            )
-            continue
-        escaped = html_lib.escape(snippet).replace('\n', ' ')
-        rendered.append(_mark_original_in_snippet(escaped, raw))
+        rendered.append("".join(parts))
     return '<br>'.join(rendered)
 
 
@@ -6492,12 +6833,45 @@ def _snippet_field_html(issue, page_texts=None):
     if snippet:
         return (
             '<div class="issue-field"><span class="issue-label">原文片段:</span>'
-            f' <span class="context">{snippet}</span></div>'
+            f' {snippet}</div>'
         )
     return (
         '<div class="issue-field"><span class="issue-label">原文片段:</span>'
         ' <span class="context subtle" data-snippet-status="missing">文本层缺失，需人工看图</span></div>'
     )
+
+
+def _extract_issue_snippet(issue, content, radius=140):
+    """Compatibility helper for callers that still need positional context."""
+    original = str(_issue_value(issue, 'original_text', '') or '').strip()
+    start, end = _parse_issue_position(_issue_value(issue, 'position', ''))
+    if content and original and end > start:
+        left = max(0, start - radius)
+        right = min(len(content), end + radius)
+        snippet = content[left:right].replace('\f', ' ').replace('\n', ' ')
+        snippet = re.sub(r'\s+', ' ', snippet).strip()
+        if left > 0:
+            snippet = '...' + snippet
+        if right < len(content):
+            snippet = snippet + '...'
+        return snippet
+
+    context = str(_issue_value(issue, 'context', '') or '').replace('\n', ' ')
+    context = re.sub(r'\s+', ' ', context).strip()
+    if not context:
+        return original or '-'
+    if not original or original not in context:
+        return context[:280] + ('...' if len(context) > 280 else '')
+
+    pos = context.find(original)
+    left = max(0, pos - radius)
+    right = min(len(context), pos + len(original) + radius)
+    snippet = context[left:right].strip()
+    if left > 0:
+        snippet = '...' + snippet
+    if right < len(context):
+        snippet = snippet + '...'
+    return snippet
 
 
 # 只做语义改写、人工几乎不会单独标注的类别。
@@ -7737,38 +8111,6 @@ def _resolve_issue_heading(issue, content):
     return '-'
 
 
-def _extract_issue_snippet(issue, content, radius=140):
-    original = str(_issue_value(issue, 'original_text', '') or '').strip()
-    start, end = _parse_issue_position(_issue_value(issue, 'position', ''))
-    if content and original and end > start:
-        left = max(0, start - radius)
-        right = min(len(content), end + radius)
-        snippet = content[left:right].replace('\f', ' ').replace('\n', ' ')
-        snippet = re.sub(r'\s+', ' ', snippet).strip()
-        if left > 0:
-            snippet = '...' + snippet
-        if right < len(content):
-            snippet = snippet + '...'
-        return snippet
-
-    context = str(_issue_value(issue, 'context', '') or '').replace('\n', ' ')
-    context = re.sub(r'\s+', ' ', context).strip()
-    if not context:
-        return original or '-'
-    if not original or original not in context:
-        return context[:280] + ('...' if len(context) > 280 else '')
-
-    pos = context.find(original)
-    left = max(0, pos - radius)
-    right = min(len(context), pos + len(original) + radius)
-    snippet = context[left:right].strip()
-    if left > 0:
-        snippet = '...' + snippet
-    if right < len(context):
-        snippet = snippet + '...'
-    return snippet
-
-
 def _format_issue_description(issue):
     description_override = _issue_value(issue, 'description_override', '')
     if description_override:
@@ -8395,8 +8737,13 @@ def _report_issue_has_missing_snippet(issue, page_texts):
     page_text = page_texts.get(int(page_no), '') if isinstance(page_texts, dict) else ''
     page_kind = str(_issue_meta(issue).get('page_kind') or 'body')
     for raw in raw_values:
-        _, status = _backfill_snippet_from_page(raw, page_text, page_kind=page_kind)
-        if status == 'missing':
+        details = _backfill_snippet_details(
+            raw,
+            page_text,
+            page_kind=page_kind,
+            document_texts=page_texts,
+        )
+        if details["status"] == 'missing':
             return True
     return False
 
@@ -10610,7 +10957,15 @@ def _generate_review_html_content(review, doc, issues):
         .suggestion {{ background: #f0f9eb; padding: 4px 8px; border-radius: 3px; color: #5a8e3f; }}
         .suggestion-inline {{ color: #14532d; font-weight: 700; }}
         .context {{ color: #444; font-size: 13px; line-height: 1.7; white-space: normal; }}
+        .snippet-box {{ display: inline; }}
+        .ctx-copy {{ display: inline; }}
+        .context-before, .context-after {{ color: #555; }}
+        .ctx-ellipsis {{ color: #98a2b3; margin: 0 3px; }}
         .problem-highlight {{ color: #d93025; background: #fff1f0; font-weight: 700; padding: 1px 3px; border-radius: 3px; }}
+        .snippet-copy-btn {{ margin-left: 6px; padding: 1px 7px; border: 1px solid #cbd5e1; border-radius: 999px; background: #fff; color: #475569; font-size: 11px; cursor: pointer; }}
+        .snippet-copy-btn:hover {{ border-color: #94a3b8; color: #1e3a5f; }}
+        .snippet-search-note {{ display: block; margin-top: 5px; color: #667085; font-size: 12px; }}
+        .snippet-search-text {{ color: #344054; font-family: 'Courier New', monospace; }}
         .subtle {{ color: #909399; font-size: 12px; }}
         .issue-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
         .empty {{ text-align: center; color: #909399; padding: 40px; }}
@@ -10781,6 +11136,29 @@ def _generate_review_html_content(review, doc, issues):
         上方问题总数不含两类折叠区：①「表达与句式」建议，需逐条判断是否采纳；②「原文未在正文定位到」的疑似误报，需展开核对。两类均保留在文末折叠区，均不计入上方问题总数。</div>
         <div class="footer">审核工具：WorkBuddy（AI 文档审核） | 由 智能技术文档审核平台 生成 | {_format_report_datetime()}</div>
     </div>
+    <script>
+    document.addEventListener('click', function (event) {{
+        var button = event.target.closest('.snippet-copy-btn');
+        if (!button) return;
+        var text = button.getAttribute('data-copy-text') || '';
+        var done = function () {{
+            var label = button.textContent;
+            button.textContent = '已复制';
+            window.setTimeout(function () {{ button.textContent = label; }}, 1200);
+        }};
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+            navigator.clipboard.writeText(text).then(done);
+            return;
+        }}
+        var area = document.createElement('textarea');
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        area.remove();
+        done();
+    }});
+    </script>
 </body>
 </html>"""
     return html
