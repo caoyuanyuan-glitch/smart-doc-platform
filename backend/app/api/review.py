@@ -14513,33 +14513,35 @@ def _run_manual_engineering_audit(content, file_type=None):
             91,
         )
 
-    # 数值范围波浪号两侧空格：L~5 μL / 100~200 属范围写法，波浪号两侧应各留一个空格。
-    # 人工批注实例：000956「~ 两侧缺空格」、001397「~ 左侧缺空格」。
-    # 守卫：只匹配「数字（可带单位） + ~ + 数字（可带单位）」；左右空格分开捕获，
-    # 任一侧缺空格都要报，且 original_text 必须是完整范围，不能只截到 ~ 和右侧数字。
-    for match in re.finditer(
-        r'(?<![\w.])'
-        r'(?P<left>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)'
-        r'(?P<left_space>\s*)~(?P<right_space>\s*)'
-        r'(?P<right>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)',
-        content,
-    ):
-        if match.group('left_space') and match.group('right_space'):
-            continue
-        left = match.group('left')
-        right = match.group('right')
-        add_issue(
-            match.start(),
-            match.end(),
-            match.group(0),
-            'DOC-SPACE-007',
-            '空格与排版',
-            f'{left} ~ {right}',
-            '数值范围的波浪号两侧应各保留一个空格（如 2 μL ~ 5 μL）。',
-            '人工审核批注 - 数值范围波浪号空格',
-            'general',
-            90,
-        )
+    # 波浪号两侧补空格是中文排版规范；英文范围使用 en dash 或 to，不套用该规则。
+    if document_language != 'en':
+        # 数值范围波浪号两侧空格：L~5 μL / 100~200 属范围写法，波浪号两侧应各留一个空格。
+        # 人工批注实例：000956「~ 两侧缺空格」、001397「~ 左侧缺空格」。
+        # 守卫：只匹配「数字（可带单位） + ~ + 数字（可带单位）」；左右空格分开捕获，
+        # 任一侧缺空格都要报，且 original_text 必须是完整范围，不能只截到 ~ 和右侧数字。
+        for match in re.finditer(
+            r'(?<![\w.])'
+            r'(?P<left>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)'
+            r'(?P<left_space>\s*)~(?P<right_space>\s*)'
+            r'(?P<right>\d+(?:\.\d+)?(?:\s?(?:[A-Za-zμµ%°]+))?)',
+            content,
+        ):
+            if match.group('left_space') and match.group('right_space'):
+                continue
+            left = match.group('left')
+            right = match.group('right')
+            add_issue(
+                match.start(),
+                match.end(),
+                match.group(0),
+                'DOC-SPACE-007',
+                '空格与排版',
+                f'{left} ~ {right}',
+                '数值范围的波浪号两侧应各保留一个空格（如 2 μL ~ 5 μL）。',
+                '人工审核批注 - 数值范围波浪号空格',
+                'general',
+                90,
+            )
 
     # 缺失/多余空格：微升符号被空格拆开（如 10 μ L -> 10 μL）
     for match in re.finditer(r'(?<=\d)\s*(?:µ|μ|u)\s+L\b', content):

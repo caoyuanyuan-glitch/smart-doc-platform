@@ -2635,7 +2635,7 @@ def test_run_manual_engineering_audit_detects_missing_space_before_units():
 
 def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
     issues = review_api._run_manual_engineering_audit(
-        "Add 1 μL~2 μL, then 3 μL ~4 μL; the valid form is 5 μL ~ 6 μL.",
+        "试剂存放条件：先加入 1 μL~2 μL，再加入 3 μL ~4 μL；正确写法为 5 μL ~ 6 μL。",
         file_type="pdf",
     )
 
@@ -2647,6 +2647,15 @@ def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
     suggestions = {issue["original_text"]: issue["suggestion"] for issue in range_issues}
     assert suggestions["1 μL~2 μL"] == "1 μL ~ 2 μL"
     assert suggestions["3 μL ~4 μL"] == "3 μL ~ 4 μL"
+
+
+def test_run_manual_engineering_audit_skips_tilde_range_spacing_for_english():
+    issues = review_api._run_manual_engineering_audit(
+        "Keep the relative humidity between 20%~80% during operation.",
+        file_type="pdf",
+    )
+
+    assert not any(issue["rule"] == "DOC-SPACE-007" for issue in issues)
 
 
 def test_run_manual_engineering_audit_detects_undeclared_v_option_c_fragment():
