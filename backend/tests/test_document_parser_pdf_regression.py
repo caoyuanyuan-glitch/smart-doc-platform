@@ -261,6 +261,38 @@ def test_pdf_table_context_is_collected_without_changing_page_text(tmp_path):
     assert extracted["table_context_note"] == ""
 
 
+def test_pdf_table_context_scan_is_deterministic_across_pages(tmp_path):
+    import fitz
+
+    from app.utils import document_parser  # noqa: I001
+
+    path = tmp_path / "two-tables.pdf"
+    doc = fitz.open()
+    for page_index in range(2):
+        page = doc.new_page()
+        page.insert_text((72, 80), f"Page {page_index + 1}")
+        for index in range(3):
+            y = 140 + index * 30
+            page.draw_line(fitz.Point(100, y), fitz.Point(280, y))
+        for index in range(3):
+            x = 100 + index * 90
+            page.draw_line(fitz.Point(x, 140), fitz.Point(x, 200))
+        for row in range(2):
+            for col in range(2):
+                page.insert_text(
+                    (110 + col * 90, 165 + row * 30),
+                    f"p{page_index + 1}-cell-{row}{col}",
+                )
+    doc.save(path)
+    doc.close()
+
+    extracted = document_parser.extract_pdf(str(path))
+
+    table_pages = {item["page_number"] for item in extracted["table_context"]}
+    assert table_pages == {1, 2}
+    assert extracted["table_context_note"] == ""
+
+
 def test_pdf_superscript_footnote_is_separated_by_font_size_and_baseline():
     from app.utils import document_parser
 

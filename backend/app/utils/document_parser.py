@@ -25,7 +25,6 @@ _CAPTION_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_DETECT_MAX_PAGES = 300
-_TABLE_DETECT_TIME_BUDGET = 10.0
 _TABLE_EXTRACT_MAX_ROWS = 200
 
 
@@ -597,14 +596,12 @@ def extract_pdf(file_path):
         raise ValueError("PDF解析依赖缺失: 请安装 PyMuPDF") from exc
 
     try:
-        import time
         doc = fitz.open(file_path)
         blocks = []
         page_texts = []
         page_diagnostics = []
         table_context = []
         table_context_note = ""
-        table_deadline = time.monotonic() + _TABLE_DETECT_TIME_BUDGET
         page_count = int(getattr(doc, "page_count", 0) or 0)
         pages = list(doc)
         if page_count > _TABLE_DETECT_MAX_PAGES or len(pages) > _TABLE_DETECT_MAX_PAGES:
@@ -617,15 +614,10 @@ def extract_pdf(file_path):
         for page_num, page in enumerate(pages):
             page_body_size = 0.0
             if not table_context_note:
-                if time.monotonic() > table_deadline:
-                    table_context_note = (
-                        f"表格上下文提取超出 {_TABLE_DETECT_TIME_BUDGET:.0f}s 时间预算，已提前结束"
-                    )
-                else:
-                    page_tables, table_error = _extract_pdf_table_context(page, page_num)
-                    table_context.extend(page_tables)
-                    if table_error:
-                        table_context_note = table_error
+                page_tables, table_error = _extract_pdf_table_context(page, page_num)
+                table_context.extend(page_tables)
+                if table_error:
+                    table_context_note = table_error
             page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
             page_body_size = _pdf_page_body_font_size(page_dict)
             page_blocks = []
