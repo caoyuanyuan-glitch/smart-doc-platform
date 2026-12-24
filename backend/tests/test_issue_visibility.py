@@ -427,3 +427,20 @@ def test_report_location_falls_back_to_nearest_previous_section():
     issue = {"original_text": "x", "position": '{"start": 0, "end": 1, "page_number": 9}'}
 
     assert review_api._report_location_display(issue, "body", section_index) == "Safety"
+
+
+def test_chinese_context_halfwidth_punctuation_is_reported():
+    content = "点击【登录】进入登录界面:\n\n后续步骤见第 3 章。"
+    issues = review_api._run_manual_engineering_audit(content, "pdf")
+    hits = [i for i in issues if i.get("rule") == "DOC-PUNCT-003"]
+
+    assert hits, "中文语境下的半角冒号应被检出"
+    assert "：" in hits[0]["suggestion"]
+
+    # 网址、时间、比例不应误报（冒号左侧不是中文）
+    clean = "打开 http://example.com 并等待 10:30，比例为 1:2。"
+    clean_hits = [
+        i for i in review_api._run_manual_engineering_audit(clean, "pdf")
+        if i.get("rule") == "DOC-PUNCT-003"
+    ]
+    assert not clean_hits

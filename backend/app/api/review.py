@@ -14878,6 +14878,27 @@ def _run_manual_engineering_audit(content, file_type=None):
             92,
         )
 
+    # 中文语境里的半角标点（人工批注实例「面:」要求改为全角冒号）。
+    # 只认左侧紧邻中文字符的情况，并避开右侧是数字/斜杠的组合
+    # （时间 10:30、比例 1:2、网址 http:// 不会命中，因为左侧不是中文）。
+    if document_language != 'en':
+        _FULLWIDTH_PUNCT = {':': '：', ',': '，', ';': '；', '!': '！', '?': '？'}
+        for match in re.finditer(r'(?<=[\u4e00-\u9fff])([,:;!?])(?![\d/\\])', content):
+            half = match.group(1)
+            full = _FULLWIDTH_PUNCT[half]
+            add_issue(
+                match.start(),
+                match.end(),
+                content[max(0, match.start() - 4):match.end() + 4].strip(),
+                'DOC-PUNCT-003',
+                '标点符号',
+                full,
+                f'中文语境应使用全角标点：{half} -> {full}。',
+                '中文技术文档写作规范 - 全角半角标点',
+                'general',
+                88,
+            )
+
     # 基础语法：冠词 a/an 与后续单词读音不一致
     # 缩写词按字母读音判定（an SMS / a USB），juː 音词与不发音 h 词用白名单处理
     _AN_JU_SOUND = {
