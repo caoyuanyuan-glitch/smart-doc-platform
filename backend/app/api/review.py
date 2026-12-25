@@ -675,7 +675,10 @@ def _hold_ai_suggestions_by_default(issues):
     return issues
 
 
-_AI_SEMANTIC_PROMOTE_REASONS = {"", "ai:default_hold", "evidence:low_value_english_rewrite"}
+# 只允许「默认 HOLD、无其他降级理由」的条目进入提级评估。
+# 空串会放行所有缺 hold_reason 的条目；evidence:low_value_english_rewrite
+# 本身已判定为低价值，再提级与判定自相矛盾。
+_AI_SEMANTIC_PROMOTE_REASONS = {"ai:default_hold"}
 _AI_SEMANTIC_HINT = re.compile(
     r"术语|用词|统一|一致|单复数|主谓|冠词|语法|句子成分|缺宾语|多字|错别字|"
     r"用词不当|搭配不当|时态|拼写|terminolog|consisten|grammar|spelling",
@@ -697,9 +700,10 @@ def _promote_high_precision_ai_semantic_issues(issues):
     """仅把可判定、局部且不改受保护含义的 AI 语义校对从 HOLD 提级。
 
     操作/UI、格式、表格和结构性建议仍需人工确认；建议正文也不能夹带修改说明。
-    可用 REVIEW_AI_SEMANTIC_PROMOTE=0 关闭。
+    默认关闭：该提级缺乏精度证据（实测 strict 命中零提升且存在误提），
+    需显式设置 REVIEW_AI_SEMANTIC_PROMOTE=1 才启用。
     """
-    if not _review_env_bool('REVIEW_AI_SEMANTIC_PROMOTE', True):
+    if not _review_env_bool('REVIEW_AI_SEMANTIC_PROMOTE', False):
         return issues
     from difflib import SequenceMatcher
 
@@ -1830,8 +1834,27 @@ def _decode_issue_position(position):
 
 
 def _parse_issue_position(position):
+    """解析 issue 位置，兼容规则通道的 start/end 与 AI 通道的 char_start/char_end。
+
+    AI 通道写入的是全文绝对偏移（与 chunk_start 无关，实测 1130 条均为绝对偏移）。
+    此前只读 start，导致 AI 问题取不到位置、页码一律回落到第 1 页。
+    """
     data = _decode_issue_position(position)
-    return (int(data.get("start", 0) or 0), int(data.get("end", 0) or 0))
+    start = data.get("start")
+    end = data.get("end")
+    if start in (None, ""):
+        start = data.get("char_start")
+        if end in (None, ""):
+            end = data.get("char_end")
+    try:
+        start = int(start)
+    except (TypeError, ValueError):
+        start = 0
+    try:
+        end = int(end)
+    except (TypeError, ValueError):
+        end = 0
+    return (start, end)
 
 
 def _page_number_from_position(content, position):
@@ -4080,6 +4103,7 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
         "initial_ai": _count_ai_issues(issues),
     }
     initial_issues = list(issues)
+    issues = _normalize_ai_position_offsets(issues)
     issues = dedupe_issues_by_original(issues)
     ai_filter_diagnostics["after_dedup_ai"] = _count_ai_issues(issues)
     issues = _filter_known_review_false_positives(issues)
@@ -4646,6 +4670,34 @@ def _normalize_issue_position_meta(issue, **meta):
     position.update({key: value for key, value in meta.items() if value not in (None, '', [], {})})
     _set_issue_value(issue, 'position', json.dumps(position, ensure_ascii=False))
     return issue
+
+
+def _normalize_ai_position_offsets(issues):
+    """把 AI 通道的 char_start/char_end 归一成 start/end。
+
+    AI 通道写的是 char_start/char_end（全文绝对偏移）。下游多处会重建 position
+    且只保留 start/end，char_start 在这个过程中被丢弃，导致页码反查取不到位置、
+    问题一律回落到第 1 页。进入流水线前先归一，保证后续重建不丢位置。
+    """
+    for issue in issues or []:
+        meta = _issue_meta(issue)
+        raw_start = meta.get('char_start')
+        if raw_start in (None, ''):
+            continue
+        if meta.get('start') not in (None, ''):
+            continue
+        try:
+            start = int(raw_start)
+        except (TypeError, ValueError):
+            continue
+        try:
+            end = int(meta.get('char_end') or 0)
+        except (TypeError, ValueError):
+            end = 0
+        meta['start'] = start
+        meta['end'] = end
+        _set_issue_value(issue, 'position', json.dumps(meta, ensure_ascii=False))
+    return issues
 
 
 def _issue_meta(issue):

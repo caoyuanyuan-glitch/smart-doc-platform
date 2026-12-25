@@ -453,13 +453,15 @@ def test_chinese_context_halfwidth_punctuation_is_reported():
     assert not clean_hits
 
 
-def test_ai_semantic_promotion_only_for_minimal_safe_edits():
+def test_ai_semantic_promotion_only_for_minimal_safe_edits(monkeypatch):
+    # 提级默认关闭，这里显式开启以覆盖提级判定本身。
+    monkeypatch.setenv("REVIEW_AI_SEMANTIC_PROMOTE", "1")
     issues = [
         {
             "source": "ai", "rule": "同一概念全文统一", "category": "术语一致性",
             "original_text": "避免产生气泡或溢出到其它孔位", "suggestion": "避免产生气泡或溢出到其他孔位",
             "description": "用词统一", "confidence": 80,
-            "publish_state": "hold", "hold_reason": "evidence:low_value_english_rewrite",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
         },
         {
             "source": "ai", "rule": "语法规则", "category": "语法",
@@ -542,6 +544,20 @@ def test_ai_semantic_promotion_only_for_minimal_safe_edits():
             "suggestion": "Runon 测序超前。这种多合成碱基的情况就称为 Runon。",
             "confidence": 70, "publish_state": "hold", "hold_reason": "ai:default_hold",
         },
+        {
+            # 已判为低价值英文改写，再提级与判定自相矛盾。
+            "source": "ai", "rule": "同一概念全文统一", "category": "术语一致性",
+            "original_text": "避免产生气泡或溢出到其它孔位", "suggestion": "避免产生气泡或溢出到其他孔位",
+            "description": "用词统一", "confidence": 80,
+            "publish_state": "hold", "hold_reason": "evidence:low_value_english_rewrite",
+        },
+        {
+            # 空 hold_reason 不再放行，避免所有缺原因的条目都能提级。
+            "source": "ai", "rule": "语法规则", "category": "语法",
+            "original_text": "4. 将用涡旋振荡器振荡混匀。", "suggestion": "4. 用涡旋振荡器振荡混匀。",
+            "description": "句子成分缺失/多字", "confidence": 80,
+            "publish_state": "hold", "hold_reason": "",
+        },
     ]
 
     review_api._promote_high_precision_ai_semantic_issues(issues)
@@ -553,3 +569,30 @@ def test_ai_semantic_promotion_only_for_minimal_safe_edits():
     assert all(issue["publish_state"] == "hold" for issue in issues[2:5])
     # 实测中出现的 UI 补全、单位补全、解释性后缀和按钮改写必须保持 HOLD。
     assert all(issue["publish_state"] == "hold" for issue in issues[5:])
+
+
+def test_ai_semantic_promotion_is_off_by_default(monkeypatch):
+    """提级缺乏精度证据，默认配置下不得把 AI 条目放进可见区。"""
+    monkeypatch.delenv("REVIEW_AI_SEMANTIC_PROMOTE", raising=False)
+    issues = [{
+        "source": "ai", "rule": "语法规则", "category": "语法",
+        "original_text": "4. 将用涡旋振荡器振荡混匀。", "suggestion": "4. 用涡旋振荡器振荡混匀。",
+        "description": "句子成分缺失/多字", "confidence": 90,
+        "publish_state": "hold", "hold_reason": "ai:default_hold",
+    }]
+
+    review_api._promote_high_precision_ai_semantic_issues(issues)
+
+    assert issues[0]["publish_state"] == "hold"
+
+
+def test_ai_position_char_start_resolves_page_number():
+    """AI 通道只写 char_start/char_end，位置反查必须能取到页码。
+
+    此前只读 start/end，导致所有 AI 问题回落到第 1 页。
+    """
+    content = "第一页\f第二页\f第三页"
+    position = '{"chunk_index": 2, "chunk_start": 4, "char_start": 8, "char_end": 11}'
+
+    assert review_api._parse_issue_position(position) == (8, 11)
+    assert review_api._issue_page_number({"position": position}, content) == 3
