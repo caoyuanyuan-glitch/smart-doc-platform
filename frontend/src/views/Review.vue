@@ -564,7 +564,13 @@
               </el-tooltip>
             </template>
           </el-table-column>
-          <el-table-column prop="total_issues" label="问题数" width="100" />
+          <el-table-column label="问题数" width="170">
+            <template #default="scope">
+              <span>确认 {{ reviewListVisibleCount(scope.row) }}</span>
+              <span style="color:#909399;margin:0 6px">/</span>
+              <span>待裁定 {{ reviewListHoldCount(scope.row) }}</span>
+            </template>
+          </el-table-column>
           <el-table-column label="判定状态" width="260">
             <template #default="scope">
               <span v-if="judgmentStats[scope.row.id]">
@@ -653,7 +659,7 @@
         <el-select v-model="issueFilter.category" placeholder="分类" clearable style="width:140px;margin-left:8px">
           <el-option v-for="cat in dialogCategories" :key="cat" :label="cat" :value="cat" />
         </el-select>
-          <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
+          <el-select v-if="issueViewTab !== 'hold'" v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
           <el-option label="待确认" value="pending" />
           <el-option label="已确认" value="confirmed" />
           <el-option label="误报" value="false_positive" />
@@ -1003,7 +1009,7 @@
       </div>
 
       <el-alert
-        v-if="suspectedFalsePositiveCount"
+        v-if="issueViewTab !== 'hold' && suspectedFalsePositiveCount"
         class="suspected-fp-alert"
         type="info"
         :closable="false"
@@ -1640,7 +1646,7 @@ const filteredDialogIssues = computed(() => {
     if (issueFilter.keyword) {
       if (!issueSearchHaystack(i).includes(issueFilter.keyword.toLowerCase())) return false
     }
-    if (hideSuspectedFalsePositives.value && issueHasFlag(i, 'possible_false_positive')) return false
+    if (!holdView && hideSuspectedFalsePositives.value && issueHasFlag(i, 'possible_false_positive')) return false
     return true
   })
 })
@@ -3185,13 +3191,19 @@ function computeIssueStats(issueList) {
 }
 
 function emptyJudgmentStats() {
-  return { confirmed: 0, false_positive: 0, pending: 0, manual: 0 }
+  return { confirmed: 0, false_positive: 0, pending: 0, manual: 0, visible: 0, hold: 0 }
 }
 
 function computeJudgmentStats(issueList) {
   const stats = emptyJudgmentStats()
   for (const issue of issueList || []) {
-    if (issueVisibility(issue) !== 'visible') continue
+    const visibility = issueVisibility(issue)
+    if (visibility === 'hold') {
+      stats.hold++
+      continue
+    }
+    if (visibility !== 'visible') continue
+    stats.visible++
     const status = String(issue.status || 'pending').toLowerCase()
     if (issue.source === 'manual') stats.manual++
     if (status === 'confirmed') stats.confirmed++
@@ -3199,6 +3211,21 @@ function computeJudgmentStats(issueList) {
     else if (status !== 'ignored') stats.pending++
   }
   return stats
+}
+
+function reviewListVisibleCount(row) {
+  const stats = judgmentStats.value?.[row?.id]
+  if (stats && stats.visible != null) return Number(stats.visible) || 0
+  if (stats) {
+    return (Number(stats.confirmed) || 0) + (Number(stats.false_positive) || 0) + (Number(stats.pending) || 0)
+  }
+  return Number(row?.total_issues || 0)
+}
+
+function reviewListHoldCount(row) {
+  const stats = judgmentStats.value?.[row?.id]
+  if (stats && stats.hold != null) return Number(stats.hold) || 0
+  return 0
 }
 
 // 筛选任务问题
@@ -3276,7 +3303,6 @@ th{background:#f8f9fa;font-weight:bold}
 <th>级别</th><th>分类</th><th>章节</th><th>原文</th><th>上下文</th><th>修改建议</th><th>审核依据</th></tr></thead><tbody>`
 
     filterTaskIssues(taskId)
-      .filter(issue => String(issue.publish_state || 'confirmed').toLowerCase() !== 'hold')
       .forEach(issue => {
       html += `<tr class="issue-row"><td>${getSeverityLabel(issue.severity)}</td>
 <td>${issue.category || '-'}</td><td>${issue.chapter || '-'}</td>
@@ -3587,12 +3613,7 @@ function issueHasFlag(issue, flag) {
 
 function issueVisibility(issue) {
   const explicit = String(issue?.visibility || '').trim().toLowerCase()
-  if (explicit) return explicit
-  const state = String(issue?.publish_state || '').trim().toLowerCase()
-  const status = String(issue?.status || '').trim().toLowerCase()
-  if (state === 'suppressed' || status === 'ignored' || status === 'false_positive') return 'hidden'
-  if (state === 'hold') return 'hold'
-  return 'visible'
+  return explicit || 'visible'
 }
 
 function issueRowClassName({ row }) {
@@ -4077,10 +4098,10 @@ function csvCell(value) {
 }
 
 function exportFilteredIssuesCsv() {
-  const headers = ['ID', '级别', '分类', '规则', '章节', '页码', '原文', '建议', '状态', 'publish_state']
+  const headers = ['ID', '级别', '分类', '规则', '章节', '页码', '原文', '建议', '状态', 'visibility']
   const rows = (filteredDialogIssues.value || []).map(i => [
     i.id, i.severity, i.category, i.rule, i.chapter, i.page_number,
-    i.original_text, i.suggestion, i.status, i.publish_state
+    i.original_text, i.suggestion, i.status, issueVisibility(i)
   ].map(csvCell).join(','))
   const csv = '\ufeff' + [headers.map(csvCell).join(','), ...rows].join('\r\n')
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
