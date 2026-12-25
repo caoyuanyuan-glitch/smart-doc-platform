@@ -4810,11 +4810,13 @@ def _apply_page_kind_policy(issues, page_metadata):
         if page_kind_allows_rule(_issue_value(issue, "rule", ""), kind):
             counts["visible"] += 1
             continue
+        before = _review_issue_publish_state(issue)
         _mark_issue_hold(issue, page_kind_hold_reason(kind))
-        # 致命级不会被 _mark_issue_hold 降级（早退保护），计数只统计真正转成 hold 的条目。
-        if _review_issue_publish_state(issue) == "hold":
+        # fatal 在 _mark_issue_hold 内是 no-op，只有状态真正变为 hold 才计数；致命级单列 kept_fatal。
+        after = _review_issue_publish_state(issue)
+        if after == "hold" and before != "hold":
             counts["hold"] += 1
-        else:
+        elif after != "hold":
             counts["kept_fatal"] = counts.get("kept_fatal", 0) + 1
     return counts
 
