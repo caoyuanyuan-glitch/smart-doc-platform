@@ -20,6 +20,113 @@ class TextBlock:
     bbox: tuple
 
 
+_CAPTION_LABEL_RE = re.compile(
+    r'^\s*(?:图|表|Figure|Fig\.?|Table)\s*[\d一二三四五六七八九十]+(?:[.\-]\d+)*',
+    re.IGNORECASE,
+)
+_TABLE_DETECT_MAX_PAGES = 300
+_TABLE_EXTRACT_MAX_ROWS = 200
+
+
+def _is_caption_label(block: TextBlock) -> bool:
+    text = str(getattr(block, 'text', '') or '').strip()
+    if block.block_type == 'caption':
+        return True
+    if not text or '\n' in text or len(text) > 80:
+        return False
+    return bool(_CAPTION_LABEL_RE.match(text))
+
+
+def _column_sort_key(blocks: list, page_width: float = 0.0):
+    """Route-side sort key: keep multi-column pages read in column order.
+
+    Blocks are assigned to left/right columns only when there is a horizontal
+    gutter wider than 6% of the page width. Single-column pages retain the
+    legacy (y, x) order so existing extraction remains byte-stable.
+    """
+    def legacy_key(block: TextBlock):
+        return (block.page_num, round(block.bbox[1], 1), round(block.bbox[0], 1))
+
+    if not page_width or len(blocks) < 2:
+        return legacy_key
+
+    gutter_threshold = max(1.0, float(page_width) * 0.06)
+    spans = []
+    for block in blocks:
+        try:
+            x0, _, x1, _ = [float(value or 0.0) for value in block.bbox[:4]]
+        except (TypeError, ValueError):
+            continue
+        if x1 > x0:
+            spans.append((block, x0, x1))
+    if len(spans) < 2:
+        return legacy_key
+
+    mid = float(page_width) / 2.0
+    right_starts = [x0 for _, x0, _ in spans if x0 >= mid]
+    left_ends = [x1 for _, _, x1 in spans if x1 <= mid]
+    gutter = max(0.0, min(right_starts) - max(left_ends)) if right_starts and left_ends else 0.0
+    if gutter <= gutter_threshold:
+        return legacy_key
+
+    split_x = (max(left_ends) + min(right_starts)) / 2.0
+
+    def column_index(block: TextBlock) -> int:
+        try:
+            x0, _, x1, _ = [float(value or 0.0) for value in block.bbox[:4]]
+        except (TypeError, ValueError):
+            return 1
+        if x1 <= split_x:
+            return 0
+        if x0 >= split_x:
+            return 1
+        # A block crossing the gutter is full-width: keep it in flow order.
+        return 2
+
+    return lambda block: (
+        block.page_num,
+        column_index(block),
+        round(block.bbox[1], 1),
+        round(block.bbox[0], 1),
+    )
+
+
+def _caption_aware_sort_key(blocks: list, page_width: float = 0.0):
+    """Keep a caption label and its continuation/object in adjacent order."""
+    base_key = _column_sort_key(blocks, page_width)
+    caption_followers = _caption_follower_ids(blocks)
+
+    def contextual_key(block: TextBlock):
+        if id(block) in caption_followers:
+            return (*base_key(block)[:2], base_key(block)[2] - 0.01)
+        return base_key(block)
+
+    return contextual_key
+
+
+def _caption_follower_ids(blocks: list) -> set:
+    """标记紧跟题注标签后的短块，排序时与题注保持相邻。"""
+    followers = set()
+    ordered = sorted(blocks or [], key=_block_sort_key)
+    for index, block in enumerate(ordered[:-1]):
+        if not _is_caption_label(block):
+            continue
+        candidate = ordered[index + 1]
+        if candidate.page_num != block.page_num:
+            continue
+        text = str(candidate.text or '').strip()
+        if not text or '\n' in text or len(text) > 80:
+            continue
+        try:
+            gap = float(candidate.bbox[1]) - float(block.bbox[3])
+            height = max(1.0, float(block.bbox[3]) - float(block.bbox[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if -height * 1.5 <= gap <= 24.0:
+            followers.add(id(candidate))
+    return followers
+
+
 def _block_sort_key(block: TextBlock):
     return (block.page_num, round(block.bbox[1], 1), round(block.bbox[0], 1))
 
@@ -215,7 +322,9 @@ def _should_soft_join(prev: TextBlock, nxt: TextBlock, page_width: float) -> boo
 
 
 def _join_page_blocks(blocks: list, page_width: float = 0.0) -> str:
-    ordered = sorted(blocks, key=_block_sort_key)
+    page_blocks = list(blocks or [])
+    ordered = sorted(page_blocks, key=_caption_aware_sort_key(page_blocks, page_width))
+    ordered = _group_caption_continuations(ordered)
     parts = []
     for index, block in enumerate(ordered):
         if index:
@@ -224,14 +333,155 @@ def _join_page_blocks(blocks: list, page_width: float = 0.0) -> str:
     return ''.join(parts)
 
 
-def _extract_pdf_block_text(block: dict) -> str:
+def _group_caption_continuations(ordered: list) -> list:
+    """Move a short continuation immediately after a preceding caption label.
+
+    PDF extraction often emits ``Figure 3`` and ``System overview`` as separate
+    blocks with slightly different y coordinates. Sorting purely by y can put
+    nearby body text between them, breaking the caption anchor used by review.
+    """
+    if len(ordered) < 2:
+        return ordered
+    remaining = list(ordered)
+    result = []
+    while remaining:
+        block = remaining.pop(0)
+        result.append(block)
+        if not _is_caption_label(block):
+            continue
+        if not remaining:
+            continue
+        candidate = remaining[0]
+        if candidate.page_num != block.page_num:
+            continue
+        if '\n' in str(candidate.text or '') or len(str(candidate.text or '').strip()) > 80:
+            continue
+        try:
+            gap = float(candidate.bbox[1]) - float(block.bbox[3])
+            block_height = max(1.0, float(block.bbox[3]) - float(block.bbox[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if -block_height * 1.5 <= gap <= 24.0:
+            result.append(remaining.pop(0))
+    return result
+
+
+def _pdf_page_body_font_size(page_dict: dict) -> float:
+    """Return the character-weighted median font size on a PDF page."""
+    sizes = []
+    for block in page_dict.get("blocks", []) or []:
+        for line in block.get("lines", []) or []:
+            for span in line.get("spans", []) or []:
+                text = str(span.get("text", "") or "")
+                weight = len(re.sub(r"\s+", "", text))
+                if not weight:
+                    continue
+                try:
+                    size = float(span.get("size", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if size > 0:
+                    sizes.extend([size] * weight)
+    if not sizes:
+        return 0.0
+    sizes.sort()
+    return sizes[len(sizes) // 2]
+
+
+def _pdf_span_baseline(span: dict) -> float | None:
+    origin = span.get("origin")
+    if isinstance(origin, (list, tuple)) and len(origin) > 1:
+        try:
+            return float(origin[1])
+        except (TypeError, ValueError):
+            return None
+    bbox = span.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) > 3:
+        try:
+            return float(bbox[3])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _pdf_line_body_baseline(line: dict, page_body_size: float) -> float | None:
+    spans = line.get("spans", []) or []
+    body_baselines = []
+    for span in spans:
+        try:
+            size = float(span.get("size", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if page_body_size and size < page_body_size * 0.85:
+            continue
+        baseline = _pdf_span_baseline(span)
+        if baseline is not None:
+            body_baselines.append(baseline)
+    if not body_baselines:
+        return None
+    body_baselines.sort()
+    return body_baselines[len(body_baselines) // 2]
+
+
+def _extract_pdf_block_text(block: dict, page_body_size: float = 0.0) -> str:
     lines = []
     for line in block.get("lines", []):
-        line_text = "".join(span.get("text", "") for span in line.get("spans", []))
+        body_baseline = _pdf_line_body_baseline(line, page_body_size)
+        span_texts = []
+        for span in line.get("spans", []) or []:
+            text = str(span.get("text", "") or "")
+            try:
+                size = float(span.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0.0
+            baseline = _pdf_span_baseline(span)
+            is_raised_footnote = bool(
+                page_body_size
+                and text.strip()
+                and size > 0
+                and size < page_body_size * 0.85
+                and body_baseline is not None
+                and baseline is not None
+                and baseline < body_baseline - 0.5
+            )
+            span_texts.append(f"[{text.strip()}]" if is_raised_footnote else text)
+        line_text = "".join(span_texts)
         line_text = re.sub(r'\s+', ' ', line_text).strip()
         if line_text:
             lines.append(line_text)
     return "\n".join(lines).strip()
+
+
+def _extract_pdf_table_context(page, page_num: int) -> tuple[list[dict], str]:
+    """通过 find_tables 提取表格文本，仅作为模型上下文，不进入正文。"""
+    if not hasattr(page, "find_tables"):
+        return [], "当前 PyMuPDF 版本不支持 find_tables，表格上下文不可用"
+    try:
+        found = page.find_tables()
+        tables = getattr(found, "tables", None) or []
+    except Exception:
+        return [], "表格识别失败，表格上下文不可用"
+    table_context = []
+    for table in tables:
+        try:
+            rows = table.extract() or []
+            bbox = tuple(getattr(table, "bbox", (0, 0, 0, 0)) or (0, 0, 0, 0))
+        except Exception:
+            continue
+        lines = []
+        for row in rows[:_TABLE_EXTRACT_MAX_ROWS]:
+            cells = [re.sub(r'\s+', ' ', str(cell or '')).strip() for cell in (row or [])]
+            if any(cells):
+                lines.append(" | ".join(cells))
+        if lines:
+            table_context.append({
+                "page_number": page_num + 1,
+                "bbox": tuple(float(value or 0.0) for value in bbox[:4]),
+                "rows": len(lines),
+                "text": "\n".join(lines),
+                "context_only": True,
+            })
+    return table_context, ""
 
 
 def _classify_pdf_block(text: str, block: dict, page_height: float) -> str:
@@ -350,9 +600,26 @@ def extract_pdf(file_path):
         blocks = []
         page_texts = []
         page_diagnostics = []
+        table_context = []
+        table_context_note = ""
+        page_count = int(getattr(doc, "page_count", 0) or 0)
+        pages = list(doc)
+        if page_count > _TABLE_DETECT_MAX_PAGES or len(pages) > _TABLE_DETECT_MAX_PAGES:
+            table_context_note = (
+                f"页数超过 {_TABLE_DETECT_MAX_PAGES}，跳过表格上下文提取以控制耗时"
+            )
+        elif pages and not hasattr(pages[0], "find_tables"):
+            table_context_note = "当前 PyMuPDF 版本不支持 find_tables，表格上下文不可用"
 
-        for page_num, page in enumerate(doc):
+        for page_num, page in enumerate(pages):
+            page_body_size = 0.0
+            if not table_context_note:
+                page_tables, table_error = _extract_pdf_table_context(page, page_num)
+                table_context.extend(page_tables)
+                if table_error:
+                    table_context_note = table_error
             page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+            page_body_size = _pdf_page_body_font_size(page_dict)
             page_blocks = []
             for block in page_dict.get("blocks", []):
                 if int(block.get("type") or 0) == 1 and "lines" not in block:
@@ -367,7 +634,7 @@ def extract_pdf(file_path):
                 if "lines" not in block:
                     continue
 
-                block_text = _extract_pdf_block_text(block)
+                block_text = _extract_pdf_block_text(block, page_body_size)
                 if not block_text:
                     continue
 
@@ -388,6 +655,10 @@ def extract_pdf(file_path):
             page_text = _join_page_blocks(text_blocks, page.rect.width)
             blocks.extend(page_blocks)
             page_texts.append(page_text)
+            raw_page_text = "\n".join(
+                block.text for block in text_blocks
+                if str(block.text or "").strip()
+            )
             text_without_images = "".join(block.text for block in text_blocks)
             page_area = max(float(page.rect.width or 0.0) * float(page.rect.height or 0.0), 1.0)
             text_area = sum(
@@ -405,6 +676,8 @@ def extract_pdf(file_path):
                 'garble_ratio': round(garble_chars / max(len(non_whitespace), 1), 4),
                 'char_count': len(text_without_images),
                 'line_count': len([line for line in text_without_images.splitlines() if line.strip()]),
+                'page_kind': '',
+                'page_kind_reason': '',
                 'image_block_count': sum(
                     1 for block in page_blocks if block.block_type == 'image'
                 ),
@@ -414,8 +687,52 @@ def extract_pdf(file_path):
                     for block_type in ('body', 'table', 'table_row', 'header', 'footer', 'caption', 'title', 'image')
                 },
                 'text': text_without_images,
+                'raw_text': raw_page_text,
                 'cleaned_text': clean_pdf_text(text_without_images),
             })
+
+        try:
+            from app.review_engine.page_kind import classify_page
+            table_counts: dict[int, int] = {}
+            table_rows: dict[int, int] = {}
+            table_areas: dict[int, float] = {}
+            page_areas = {
+                page_num + 1: max(
+                    float(page.rect.width or 0.0) * float(page.rect.height or 0.0),
+                    1.0,
+                )
+                for page_num, page in enumerate(pages)
+            }
+            for item in table_context:
+                page_number = int(item.get('page_number') or 0)
+                table_counts[page_number] = table_counts.get(page_number, 0) + 1
+                table_rows[page_number] = table_rows.get(page_number, 0) + int(item.get('rows') or 0)
+                bbox = item.get('bbox') or (0.0, 0.0, 0.0, 0.0)
+                try:
+                    x0, y0, x1, y1 = (float(value or 0.0) for value in bbox[:4])
+                    area_ratio = max(0.0, x1 - x0) * max(0.0, y1 - y0) / page_areas.get(page_number, 1.0)
+                except (TypeError, ValueError):
+                    area_ratio = 0.0
+                table_areas[page_number] = table_areas.get(page_number, 0.0) + area_ratio
+            for item in page_diagnostics:
+                page_number = int(item.get('page_number') or 0)
+                classification_text = str(
+                    item.get('raw_text') or item.get('text') or ''
+                )
+                page_kind, reason = classify_page(
+                    classification_text,
+                    block_counts=dict(item.get('block_types') or {}),
+                    line_count=int(item.get('line_count') or 0),
+                    table_context_count=table_counts.get(page_number, 0),
+                    table_row_count=table_rows.get(page_number, 0),
+                    table_area_ratio=min(1.0, table_areas.get(page_number, 0.0)),
+                )
+                item['page_kind'] = page_kind
+                item['page_kind_reason'] = reason
+        except Exception:
+            for item in page_diagnostics:
+                item.setdefault('page_kind', 'body')
+                item.setdefault('page_kind_reason', '')
 
         _attach_repeated_noise_ratio(page_diagnostics)
 
@@ -424,6 +741,8 @@ def extract_pdf(file_path):
             'page_texts': page_texts,
             'full_text': "\n\f\n".join(page_texts),
             'page_diagnostics': page_diagnostics,
+            'table_context': table_context,
+            'table_context_note': table_context_note,
         }
     except Exception as e:
         raise ValueError(f"PDF解析失败: {str(e)}")
@@ -526,14 +845,15 @@ def _classify_pdf_page_diagnostic(item: dict, source_text: str = '') -> dict:
     return payload
 
 
-def diagnose_pdf_pages(file_path) -> list[dict]:
+def diagnose_pdf_pages(file_path, extracted: dict | None = None) -> list[dict]:
     """逐页返回解析质量诊断；只用于路由与人工提示，不产出确认问题。"""
     if not _review_parse_diagnostics_enabled():
         return []
-    try:
-        extracted = extract_pdf(file_path)
-    except Exception:
-        return []
+    if extracted is None:
+        try:
+            extracted = extract_pdf(file_path)
+        except Exception:
+            return []
     raw_pages = list(extracted.get('page_texts') or [])
     diagnostics = []
     for item in extracted.get('page_diagnostics') or []:
@@ -547,7 +867,7 @@ def parse_pdf(file_path):
     extracted = extract_pdf(file_path)
     page_texts = extracted.get('page_texts', []) or []
     if page_texts:
-        diagnostics = diagnose_pdf_pages(file_path) or [
+        diagnostics = diagnose_pdf_pages(file_path, extracted=extracted) or [
             _classify_pdf_page_diagnostic(item, page_texts[index])
             for index, item in enumerate(extracted.get('page_diagnostics') or [])
         ]

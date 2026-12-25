@@ -209,16 +209,20 @@ def test_page_review_doc_cap_defaults_to_24(monkeypatch):
     assert page_review.MAX_ISSUES_PER_DOC == 24
 
 
-def test_disabled_page_review_filter_drops_residual_issues(monkeypatch):
+def test_disabled_page_review_filter_marks_residual_suppressed(monkeypatch):
     monkeypatch.delenv("REVIEW_PAGE_REVIEW_ENABLED", raising=False)
     issues = [
         {"rule": "AI-PAGE-REVIEW", "original_text": "page issue"},
         {"rule": "SPELL-001", "original_text": "confirmed issue"},
     ]
 
-    filtered = review_api._filter_disabled_page_review_issues(issues)
+    marked = review_api._filter_disabled_page_review_issues(issues)
 
-    assert [item["original_text"] for item in filtered] == ["confirmed issue"]
+    # 降噪必须可逆：不删除，只写状态位
+    assert [item["original_text"] for item in marked] == ["page issue", "confirmed issue"]
+    assert marked[0]["publish_state"] == "suppressed"
+    assert marked[0]["hold_reason"] == "channel_disabled"
+    assert marked[1].get("publish_state") in (None, "")
 
 
 def test_disabled_page_review_filter_keeps_issues_when_enabled(monkeypatch):
@@ -265,3 +269,58 @@ def test_report_and_export_filter_disabled_page_review_residue(monkeypatch):
     exported_originals = [review_api._issue_value(item, "original_text", "") for item in exported]
     assert prepared_originals == ["spelling issue"]
     assert exported_originals == ["spelling issue"]
+
+
+def _patch_page_review_chat(monkeypatch, payloads):
+    """让 _run_page_level_review 的 chat 按页返回伪造 JSON。"""
+    from app.api import review as review_api_module
+
+    def fake_chat_with_provider(provider, messages, **kwargs):
+        user = messages[1]["content"]
+        page_no = int(user.split("页码：第 ")[1].split(" ")[0])
+        items = payloads.get(page_no, [])
+        return _reply(items)
+
+    monkeypatch.setattr(review_api_module.ai_client, "chat_with_provider", fake_chat_with_provider)
+
+
+def test_page_review_quota_marks_hold_and_keeps_pool(monkeypatch):
+    monkeypatch.setenv("REVIEW_PAGE_REVIEW_ENABLED", "1")
+    monkeypatch.setenv("REVIEW_PAGE_VISIBLE_MAX_ISSUES_PER_DOC", "3")
+    monkeypatch.delenv("REVIEW_PAGE_MAX_ISSUES_PER_DOC", raising=False)
+    monkeypatch.delenv("REVIEW_PAGE_REVIEW_MAX", raising=False)
+
+    # 第 1 页 4 条（仅最高 2 条可见），第 2 页 2 条；总配额 3 条
+    page1 = [
+        _item("Turn off the device", confidence=90),
+        _item("device.The LED turns green.", confidence=80),
+        _item("Wait for 30 seconds", confidence=70),
+        _item("Do not touch the sample", confidence=60),
+    ]
+    page2 = [
+        _item("The LED turns green", confidence=95),
+        _item("before opening the door", confidence=85),
+    ]
+    _patch_page_review_chat(monkeypatch, {1: page1, 2: page2})
+    stats = {}
+    result = review_api._run_page_level_review(
+        1, f"{PAGE}\f{PAGE}", [], "demo.pdf", stats_out=stats,
+    )
+
+    # 评测池不能截断：结果仍是全部去重后的 issue
+    assert len(result) == 6
+    assert stats["issues_total"] == 6
+    visible = [i for i in result if i.get("publish_state") != "hold"]
+    held = [i for i in result if i.get("publish_state") == "hold"]
+    assert len(visible) == 3
+    assert len(held) == 3
+    assert all(i.get("hold_reason") == "page_quota" for i in held)
+    assert stats["held_by_quota"] == 3
+    assert stats["suppressed_by_quota"] == 0
+    # 每页最多 2 条
+    per_page_visible = {}
+    for item in visible:
+        per_page_visible[item["page_number"]] = per_page_visible.get(item["page_number"], 0) + 1
+    assert max(per_page_visible.values()) <= 2
+    # 按 confidence 降序选入配额内的 3 条
+    assert sorted((i["confidence"] for i in visible), reverse=True) == [95, 90, 85]

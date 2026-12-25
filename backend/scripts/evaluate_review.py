@@ -21,6 +21,7 @@ from app.review_engine.validation import (
     ai_suggestion_changes_protected_meaning,
     has_substantive_suggestion,
 )
+from app.review_engine.visibility import VISIBLE, issue_visibility
 
 
 DEFAULT_MARKERS = [
@@ -75,6 +76,9 @@ def issue_to_dict(issue):
         # 页码冲突排除双双失效。补 position 后严格口径才有页码依据；
         # _issue_blob 不纳入 position，宽松口径不受影响，可与历史对比。
         "position": issue.position or "",
+        "status": issue.status or "",
+        "publish_state": issue.publish_state or "",
+        "hold_reason": issue.hold_reason or "",
     }
 
 
@@ -138,6 +142,79 @@ def summarize_effectiveness(issues):
         "top_rules": dict(sorted(rules.items(), key=lambda pair: (-pair[1], pair[0]))[:20]),
         "high_value_items": high_value[:20],
         "low_value_noise_items": low_value[:20],
+    }
+
+
+def rule_family(rule):
+    value = str(rule or "").strip().upper() or "-"
+    return re.sub(r"-\d{2,}$", "", value)
+
+
+def summarize_noise_by_rule(issues, strict_matched_issue_ids=None):
+    """Noise report: FP = issues not explained by any human annotation."""
+    matched_ids = set(strict_matched_issue_ids or [])
+    total = len(issues or [])
+    unmatched = [
+        issue for issue in (issues or [])
+        if issue.get("id") is None or issue.get("id") not in matched_ids
+    ]
+    family_counts = {}
+    family_items = {}
+    table_items = []
+    for issue in unmatched:
+        family = rule_family(issue.get("rule"))
+        family_counts[family] = family_counts.get(family, 0) + 1
+        family_items.setdefault(family, []).append({
+            "id": issue.get("id"),
+            "rule": issue.get("rule") or "",
+            "category": issue.get("category") or "",
+            "original_text": (issue.get("original_text") or "")[:200],
+        })
+        if "table" in str(issue.get("rule") or "").lower() or "表" in str(issue.get("category") or ""):
+            table_items.append({
+                "id": issue.get("id"),
+                "rule": issue.get("rule") or "",
+                "category": issue.get("category") or "",
+                "original_text": (issue.get("original_text") or "")[:200],
+            })
+    fp = len(unmatched)
+    top = sorted(family_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
+    return {
+        "issue_total": total,
+        "fp": fp,
+        "noise_rate": round(fp / total, 4) if total else 0.0,
+        "top10_rule_families": [
+            {
+                "rule_family": family,
+                "fp": count,
+                "noise_share": round(count / fp, 4) if fp else 0.0,
+                "items": family_items.get(family, [])[:5],
+            }
+            for family, count in top
+        ],
+        "table_category": {
+            "fp": len(table_items),
+            "items": table_items[:20],
+        },
+    }
+
+
+def visible_eval_issues(issues):
+    """User-facing pool: visibility=visible only. HOLD is reported separately."""
+    return [issue for issue in issues or [] if issue_visibility(issue) == VISIBLE]
+
+
+def recall_splits(issues, annotations):
+    """pool_recall uses the full persisted pool; visible_recall uses the user list."""
+    if not annotations:
+        return {"pool_recall": None, "visible_recall": None, "visible_issue_total": len(visible_eval_issues(issues))}
+    pool = evaluate_against_annotations(issues, annotations)
+    visible_issues = visible_eval_issues(issues)
+    visible = evaluate_against_annotations(visible_issues, annotations)
+    return {
+        "pool_recall": pool.get("strict_recall", 0.0),
+        "visible_recall": visible.get("strict_recall", 0.0),
+        "visible_issue_total": len(visible_issues),
     }
 
 
@@ -310,6 +387,11 @@ def evaluate_with_human_baseline(review_id, markers, baseline_path):
         annotations = scoped
     result["human_baseline"] = evaluate_against_annotations(issues, annotations)
     result["human_baseline"]["document_filename"] = document_filename
+    result["noise_by_rule"] = summarize_noise_by_rule(
+        issues,
+        result["human_baseline"].get("strict_matched_issue_ids") or [],
+    )
+    result.update(recall_splits(issues, annotations))
     return result
 
 
@@ -344,6 +426,8 @@ def evaluate_suite_document(doc_cfg, markers, review_id=None):
         "explicit_false_positives": list(explicit_false_positives),
     }
 
+    filtered_annotations = None
+    ignored_annotations = []
     if "human_baseline" in result:
         annotations = load_human_annotations(baseline_path)
         filtered_annotations, ignored_annotations = _evaluate_annotation_filters(
@@ -395,6 +479,16 @@ def evaluate_suite_document(doc_cfg, markers, review_id=None):
             }
             for item in ignored_issues[:50]
         ]
+    final_baseline = result.get("human_baseline_filtered") or result.get("human_baseline") or {}
+    result["noise_by_rule"] = summarize_noise_by_rule(
+        filtered_issues,
+        final_baseline.get("strict_matched_issue_ids") or [],
+    )
+    if filtered_annotations:
+        result.update(recall_splits(filtered_issues, filtered_annotations))
+    else:
+        result.setdefault("pool_recall", None)
+        result.setdefault("visible_recall", None)
     return result
 
 
@@ -470,6 +564,7 @@ def main():
     parser.add_argument("--marker", action="append", default=[])
     parser.add_argument("--human-baseline", help="Markdown file generated from human review annotations")
     parser.add_argument("--config", help="JSON config file for batch evaluation")
+    parser.add_argument("--noise-out", help="Path for noise_by_rule.json output")
     parser.add_argument("--consistency-check", action="store_true", help="Check consistency of the same document across runs")
     args = parser.parse_args()
 
@@ -477,7 +572,7 @@ def main():
 
     # Batch evaluation from config file
     if args.config:
-        results = batch_evaluate_from_config(args.config, markers)
+        results = batch_evaluate_from_config(args.config, markers, noise_output=args.noise_out)
         print(json.dumps(results, ensure_ascii=False, indent=2))
         summary = results.get("summary", {})
         if summary.get("regressions", 0) > 0:
@@ -519,7 +614,7 @@ def main():
     return 1 if failed else 0
 
 
-def batch_evaluate_from_config(config_path, markers):
+def batch_evaluate_from_config(config_path, markers, noise_output=None):
     """Evaluate multiple reviews from a JSON config file.
 
     Config format::
@@ -708,11 +803,26 @@ def batch_evaluate_from_config(config_path, markers):
                 "recall": round(recall, 4),
                 "precision": round(precision, 4),
                 "has_gold_set": bool(baseline_node),
+                "pool_recall": result.get("pool_recall"),
+                "visible_recall": result.get("visible_recall"),
             },
             "config": result.get("config", {}),
             "suite_filters": result.get("suite_filters", {}),
             "result": result,
         })
+
+    if noise_output is None:
+        configured = config.get("noise_output")
+        noise_output = configured or str(Path(config_path).resolve().parent / "noise_by_rule.json")
+    aggregate = _aggregate_noise_by_rule(results)
+    try:
+        Path(noise_output).write_text(
+            json.dumps(aggregate, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    summary["noise_output"] = str(noise_output)
 
     summary["per_document"] = per_doc_metrics
     enforced_metrics = [m for m in per_doc_metrics if m.get("enforce", True)]
@@ -760,6 +870,40 @@ def batch_evaluate_from_config(config_path, markers):
         summary["no_enforced_baseline"] = True
 
     return {"summary": summary, "results": results}
+
+
+def _aggregate_noise_by_rule(results):
+    issue_total = 0
+    fp = 0
+    family_counts = {}
+    family_items = {}
+    table_items = []
+    for entry in results or []:
+        node = (entry.get("result") or {}).get("noise_by_rule") or entry.get("noise_by_rule") or {}
+        issue_total += int(node.get("issue_total") or 0)
+        fp += int(node.get("fp") or 0)
+        for row in node.get("top10_rule_families") or []:
+            family = str(row.get("rule_family") or "-")
+            family_counts[family] = family_counts.get(family, 0) + int(row.get("fp") or 0)
+            family_items.setdefault(family, []).extend(row.get("items") or [])
+        table = node.get("table_category") or {}
+        table_items.extend(table.get("items") or [])
+    top = sorted(family_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
+    return {
+        "issue_total": issue_total,
+        "fp": fp,
+        "noise_rate": round(fp / issue_total, 4) if issue_total else 0.0,
+        "top10_rule_families": [
+            {
+                "rule_family": family,
+                "fp": count,
+                "noise_share": round(count / fp, 4) if fp else 0.0,
+                "items": family_items.get(family, [])[:5],
+            }
+            for family, count in top
+        ],
+        "table_category": {"fp": len(table_items), "items": table_items[:50]},
+    }
 
 
 def run_consistency_check(review_id):

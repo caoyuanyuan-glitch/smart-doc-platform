@@ -225,6 +225,139 @@ def test_pdf_image_placeholder_stays_out_of_page_text():
     assert "[IMAGE]" not in extracted["full_text"]
     assert extracted["page_diagnostics"][0]["image_block_count"] == 1
     assert extracted["page_diagnostics"][0]["image_block_ratio"] > 0
+    assert extracted["page_diagnostics"][0]["page_kind"] == "body"
+    assert "Real page text" in extracted["page_diagnostics"][0]["raw_text"]
+
+
+def test_pdf_table_context_is_collected_without_changing_page_text(tmp_path):
+    import fitz
+
+    from app.utils import document_parser
+
+    path = tmp_path / "table.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "Body text stays in the page.")
+    for index in range(3):
+        y = 150 + index * 30
+        page.draw_line(fitz.Point(100, y), fitz.Point(280, y))
+    for index in range(3):
+        x = 100 + index * 90
+        page.draw_line(fitz.Point(x, 150), fitz.Point(x, 180))
+    for row in range(2):
+        for col in range(2):
+            page.insert_text((110 + col * 90, 170 + row * 30), f"cell-{row}{col}")
+    doc.save(path)
+    doc.close()
+
+    extracted = document_parser.extract_pdf(str(path))
+
+    assert "Body text stays in the page." in extracted["full_text"]
+    assert extracted["table_context"]
+    table = extracted["table_context"][0]
+    assert table["context_only"] is True
+    assert table["page_number"] == 1
+    assert "cell-00 | cell-01" in table["text"]
+    assert extracted["table_context_note"] == ""
+
+
+def test_pdf_table_context_scan_is_deterministic_across_pages(tmp_path):
+    import fitz
+
+    from app.utils import document_parser  # noqa: I001
+
+    path = tmp_path / "two-tables.pdf"
+    doc = fitz.open()
+    for page_index in range(2):
+        page = doc.new_page()
+        page.insert_text((72, 80), f"Page {page_index + 1}")
+        for index in range(3):
+            y = 140 + index * 30
+            page.draw_line(fitz.Point(100, y), fitz.Point(280, y))
+        for index in range(3):
+            x = 100 + index * 90
+            page.draw_line(fitz.Point(x, 140), fitz.Point(x, 200))
+        for row in range(2):
+            for col in range(2):
+                page.insert_text(
+                    (110 + col * 90, 165 + row * 30),
+                    f"p{page_index + 1}-cell-{row}{col}",
+                )
+    doc.save(path)
+    doc.close()
+
+    extracted = document_parser.extract_pdf(str(path))
+
+    table_pages = {item["page_number"] for item in extracted["table_context"]}
+    assert table_pages == {1, 2}
+    assert extracted["table_context_note"] == ""
+
+
+def test_pdf_superscript_footnote_is_separated_by_font_size_and_baseline():
+    from app.utils import document_parser
+
+    block = {
+        "lines": [
+            {
+                "spans": [
+                    {"text": "DC power", "size": 9.0, "origin": (10, 489.0)},
+                    {"text": "b,c", "size": 5.25, "origin": (60, 486.0)},
+                    {"text": " 3 V (150 kHz to 80 MHz)", "size": 9.0, "origin": (80, 489.0)},
+                ]
+            }
+        ]
+    }
+
+    text = document_parser._extract_pdf_block_text(block, page_body_size=9.0)
+
+    assert text == "DC power[b,c] 3 V (150 kHz to 80 MHz)"
+
+
+def test_pdf_superscript_detection_does_not_guess_from_word_shape():
+    from app.utils import document_parser
+
+    block = {
+        "lines": [
+            {
+                "spans": [
+                    {"text": "pH and mm", "size": 9.0, "origin": (10, 100.0)},
+                    {"text": "normal", "size": 9.0, "origin": (70, 100.0)},
+                ]
+            }
+        ]
+    }
+
+    text = document_parser._extract_pdf_block_text(block, page_body_size=9.0)
+
+    assert text == "pH and mmnormal"
+
+
+def test_pdf_table_context_unavailable_returns_note(monkeypatch):
+    import fitz
+
+    from app.utils import document_parser
+
+    class _FakePage:
+        rect = type("Rect", (), {"width": 400.0, "height": 600.0})()
+
+        def get_text(self, *args, **kwargs):
+            return {"blocks": []}
+
+    class _FakeDoc:
+        page_count = 1
+
+        def __iter__(self):
+            return iter([_FakePage()])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fitz, "open", lambda *args, **kwargs: _FakeDoc())
+
+    extracted = document_parser.extract_pdf("ignored.pdf")
+
+    assert extracted["table_context"] == []
+    assert "find_tables" in extracted["table_context_note"]
 
 
 def test_pdf_ocr_routing_only_replaces_image_only_and_richer_poor(monkeypatch):
@@ -331,9 +464,9 @@ def test_judgment_stats_reads_legacy_hold_from_position_meta():
 
         def all(self):
             return [
-                (7, "pending", "ai", "", "AI-PAGE-REVIEW", "legacy hold", "legacy hold",
+                (7, "pending", "ai", "", "AI-PAGE-REVIEW", "", "legacy hold", "legacy hold",
                  '{"needs_human_review": true, "hold_reason": "visual:uncertain"}', ""),
-                (7, "confirmed", "ai", "confirmed", "TERM-001", "visible", "visible",
+                (7, "confirmed", "ai", "confirmed", "TERM-001", "", "visible", "visible",
                  "{}", ""),
             ]
 
@@ -345,3 +478,5 @@ def test_judgment_stats_reads_legacy_hold_from_position_meta():
 
     assert stats[7]["confirmed"] == 1
     assert stats[7]["pending"] == 0
+    assert stats[7]["visible"] == 1
+    assert stats[7]["hold"] == 1

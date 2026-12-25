@@ -329,6 +329,39 @@ def test_check_grammar_patterns_skips_lone_uppercase_a_label():
     assert spell_checker_utils.check_grammar_patterns("A\n\nAnti-shock label 24") == []
 
 
+def test_manual_engineering_audit_skips_uppercase_label_a_but_keeps_sentence_article():
+    from app.api import review as review_api
+
+    label_text = (
+        "This section describes the device layout. "
+        "Flow cell A operation area. "
+        "Side A outward and side A inward are shown. "
+        "Additional device details are described in this section."
+    )
+    issues = review_api._run_manual_engineering_audit(label_text, "pdf")
+    assert not [
+        issue for issue in issues
+        if issue.get("rule") == "DOC-GRAMMAR-002"
+        and str(issue.get("original_text", "")) in {
+            "A operation",
+            "A outward",
+            "A inward",
+        }
+    ]
+
+    sentence_issues = review_api._run_manual_engineering_audit(
+        "This section describes the device. "
+        "A operation of the device is described. "
+        "Additional device details are described in this section.",
+        "pdf",
+    )
+    assert any(
+        issue.get("rule") == "DOC-GRAMMAR-002"
+        and issue.get("original_text") == "A operation"
+        for issue in sentence_issues
+    )
+
+
 def test_check_grammar_patterns_keeps_correct_sentence_initial_articles():
     # 句首大写的正确用法进入匹配后仍不得误报。
     cases = [

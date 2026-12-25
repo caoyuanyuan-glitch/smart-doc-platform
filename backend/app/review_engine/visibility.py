@@ -57,6 +57,9 @@ def _page_review_enabled_cached(page_review_enabled: bool | None) -> bool:
 
 def issue_visibility(issue: Any, *, page_review_enabled: bool | None = None) -> str:
     """唯一可见性入口。读路径一律调它，禁止再写第二套判断。"""
+    # 致命级是必须处理的阻断项，不能因历史状态被误标而退到待裁定或隐藏区。
+    if str(_val(issue, "severity", "") or "").strip().lower() == "fatal":
+        return VISIBLE
     state = str(_val(issue, "publish_state", "") or "confirmed").strip().lower()
     status = str(_val(issue, "status", "") or "").strip().lower()
     if state == "suppressed" or status in {"ignored", "false_positive"}:

@@ -15,6 +15,8 @@ class ReviewJudgmentStats(BaseModel):
     false_positive: int = 0
     pending: int = 0
     manual: int = 0
+    visible: int = 0
+    hold: int = 0
 
 class ReviewCreate(BaseModel):
     document_id: int

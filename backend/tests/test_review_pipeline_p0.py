@@ -665,7 +665,7 @@ def test_report_issue_dict_projects_page_meta():
     assert payload["needs_human_review"] is True
 
 
-def test_visual_issue_location_and_chapter_use_meta_page():
+def test_visual_issue_location_uses_chapter_path_without_page_number():
     content = "Chapter 1 Overview\nAAA\n\f\nChapter 2 Overview\nBBB"
     issue = review_api._build_pdf_page_visual_issue(
         {
@@ -677,9 +677,88 @@ def test_visual_issue_location_and_chapter_use_meta_page():
         },
         {"decision": "confirm", "reason": "layout", "confidence": 88},
     )
-    assert review_api._report_resolve_chapter(issue, content) == "第2页"
+    assert review_api._report_resolve_chapter(issue, content) == "document_root"
     location = review_api._format_issue_location(issue, content)
-    assert "第2页" in location
+    assert "第2页" not in location
+    assert review_api._report_location(issue, content, {}) == "document_root"
+
+
+def test_report_location_prefers_trusted_outline_path():
+    content = "Safety\nSymbols\nLabel\n\fUser manual\nIndicates the operator should follow the manual."
+    issue = {
+        "rule": "DOC-DUP-001",
+        "chapter": "User manual",
+        "original_text": "Indicates the operator should follow the manual.",
+        "page_number": 2,
+    }
+    section_index = {
+        2: [
+            (3, "User manual", 0, "Safety > Symbols > User manual"),
+        ]
+    }
+
+    location = review_api._report_location(issue, content, section_index)
+
+    assert location == "Safety > Symbols > User manual"
+    assert "第2页" not in location
+
+
+def test_report_location_strips_legacy_page_references():
+    assert review_api._report_location_path_text("Site requirements（第47页）") == "Site requirements"
+    assert review_api._report_location_path_text("Site requirements (page 40)") == "Site requirements"
+    assert review_api._report_location_path_text("第47页") == "document_root"
+
+
+def test_missing_snippet_moves_issue_to_hold():
+    issue = {
+        "rule": "TERM-001",
+        "severity": "general",
+        "original_text": "this text is not on the page",
+        "context": "this text is not on the page",
+        "position": json.dumps({"start": 0, "end": 27, "page_number": 1}),
+        "publish_state": "confirmed",
+    }
+
+    prepared = review_api._prepare_report_issues(
+        [issue],
+        "page one body",
+        {},
+        {1: "page one body"},
+    )
+
+    assert len(prepared) == 1
+    assert prepared[0]["visibility"] == "hold"
+    assert prepared[0]["hold_reason"] == "snippet:missing"
+    assert review_api._hold_reason_label(prepared[0]) == "文本层缺失，需人工看图"
+
+
+def test_parse_quality_issue_does_not_embed_page_number_in_visible_text():
+    issue = review_api._build_pdf_parse_quality_issue({
+        "page_number": 17,
+        "grade": "poor",
+        "notes": ["text_chars=39"],
+    })
+
+    assert issue["page_number"] == 17
+    assert "第17页" not in issue["chapter"]
+    assert "第17页" not in issue["original_text"]
+    assert "第17页" not in issue["anchor_text"]
+
+
+def test_metadata_section_count_uses_unique_outline_anchors():
+    doc = SimpleNamespace(filename="demo.pdf", file_type="pdf")
+    content = "1. Overview\nAAA\n\f\n2. Details\nBBB"
+    section_index = {
+        1: [(1, "Overview", 0, "Overview")],
+        2: [
+            (1, "Overview", 0, "Overview"),
+            (2, "Details", 0, "Overview > Details"),
+        ],
+    }
+
+    metadata = review_api._extract_document_metadata(doc, content, section_index)
+
+    assert metadata["section_count"] == 2
 
 
 def test_html_report_renders_needs_human_review_badge():
@@ -713,8 +792,8 @@ def test_html_report_renders_needs_human_review_badge():
     }
     html = review_api._generate_review_html_content(review, doc, [flagged, ordinary])
     assert "badge-manual" in html
-    assert "待确认（HOLD）" in html
-    assert html.count("待确认（HOLD）") == 1
+    assert "待裁定（HOLD）" in html
+    assert html.count("待裁定（HOLD）") == 1
 
 
 def test_t11_ai_mode_runs_supplemental_deterministic_audit():

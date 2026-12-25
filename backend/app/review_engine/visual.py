@@ -54,7 +54,7 @@ def map_visual_status(decision: str, reason: str = "") -> str:
     why = str(reason or "").strip().lower()
     # 显式状态枚举直接透传；failed/error 仍需走 provider 故障判定，
     # 避免把 "401 invalid api key" 提前截成 failed 而中断回退链。
-    if value in VISUAL_STATUSES and value not in {"verified", "rejected", "failed"}:
+    if value in VISUAL_STATUSES and value not in {"verified", "rejected", "failed", "skipped"}:
         return value
     explicit = {
         "disabled": "disabled",

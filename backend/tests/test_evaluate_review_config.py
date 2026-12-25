@@ -422,3 +422,77 @@ def test_batch_evaluate_document_without_enforce_key_still_gates(tmp_path, monke
     assert summary["regressions"] == 1
     assert summary["observed"] == 0
     assert summary["all_documents_meet"] is False
+
+
+def test_summarize_noise_by_rule_excludes_strict_matches_and_tracks_tables():
+    issues = [
+        {"id": 1, "rule": "SPELL-001", "category": "拼写", "original_text": "teh"},
+        {"id": 2, "rule": "TABLE-LAYOUT-001", "category": "表格/版式", "original_text": "col width"},
+        {"id": 3, "rule": "SPELL-002", "category": "拼写", "original_text": "adn"},
+    ]
+
+    report = evaluate_review.summarize_noise_by_rule(issues, strict_matched_issue_ids=[1])
+
+    assert report["issue_total"] == 3
+    assert report["fp"] == 2
+    assert report["noise_rate"] == 0.6667
+    families = {row["rule_family"]: row["fp"] for row in report["top10_rule_families"]}
+    assert families["SPELL"] == 1
+    assert families["TABLE-LAYOUT"] == 1
+    assert report["table_category"]["fp"] == 1
+
+
+def test_recall_splits_separates_pool_and_visible(monkeypatch):
+    issues = [
+        {"id": 1, "publish_state": "confirmed", "original_text": "visible hit"},
+        {"id": 2, "publish_state": "hold", "original_text": "hold hit"},
+        {"id": 3, "publish_state": "suppressed", "original_text": "hidden hit"},
+    ]
+
+    def fake_eval(issue_list, _annotations):
+        ids = {item.get("id") for item in issue_list}
+        if ids == {1, 2, 3}:
+            return {"strict_recall": 1.0}
+        if ids == {1}:
+            return {"strict_recall": 0.5}
+        return {"strict_recall": 0.0}
+
+    monkeypatch.setattr(evaluate_review, "evaluate_against_annotations", fake_eval)
+    result = evaluate_review.recall_splits(issues, annotations=[object()])
+
+    assert result == {
+        "pool_recall": 1.0,
+        "visible_recall": 0.5,
+        "visible_issue_total": 1,
+    }
+
+
+def test_aggregate_noise_by_rule_sums_documents():
+    results = [
+        {
+            "result": {
+                "noise_by_rule": {
+                    "issue_total": 3,
+                    "fp": 2,
+                    "top10_rule_families": [{"rule_family": "SPELL", "fp": 2, "items": [{"id": 1}]}],
+                    "table_category": {"fp": 0, "items": []},
+                }
+            }
+        },
+        {
+            "noise_by_rule": {
+                "issue_total": 1,
+                "fp": 1,
+                "top10_rule_families": [{"rule_family": "SPELL", "fp": 1, "items": [{"id": 2}]}],
+                "table_category": {"fp": 1, "items": [{"id": 9}]},
+            }
+        },
+    ]
+
+    agg = evaluate_review._aggregate_noise_by_rule(results)
+
+    assert agg["issue_total"] == 4
+    assert agg["fp"] == 3
+    assert agg["top10_rule_families"][0]["rule_family"] == "SPELL"
+    assert agg["top10_rule_families"][0]["fp"] == 3
+    assert agg["table_category"]["fp"] == 1

@@ -2635,7 +2635,7 @@ def test_run_manual_engineering_audit_detects_missing_space_before_units():
 
 def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
     issues = review_api._run_manual_engineering_audit(
-        "Add 1 μL~2 μL, then 3 μL ~4 μL; the valid form is 5 μL ~ 6 μL.",
+        "试剂存放条件：先加入 1 μL~2 μL，再加入 3 μL ~4 μL；正确写法为 5 μL ~ 6 μL。",
         file_type="pdf",
     )
 
@@ -2647,6 +2647,15 @@ def test_run_manual_engineering_audit_detects_tilde_range_spacing_both_sides():
     suggestions = {issue["original_text"]: issue["suggestion"] for issue in range_issues}
     assert suggestions["1 μL~2 μL"] == "1 μL ~ 2 μL"
     assert suggestions["3 μL ~4 μL"] == "3 μL ~ 4 μL"
+
+
+def test_run_manual_engineering_audit_skips_tilde_range_spacing_for_english():
+    issues = review_api._run_manual_engineering_audit(
+        "Keep the relative humidity between 20%~80% during operation.",
+        file_type="pdf",
+    )
+
+    assert not any(issue["rule"] == "DOC-SPACE-007" for issue in issues)
 
 
 def test_run_manual_engineering_audit_detects_undeclared_v_option_c_fragment():
@@ -2675,7 +2684,7 @@ def test_category_ratio_rows_counts_confirmed_and_hold():
     assert by_category['标点符号']['hold'] == 1
     assert by_category['标点符号']['percent'] == 66.7
     html = review_api._build_category_ratio_html(rows, len(issues))
-    assert '问题分类比例（含 HOLD）' in html
+    assert '问题分类比例（含待裁定）' in html
     assert '标点符号' in html
 
 
@@ -4448,9 +4457,12 @@ def test_finalize_review_issues_filters_known_false_positives_by_default():
 
     originals = {issue['original_text'] for issue in filtered}
     space_issue = next(issue for issue in filtered if issue['original_text'] == '空格')
+    placeholder_issue = next(issue for issue in filtered if issue['original_text'] == 'XXXXXXXXXXX')
     assert space_issue.get('possible_false_positive') is True
     assert '物质的名' not in originals
-    assert 'XXXXXXXXXXX' not in originals
+    assert 'XXXXXXXXXXX' in originals
+    assert placeholder_issue.get('possible_false_positive') is True
+    assert placeholder_issue.get('publish_state') == 'hold'
     assert diagnostics['after_known_false_positive_ai'] == 1
 
 
@@ -4500,7 +4512,11 @@ def test_prepare_report_issues_filters_generic_punctuation_noise_before_aggregat
 
     prepared = review_api._prepare_report_issues(issues, 'Overview。 Scope，')
 
-    assert prepared == []
+    originals = [review_api._issue_value(item, 'original_text', '') for item in prepared]
+    assert '。' in originals
+    assert '，' in originals
+    assert all(item.get('visibility') != 'hidden' for item in prepared)
+    assert all(item.get('publish_state') in (None, '', 'confirmed') for item in prepared)
 
 
 def test_normalize_review_issue_display_falls_back_to_description_when_suggestion_missing():
@@ -4553,7 +4569,10 @@ def test_rulebook_false_positive_drops_official_global_site():
     }
 
     filtered, _diagnostics = review_api._finalize_review_issues([issue], "Visit https://global-mgitech.com/", set())
-    assert filtered == []
+    assert len(filtered) == 1
+    assert filtered[0]['original_text'] == "https://global-mgitech.com/"
+    assert filtered[0].get('possible_false_positive') is True
+    assert filtered[0].get('publish_state') == 'hold'
 
 
 def test_rulebook_false_positive_drops_english_email_only_contact():
@@ -4678,6 +4697,31 @@ def test_run_safety_compliance_audit_keeps_hazard_without_label():
 
     assert any(
         issue["rule"] == "SAFE-002" and issue["original_text"] == "flammable"
+        for issue in issues
+    )
+
+
+def test_run_safety_compliance_audit_skips_hazards_in_negated_scope():
+    content = (
+        "Ensure that the laboratory is free of dust, corrosive and flammable gas, "
+        "and heat and wind sources.\n"
+    )
+
+    issues = review_api._run_safety_compliance_audit(content, "en")
+
+    assert not any(issue["rule"] == "SAFE-002" for issue in issues)
+
+
+def test_run_safety_compliance_audit_keeps_hazard_outside_negated_scope():
+    content = (
+        "Ensure that the laboratory is free of dust and heat sources. "
+        "The device contains corrosive liquid that must be handled with care.\n"
+    )
+
+    issues = review_api._run_safety_compliance_audit(content, "en")
+
+    assert any(
+        issue["rule"] == "SAFE-002" and issue["original_text"] == "corrosive"
         for issue in issues
     )
 
