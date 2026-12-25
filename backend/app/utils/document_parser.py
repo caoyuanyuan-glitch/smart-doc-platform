@@ -818,6 +818,26 @@ def _ocr_pdf_page_text(page) -> str:
         return ''
 
 
+def _merge_ocr_page_text(existing: str, ocr_text: str) -> str:
+    """稀疏文本页的 OCR 结果与文本层合并：保留原文，只追加文本层没有的行。
+
+    直接替换会把文本层里可靠的部分（页码、型号、参数）换成 OCR 的错字；
+    只追加则能补齐图形排版里的正文，同时把"重复内容"控制住。
+    """
+    base = str(existing or '')
+    seen = {re.sub(r'\s+', '', line) for line in base.splitlines() if line.strip()}
+    extra = []
+    for line in str(ocr_text or '').splitlines():
+        key = re.sub(r'\s+', '', line)
+        if len(key) < 6 or key in seen:
+            continue
+        seen.add(key)
+        extra.append(line.strip())
+    if not extra:
+        return base
+    return (base.rstrip() + '\n' + '\n'.join(extra)).strip()
+
+
 def _classify_pdf_page_diagnostic(item: dict, source_text: str = '') -> dict:
     text_chars = int(item.get('text_chars') or 0)
     coverage = float(item.get('text_coverage') or 0.0)
@@ -828,6 +848,11 @@ def _classify_pdf_page_diagnostic(item: dict, source_text: str = '') -> dict:
         grade = 'image_only'
     elif text_chars < 40 or (coverage < 0.015 and image_ratio >= 0.45) or garble >= 0.2:
         grade = 'poor'
+    elif text_chars < 400 and coverage < 0.30:
+        # 文本层很稀疏但又不是空白页：说明书类文档的正文/表格常以图形排版，
+        # 文本层只有页眉页脚，靠它审几乎检不出问题。这类页补一次 OCR 并合并，
+        # 否则「字符/页」会长期停留在 300~400，候选密度上不去。
+        grade = 'sparse_text'
     else:
         grade = 'good'
     notes = []
@@ -898,6 +923,21 @@ def _apply_pdf_page_ocr_routing(file_path, page_texts, diagnostics, raw_diagnost
     ]
     if not ocr_pages:
         return page_texts
+    # OCR 单页约 2~3 秒，稀疏文本页可能很多；按「文本最少」优先，并用预算封顶，
+    # 避免一份 200 页手册把审核拖到十几分钟。REVIEW_PARSE_OCR_MAX_PAGES=0 表示不限。
+    budget = 0
+    try:
+        budget = int(os.getenv('REVIEW_PARSE_OCR_MAX_PAGES', '60') or 0)
+    except (TypeError, ValueError):
+        budget = 60
+    if budget > 0 and len(ocr_pages) > budget:
+        ocr_pages.sort(key=lambda page: int(routes.get(page, {}).get('text_chars') or 0))
+        skipped = ocr_pages[budget:]
+        ocr_pages = ocr_pages[:budget]
+        for page in skipped:
+            item = routes.get(page) or {}
+            item['route'] = 'text'
+            item['notes'] = list(item.get('notes') or []) + ['ocr_skipped_budget']
     try:
         import fitz
     except ImportError:
@@ -929,6 +969,16 @@ def _apply_pdf_page_ocr_routing(file_path, page_texts, diagnostics, raw_diagnost
                         raw['text'] = ocr_text
                     item['ocr_applied'] = True
                     item['notes'] = list(item.get('notes') or []) + [f'ocr_chars={len(ocr_text)}']
+                    continue
+                if str(item.get('grade') or '').lower() == 'sparse_text':
+                    merged = _merge_ocr_page_text(output[page_number - 1], ocr_text)
+                    added = len(merged) - len(str(output[page_number - 1] or ''))
+                    output[page_number - 1] = merged
+                    raw = raw_by_page.get(page_number)
+                    if raw is not None:
+                        raw['text'] = merged
+                    item['ocr_applied'] = added > 0
+                    item['notes'] = list(item.get('notes') or []) + [f'ocr_merged_chars=+{max(added, 0)}']
                     continue
                 # poor 页已有文本层：只有 OCR 文本明显更丰富时才替换，避免降级。
                 old_text = str(output[page_number - 1] or '')
