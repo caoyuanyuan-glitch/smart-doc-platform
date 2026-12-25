@@ -3098,6 +3098,9 @@ def test_pipeline_drops_substitution_rule_without_wrong_term_in_text():
     }
     assert review_pipeline.hallucinated_substitution_term(hallucinated) == "试剂舱"
     assert review_pipeline.is_noise(dict(hallucinated)) is True
+    prefixed = dict(hallucinated, rule="术语规则：试剂舱 → 试剂仓")
+    assert review_pipeline.hallucinated_substitution_term(prefixed) == "试剂舱"
+    assert review_pipeline.is_noise(prefixed) is True
 
     # 原文确实出现该错词时，纠错建议必须保留。
     genuine = {

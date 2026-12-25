@@ -99,6 +99,7 @@ from app.review_engine.visibility import (
 )
 from app.review_engine.pipeline import (
     drain_pipeline_drop_reasons as pipeline_drain_drop_reasons,
+    hallucinated_substitution_term as pipeline_hallucinated_substitution_term,
     is_verifiable_ai_text_issue as pipeline_is_verifiable_ai_text_issue,
     select_review_issues as pipeline_select_review_issues,
     sort_key as pipeline_sort_key,
@@ -671,6 +672,97 @@ def _hold_ai_suggestions_by_default(issues):
             f"{rule}={count}" for rule, count in sorted(held_rules.items())
         )
         print(f"[审核] AI建议默认转HOLD: {held} 个 ({distribution})")
+    return issues
+
+
+_AI_SEMANTIC_PROMOTE_REASONS = {"", "ai:default_hold", "evidence:low_value_english_rewrite"}
+_AI_SEMANTIC_HINT = re.compile(
+    r"术语|用词|统一|一致|单复数|主谓|冠词|语法|句子成分|缺宾语|多字|错别字|"
+    r"用词不当|搭配不当|时态|拼写|terminolog|consisten|grammar|spelling",
+    re.IGNORECASE,
+)
+_AI_SEMANTIC_CATEGORY = re.compile(r"术语|用词|语法|拼写|terminolog|grammar|spelling", re.IGNORECASE)
+_AI_SEMANTIC_PROMOTE_BLOCK = re.compile(
+    r"操作步骤|界面|按钮|图标|流程|顺序|表格|编号|引用|数字|单位|空格|标点|括号|格式|密码|合规|视觉|"
+    r"operation|button|icon|table|reference|password|format",
+    re.IGNORECASE,
+)
+_AI_SEMANTIC_SUGGESTION_META = re.compile(
+    r"(?:^|[；;])\s*(?:删除|补充|建议)|或(?:改为|明确)|"
+    r"[（(][^）)]*(?:保留|统一|空格|修改)[^）)]*[）)]\s*$"
+)
+
+
+def _promote_high_precision_ai_semantic_issues(issues):
+    """仅把可判定、局部且不改受保护含义的 AI 语义校对从 HOLD 提级。
+
+    操作/UI、格式、表格和结构性建议仍需人工确认；建议正文也不能夹带修改说明。
+    可用 REVIEW_AI_SEMANTIC_PROMOTE=0 关闭。
+    """
+    if not _review_env_bool('REVIEW_AI_SEMANTIC_PROMOTE', True):
+        return issues
+    from difflib import SequenceMatcher
+
+    promoted = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, "source", "") or "").lower() != "ai":
+            continue
+        if _review_issue_publish_state(issue) != "hold":
+            continue
+        try:
+            confidence = int(_issue_value(issue, "confidence", 0) or 0)
+        except (TypeError, ValueError):
+            confidence = 0
+        if confidence < 70:
+            continue
+        position = _decode_issue_position(_issue_value(issue, "position", ""))
+        reason = str(
+            _issue_value(issue, "hold_reason", "") or position.get("hold_reason") or ""
+        )
+        if reason not in _AI_SEMANTIC_PROMOTE_REASONS:
+            continue
+        original = str(_issue_value(issue, "original_text", "") or "").strip()
+        suggestion = str(_issue_value(issue, "suggestion", "") or "").strip()
+        if not original or not suggestion or original == suggestion:
+            continue
+        category = str(_issue_value(issue, "category", "") or "")
+        rule = str(_issue_value(issue, "rule", "") or "")
+        description = str(_issue_value(issue, "description", "") or "")
+        if not _AI_SEMANTIC_CATEGORY.search(category):
+            continue
+        if not _AI_SEMANTIC_HINT.search(" ".join([category, rule, description])):
+            continue
+        if _AI_SEMANTIC_PROMOTE_BLOCK.search(" ".join([category, rule])):
+            continue
+        if pipeline_hallucinated_substitution_term(issue):
+            continue
+        if _AI_SEMANTIC_SUGGESTION_META.search(suggestion):
+            continue
+        number_pattern = r"(?<![A-Za-z])\d+(?:\.\d+)?(?![A-Za-z])"
+        if re.findall(number_pattern, original) != re.findall(number_pattern, suggestion):
+            continue
+        if _ai_suggestion_changes_protected_meaning(original, suggestion):
+            continue
+        if SequenceMatcher(None, original, suggestion).ratio() < 0.65:
+            continue
+        # 建议必须保留原文主体：长度差太多说明是"重写/删除步骤"而非局部校对。
+        length_ratio = len(suggestion) / max(len(original), 1)
+        if not 0.7 <= length_ratio <= 1.5:
+            continue
+        _set_issue_value(issue, "publish_state", "confirmed")
+        _set_issue_value(issue, "hold_reason", "")
+        _set_issue_value(issue, "needs_human_review", False)
+        position["publish_state"] = "confirmed"
+        position["hold_reason"] = ""
+        position["needs_human_review"] = False
+        position["promotion"] = "ai:semantic_high_precision"
+        start = int(position.get("start") or 0)
+        end = int(position.get("end") or 0)
+        meta = {key: value for key, value in position.items() if key not in {"start", "end"}}
+        _set_issue_value(issue, "position", _encode_issue_position_with_meta(start, end, **meta))
+        promoted += 1
+    if promoted:
+        print(f"[审核] AI语义校对提级: {promoted} 个 (HOLD -> confirmed)")
     return issues
 
 
@@ -4087,6 +4179,7 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
 
     issues = _hold_ai_suggestions_by_default(issues)
     issues = _suppress_low_confidence_ai_issues(issues)
+    issues = _promote_high_precision_ai_semantic_issues(issues)
     issues = _attach_snippet_anchors(issues, content)
     return issues, ai_filter_diagnostics
 
@@ -11195,7 +11288,7 @@ def _generate_review_html_content(review, doc, issues):
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>审核报告 - {doc_name}</title>
+    <title>审核报告 - {html_lib.escape(_clean_document_display_name(doc_name))}</title>
     <style>
         * {{ box-sizing: border-box; }}
         :root {{ --ink:#1f2937; --muted:#667085; --line:#dfe5ef; --panel:#ffffff; --bg:#edf2f8; --hero1:#153f70; --hero2:#2f76c9; --fatal:#ef4444; --serious:#f59e0b; --general:#6b7280; --suggestion:#22c55e; --soft:#eff4fb; }}

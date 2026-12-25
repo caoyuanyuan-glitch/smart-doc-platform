@@ -392,7 +392,7 @@ def is_figure_illustration_word_order_noise(original: str, suggestion: str) -> b
 
 
 # 知识库中的“错词 → 正词”类纠错条目，如「试剂舱 → 试剂仓」
-_SUBSTITUTION_RULE_RE = re.compile(r"^\s*([\u4e00-\u9fff]{2,8})\s*(?:→|->|—>|➔|=>)\s*\S")
+_SUBSTITUTION_RULE_RE = re.compile(r"(?:^|[:：])\s*([\u4e00-\u9fff]{2,8})\s*(?:→|->|—>|➔|=>)\s*\S")
 
 
 def hallucinated_substitution_term(issue: Any) -> str | None:
@@ -400,9 +400,10 @@ def hallucinated_substitution_term(issue: Any) -> str | None:
 
     例如知识库条目「试剂舱 → 试剂仓」被套用到正文的“试剂槽”上。判定只依据
     original_text 与 context：rule/audit_basis 里本来就会写出该错词，不能作为证据。
+    规则名可能带“术语规则：”前缀，不能只从字符串开头匹配。
     """
     data = issue_to_mapping(issue)
-    match = _SUBSTITUTION_RULE_RE.match(str(data["rule"] or ""))
+    match = _SUBSTITUTION_RULE_RE.search(str(data["rule"] or ""))
     if not match:
         return None
     wrong = match.group(1)

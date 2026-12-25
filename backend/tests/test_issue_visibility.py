@@ -369,6 +369,13 @@ def test_report_header_strips_upload_storage_prefix():
     # 正常文件名不应被改动
     assert review_api._clean_document_display_name("manual_v2.pdf") == "manual_v2.pdf"
 
+    review = SimpleNamespace(id=7, document_id=1, created_at=None, completed_at=None)
+    doc = SimpleNamespace(filename=name, file_type="pdf", content="alpha beta gamma")
+    html = review_api._generate_review_html_content(review, doc, [])
+    cleaned = review_api._clean_document_display_name(name)
+    assert f"<title>审核报告 - {cleaned}</title>" in html
+    assert "7890189c-2789-4d1d-837c-6c7bd74ade3e" not in html
+
 
 def test_tilde_range_rule_in_bilingual_doc_uses_local_context():
     # 中英混排：中文句子的范围写法要报，英文参数表里的百分比区间不报
@@ -444,3 +451,82 @@ def test_chinese_context_halfwidth_punctuation_is_reported():
         if i.get("rule") == "DOC-PUNCT-003"
     ]
     assert not clean_hits
+
+
+def test_ai_semantic_promotion_only_for_minimal_safe_edits():
+    issues = [
+        {
+            "source": "ai", "rule": "同一概念全文统一", "category": "术语一致性",
+            "original_text": "避免产生气泡或溢出到其它孔位", "suggestion": "避免产生气泡或溢出到其他孔位",
+            "description": "用词统一", "confidence": 80,
+            "publish_state": "hold", "hold_reason": "evidence:low_value_english_rewrite",
+        },
+        {
+            "source": "ai", "rule": "语法规则", "category": "语法",
+            "original_text": "4. 将用涡旋振荡器振荡混匀。", "suggestion": "4. 用涡旋振荡器振荡混匀。",
+            "description": "句子成分缺失/多字", "confidence": 80,
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "术语规则", "category": "术语一致性",
+            "original_text": "放置载片并确认正常吸附，界面显示操作完成。点击【清洗】开始清洗",
+            "suggestion": "删除该步骤或明确其所属流程",
+            "description": "术语与流程一致性",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "密码一致性", "category": "术语一致性",
+            "original_text": "输入密码123", "suggestion": "输入密码Password12",
+            "description": "密码与登录表不一致",
+            "publish_state": "hold", "hold_reason": "evidence:protected_meaning_changed",
+        },
+        {
+            "source": "rule", "rule": "DOC-DUP-007",
+            "original_text": "in in", "suggestion": "in",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "操作步骤缺少关键动作对象", "category": "操作步骤",
+            "original_text": "将电源开关拨至位置，仪器进入计算机登录界面。",
+            "suggestion": "将电源开关拨至【开】位置，仪器进入计算机登录界面。",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "数字与单位之间必须保留空格", "category": "术语一致性",
+            "original_text": "在待测DNB 样本管中分别加入2", "suggestion": "在待测DNB 样本管中分别加入2 μL",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "数字与单位之间必须保留一个空格", "category": "术语一致性",
+            "original_text": "使用涡旋振荡器振荡混匀5 s",
+            "suggestion": "使用涡旋振荡器振荡混匀 5 s（数字与单位间保留空格）",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "同一操作按钮名称前后不一致", "category": "编号引用",
+            "original_text": "10) 界面显示操作完成后，点击【返回】返回主界面。",
+            "suggestion": "点击【返回主页】回到主界面",
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "术语规则：试剂舱 → 试剂仓", "category": "术语一致性",
+            "original_text": "准备测序试剂槽（1）", "suggestion": "准备测序试剂仓（1）",
+            "context": "准备测序试剂槽和载片", "confidence": 85,
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "同一概念全文统一", "category": "术语一致性",
+            "original_text": "避免产生气泡或溢出到其它孔位", "suggestion": "避免产生气泡或溢出到其他孔位",
+            "confidence": 65, "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+    ]
+
+    review_api._promote_high_precision_ai_semantic_issues(issues)
+
+    # 局部用词统一与语法多字可判定，应提级。
+    assert issues[0]["publish_state"] == "confirmed"
+    assert issues[1]["publish_state"] == "confirmed"
+    # 结构性改写、受保护含义、非 AI 来源均不提级。
+    assert all(issue["publish_state"] == "hold" for issue in issues[2:5])
+    # 实测中出现的 UI 补全、单位补全、解释性后缀和按钮改写必须保持 HOLD。
+    assert all(issue["publish_state"] == "hold" for issue in issues[5:])
