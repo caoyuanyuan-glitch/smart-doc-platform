@@ -82,6 +82,7 @@ from app.utils.document_parser import (
 from app.utils.param_compare import extract_params, normalize_param_name, parse_value, _values_equal
 from app.review_engine.validation import (
     ai_suggestion_changes_protected_meaning as engine_ai_suggestion_changes_protected_meaning,
+    ai_suggestion_changes_protected_modality as engine_ai_suggestion_changes_protected_modality,
     ai_suggestion_violates_number_unit_spacing as engine_ai_suggestion_violates_number_unit_spacing,
     filter_ai_issues_without_document_evidence as engine_filter_ai_issues_without_document_evidence,
     has_substantive_suggestion as engine_has_substantive_suggestion,
@@ -745,6 +746,8 @@ def _promote_high_precision_ai_semantic_issues(issues):
         if re.findall(number_pattern, original) != re.findall(number_pattern, suggestion):
             continue
         if _ai_suggestion_changes_protected_meaning(original, suggestion):
+            continue
+        if _ai_suggestion_changes_protected_modality(original, suggestion):
             continue
         if SequenceMatcher(None, original, suggestion).ratio() < 0.65:
             continue
@@ -2829,6 +2832,10 @@ def _is_duplicate_punctuation_reduction(original, suggestion):
 
 def _ai_suggestion_changes_protected_meaning(original, suggestion):
     return engine_ai_suggestion_changes_protected_meaning(original, suggestion)
+
+
+def _ai_suggestion_changes_protected_modality(original, suggestion):
+    return engine_ai_suggestion_changes_protected_modality(original, suggestion)
 
 
 def _ai_suggestion_changes_numeric_values(original, suggestion):
@@ -7085,9 +7092,57 @@ def _cluster_occurrences_html(issue, content="", section_index=None):
     )
 
 
+def _issue_fulltext_span(issue):
+    """取全文字符偏移：AI 通道顶层 start/end 常为 0，真实坐标在 char_start。"""
+    meta = _issue_meta(issue)
+    issue_pos_obj = _issue_value(issue, "position_object", {}) or {}
+    if not isinstance(issue_pos_obj, dict):
+        issue_pos_obj = {}
+    meta_pos_obj = meta.get("position_object") if isinstance(meta.get("position_object"), dict) else {}
+    pos_obj = {**meta_pos_obj, **issue_pos_obj}
+    anchor = meta.get("snippet_anchor") if isinstance(meta.get("snippet_anchor"), dict) else {}
+    original = str(_issue_value(issue, "original_text", "") or "")
+
+    def _as_int(value):
+        if value in (None, ""):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _span(start, end):
+        start_i = _as_int(start)
+        end_i = _as_int(end)
+        if start_i is None:
+            return None
+        if end_i is None or end_i <= start_i:
+            # 顶层 0/0 是 AI 通道占位，不能当成文档开头。
+            if start_i == 0:
+                return None
+            if original:
+                return start_i, start_i + len(original)
+            return None
+        if end_i > start_i >= 0:
+            return start_i, end_i
+        return None
+
+    for candidate in (
+        (pos_obj.get("char_start"), pos_obj.get("char_end")),
+        (_issue_value(issue, "char_start", None), _issue_value(issue, "char_end", None)),
+        (meta.get("char_start"), meta.get("char_end")),
+        (anchor.get("char_start"), anchor.get("char_end")),
+        (meta.get("start"), meta.get("end")),
+    ):
+        span = _span(*candidate)
+        if span:
+            return span
+    return 0, 0
+
+
 def _issue_context_html(issue, content, radius=_SNIPPET_CONTEXT_RADIUS):
     """原文前后文：报告里直接给可读上下文，避免只看到一个孤立片段。"""
-    start, end = _parse_issue_position(_issue_value(issue, "position", ""))
+    start, end = _issue_fulltext_span(issue)
     text = str(content or "")
     if not text or end <= start:
         return ""
