@@ -818,24 +818,72 @@ def _ocr_pdf_page_text(page) -> str:
         return ''
 
 
+_OCR_LINE_CONFUSABLES = str.maketrans({
+    "O": "0", "o": "0",
+    "I": "1", "l": "1", "|": "1",
+})
+
+
+def _ocr_line_fingerprint(line: str) -> str:
+    key = re.sub(r"\s+", "", str(line or ""))
+    key = re.sub(r"[^\w]+", "", key, flags=re.UNICODE)
+    return key.translate(_OCR_LINE_CONFUSABLES).lower()
+
+
+def _ocr_line_within_one_edit(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+    longer, shorter = (left, right) if len(left) > len(right) else (right, left)
+    i = j = diffs = 0
+    while i < len(longer) and j < len(shorter):
+        if longer[i] == shorter[j]:
+            i += 1
+            j += 1
+            continue
+        diffs += 1
+        if diffs > 1:
+            return False
+        i += 1
+    return diffs + (len(longer) - i) <= 1
+
+
+def _ocr_line_is_duplicate(key: str, seen: set[str]) -> bool:
+    if key in seen:
+        return True
+    # 短编号差 1 个字符可能是真不同（SN/货号）；单字符近似只用于较长行。
+    if len(key) < 10:
+        return False
+    for existing in seen:
+        if len(existing) < 10 or abs(len(existing) - len(key)) > 1:
+            continue
+        if _ocr_line_within_one_edit(existing, key):
+            return True
+    return False
+
+
 def _merge_ocr_page_text(existing: str, ocr_text: str) -> str:
     """稀疏文本页的 OCR 结果与文本层合并：保留原文，只追加文本层没有的行。
 
     直接替换会把文本层里可靠的部分（页码、型号、参数）换成 OCR 的错字；
-    只追加则能补齐图形排版里的正文，同时把"重复内容"控制住。
+    只追加则能补齐图形排版里的正文，同时把重复内容控制住。
+    去重按去空白、去标点和常见 OCR 形近字归一化，并允许单字符差。
     """
-    base = str(existing or '')
-    seen = {re.sub(r'\s+', '', line) for line in base.splitlines() if line.strip()}
+    base = str(existing or "")
+    seen = {_ocr_line_fingerprint(line) for line in base.splitlines() if line.strip()}
     extra = []
-    for line in str(ocr_text or '').splitlines():
-        key = re.sub(r'\s+', '', line)
-        if len(key) < 6 or key in seen:
+    for line in str(ocr_text or "").splitlines():
+        key = _ocr_line_fingerprint(line)
+        if len(key) < 6 or _ocr_line_is_duplicate(key, seen):
             continue
         seen.add(key)
         extra.append(line.strip())
     if not extra:
         return base
-    return (base.rstrip() + '\n' + '\n'.join(extra)).strip()
+    return (base.rstrip() + "\n" + "\n".join(extra)).strip()
 
 
 def _classify_pdf_page_diagnostic(item: dict, source_text: str = '') -> dict:

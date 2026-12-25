@@ -35,6 +35,32 @@ _MEANINGFUL_LOCAL_REWRITE_PAIRS = {
     frozenset({"click", "tap"}),
 }
 
+_PROTECTED_EN_MODALITY = frozenset({
+    "must", "shall", "should", "may", "might", "can", "could",
+    "cannot", "not", "never", "only", "always", "optional", "required",
+})
+
+
+def _english_modality_tokens(text: str) -> set[str]:
+    lowered = str(text or "").lower()
+    lowered = re.sub(r"\bcannot\b", "can not", lowered)
+    lowered = re.sub(
+        r"\b(must|shall|should|can|could|may|might|do|does|did|is|are|was|were|would)n['’]?t\b",
+        r"\1 not",
+        lowered,
+    )
+    return set(re.findall(r"[a-z]+", lowered)) & _PROTECTED_EN_MODALITY
+
+
+def ai_suggestion_changes_protected_modality(original: Any, suggestion: Any) -> bool:
+    """否定、情态或限定词变化会改操作约束，不能当局部校对自动提级。"""
+    if _english_modality_tokens(original) != _english_modality_tokens(suggestion):
+        return True
+    cn_markers = ("不得", "禁止", "严禁", "必须", "应当", "可以")
+    orig = str(original or "")
+    sugg = str(suggestion or "")
+    return any((marker in orig) != (marker in sugg) for marker in cn_markers)
+
 
 def issue_value(issue: dict[str, Any], key: str, default: Any = "") -> Any:
     return issue.get(key, default) if isinstance(issue, dict) else getattr(issue, key, default)

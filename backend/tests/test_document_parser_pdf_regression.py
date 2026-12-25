@@ -363,6 +363,34 @@ def test_pdf_table_context_unavailable_returns_note(monkeypatch):
     assert "find_tables" in extracted["table_context_note"]
 
 
+def test_merge_ocr_page_text_drops_near_duplicate_lines():
+    from app.utils import document_parser
+
+    existing = "Version R01\nDo not open the cover.\nInstallation"
+    ocr = (
+        "Version RO1\n"
+        "Do not open the cover\n"
+        "Installatlon\n"
+        "Load the DNB mixture into the cartridge"
+    )
+
+    merged = document_parser._merge_ocr_page_text(existing, ocr)
+
+    assert "Version RO1" not in merged
+    assert "Installatlon" not in merged
+    assert merged.count("Version") == 1
+    assert "Load the DNB mixture into the cartridge" in merged
+
+
+def test_merge_ocr_page_text_keeps_short_serial_difference():
+    from app.utils import document_parser
+
+    merged = document_parser._merge_ocr_page_text("SNABC123", "SNABC124")
+
+    assert "SNABC123" in merged
+    assert "SNABC124" in merged
+
+
 def test_pdf_ocr_routing_only_replaces_image_only_and_richer_poor(monkeypatch):
     from app.utils import document_parser
 

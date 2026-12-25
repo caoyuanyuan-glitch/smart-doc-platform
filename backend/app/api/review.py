@@ -82,6 +82,7 @@ from app.utils.document_parser import (
 from app.utils.param_compare import extract_params, normalize_param_name, parse_value, _values_equal
 from app.review_engine.validation import (
     ai_suggestion_changes_protected_meaning as engine_ai_suggestion_changes_protected_meaning,
+    ai_suggestion_changes_protected_modality as engine_ai_suggestion_changes_protected_modality,
     ai_suggestion_violates_number_unit_spacing as engine_ai_suggestion_violates_number_unit_spacing,
     filter_ai_issues_without_document_evidence as engine_filter_ai_issues_without_document_evidence,
     has_substantive_suggestion as engine_has_substantive_suggestion,
@@ -749,6 +750,8 @@ def _promote_high_precision_ai_semantic_issues(issues):
         if re.findall(number_pattern, original) != re.findall(number_pattern, suggestion):
             continue
         if _ai_suggestion_changes_protected_meaning(original, suggestion):
+            continue
+        if _ai_suggestion_changes_protected_modality(original, suggestion):
             continue
         if SequenceMatcher(None, original, suggestion).ratio() < 0.65:
             continue
@@ -1837,24 +1840,30 @@ def _parse_issue_position(position):
     """解析 issue 位置，兼容规则通道的 start/end 与 AI 通道的 char_start/char_end。
 
     AI 通道写入的是全文绝对偏移（与 chunk_start 无关，实测 1130 条均为绝对偏移）。
-    此前只读 start，导致 AI 问题取不到位置、页码一律回落到第 1 页。
+    顶层 start/end 为 0/0 时是占位，不是文档开头，应回退到 char_start。
     """
     data = _decode_issue_position(position)
-    start = data.get("start")
-    end = data.get("end")
-    if start in (None, ""):
-        start = data.get("char_start")
-        if end in (None, ""):
-            end = data.get("char_end")
-    try:
-        start = int(start)
-    except (TypeError, ValueError):
-        start = 0
-    try:
-        end = int(end)
-    except (TypeError, ValueError):
-        end = 0
-    return (start, end)
+
+    def _as_int(value):
+        if value in (None, ""):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    start_i = _as_int(data.get("start"))
+    end_i = _as_int(data.get("end"))
+    placeholder = start_i in (None, 0) and end_i in (None, 0)
+    if start_i is None or placeholder:
+        char_start = _as_int(data.get("char_start"))
+        if char_start is not None:
+            start_i = char_start
+    if end_i is None or placeholder:
+        char_end = _as_int(data.get("char_end"))
+        if char_end is not None:
+            end_i = char_end
+    return (0 if start_i is None else start_i, 0 if end_i is None else end_i)
 
 
 def _page_number_from_position(content, position):
@@ -2852,6 +2861,10 @@ def _is_duplicate_punctuation_reduction(original, suggestion):
 
 def _ai_suggestion_changes_protected_meaning(original, suggestion):
     return engine_ai_suggestion_changes_protected_meaning(original, suggestion)
+
+
+def _ai_suggestion_changes_protected_modality(original, suggestion):
+    return engine_ai_suggestion_changes_protected_modality(original, suggestion)
 
 
 def _ai_suggestion_changes_numeric_values(original, suggestion):
@@ -4684,8 +4697,17 @@ def _normalize_ai_position_offsets(issues):
         raw_start = meta.get('char_start')
         if raw_start in (None, ''):
             continue
-        if meta.get('start') not in (None, ''):
-            continue
+        existing_start = meta.get('start')
+        existing_end = meta.get('end')
+        if existing_start not in (None, ''):
+            try:
+                start_i = int(existing_start)
+                end_i = int(existing_end or 0)
+            except (TypeError, ValueError):
+                start_i, end_i = None, None
+            # 0/0 是占位，继续用 char_start 覆盖。
+            if start_i not in (None, 0) or end_i not in (None, 0):
+                continue
         try:
             start = int(raw_start)
         except (TypeError, ValueError):
@@ -7139,9 +7161,57 @@ def _cluster_occurrences_html(issue, content="", section_index=None):
     )
 
 
+def _issue_fulltext_span(issue):
+    """取全文字符偏移：AI 通道顶层 start/end 常为 0，真实坐标在 char_start。"""
+    meta = _issue_meta(issue)
+    issue_pos_obj = _issue_value(issue, "position_object", {}) or {}
+    if not isinstance(issue_pos_obj, dict):
+        issue_pos_obj = {}
+    meta_pos_obj = meta.get("position_object") if isinstance(meta.get("position_object"), dict) else {}
+    pos_obj = {**meta_pos_obj, **issue_pos_obj}
+    anchor = meta.get("snippet_anchor") if isinstance(meta.get("snippet_anchor"), dict) else {}
+    original = str(_issue_value(issue, "original_text", "") or "")
+
+    def _as_int(value):
+        if value in (None, ""):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _span(start, end):
+        start_i = _as_int(start)
+        end_i = _as_int(end)
+        if start_i is None:
+            return None
+        if end_i is None or end_i <= start_i:
+            # 顶层 0/0 是 AI 通道占位，不能当成文档开头。
+            if start_i == 0:
+                return None
+            if original:
+                return start_i, start_i + len(original)
+            return None
+        if end_i > start_i >= 0:
+            return start_i, end_i
+        return None
+
+    for candidate in (
+        (pos_obj.get("char_start"), pos_obj.get("char_end")),
+        (_issue_value(issue, "char_start", None), _issue_value(issue, "char_end", None)),
+        (meta.get("char_start"), meta.get("char_end")),
+        (anchor.get("char_start"), anchor.get("char_end")),
+        (meta.get("start"), meta.get("end")),
+    ):
+        span = _span(*candidate)
+        if span:
+            return span
+    return 0, 0
+
+
 def _issue_context_html(issue, content, radius=_SNIPPET_CONTEXT_RADIUS):
     """原文前后文：报告里直接给可读上下文，避免只看到一个孤立片段。"""
-    start, end = _parse_issue_position(_issue_value(issue, "position", ""))
+    start, end = _issue_fulltext_span(issue)
     text = str(content or "")
     if not text or end <= start:
         return ""

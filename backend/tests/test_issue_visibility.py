@@ -596,3 +596,106 @@ def test_ai_position_char_start_resolves_page_number():
 
     assert review_api._parse_issue_position(position) == (8, 11)
     assert review_api._issue_page_number({"position": position}, content) == 3
+
+
+def test_ai_position_zero_placeholder_falls_back_to_char_start():
+    """顶层 start/end=0/0 是 AI 占位，页码必须回退到 char_start。"""
+    content = "第一页\f第二页\f第三页"
+    position = '{"start": 0, "end": 0, "char_start": 8, "char_end": 11}'
+
+    assert review_api._parse_issue_position(position) == (8, 11)
+    assert review_api._issue_page_number({"position": position}, content) == 3
+
+
+def _ai_semantic_hold_issue(original, suggestion, **overrides):
+    payload = {
+        "source": "ai",
+        "rule": "语法规则",
+        "category": "语法",
+        "original_text": original,
+        "suggestion": suggestion,
+        "description": "用词",
+        "confidence": 80,
+        "publish_state": "hold",
+        "hold_reason": "ai:default_hold",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_ai_semantic_promotion_keeps_modality_and_limiter_changes_on_hold(monkeypatch):
+    monkeypatch.setenv("REVIEW_AI_SEMANTIC_PROMOTE", "1")
+    issues = [
+        _ai_semantic_hold_issue(
+            "Users must not open the cover during sequencing.",
+            "Users must open the cover during sequencing.",
+        ),
+        _ai_semantic_hold_issue(
+            "The operator must wear gloves.",
+            "The operator may wear gloves.",
+        ),
+        _ai_semantic_hold_issue(
+            "Use only the supplied adapter.",
+            "Use the supplied adapter.",
+        ),
+        _ai_semantic_hold_issue(
+            "The software can export the report.",
+            "The software must export the report.",
+        ),
+        _ai_semantic_hold_issue(
+            "避免产生气泡或溢出到其它孔位",
+            "避免产生气泡或溢出到其他孔位",
+            rule="同一概念全文统一",
+            category="术语一致性",
+            description="用词统一",
+        ),
+    ]
+
+    review_api._promote_high_precision_ai_semantic_issues(issues)
+
+    assert all(issue["publish_state"] == "hold" for issue in issues[:4])
+    assert issues[4]["publish_state"] == "confirmed"
+
+
+def test_issue_context_html_uses_char_start_when_position_start_is_zero():
+    content = "Intro paragraph. Repeat the step in in the manual when the reagent is loaded."
+    start = content.index("in in")
+    issue = {
+        "original_text": "in in",
+        "position": '{"start": 0, "end": 0, "char_start": %d, "char_end": %d}' % (start, start + 5),
+    }
+
+    html = review_api._issue_context_html(issue, content)
+
+    assert 'class="ctx-hit"' in html
+    assert "Repeat the step" in html
+    assert "the manual when" in html
+
+
+def test_issue_context_html_uses_position_object_char_start():
+    content = "Intro paragraph. Repeat the step in in the manual when the reagent is loaded."
+    start = content.index("in in")
+    issue = {
+        "original_text": "in in",
+        "position": '{"start": 0, "end": 0}',
+        "position_object": {"char_start": start, "char_end": start + 5},
+    }
+
+    html = review_api._issue_context_html(issue, content)
+
+    assert 'class="ctx-hit"' in html
+    assert "Repeat the step" in html
+    assert "the reagent is loaded" in html
+
+
+def test_issue_context_html_keeps_document_start_span():
+    content = "in in the first sentence continues here."
+    issue = {
+        "original_text": "in in",
+        "position": '{"start": 0, "end": 5}',
+    }
+
+    html = review_api._issue_context_html(issue, content)
+
+    assert 'class="ctx-hit"' in html
+    assert "the first sentence" in html
