@@ -464,9 +464,9 @@ def test_judgment_stats_reads_legacy_hold_from_position_meta():
 
         def all(self):
             return [
-                (7, "pending", "ai", "", "AI-PAGE-REVIEW", "legacy hold", "legacy hold",
+                (7, "pending", "ai", "", "AI-PAGE-REVIEW", "", "legacy hold", "legacy hold",
                  '{"needs_human_review": true, "hold_reason": "visual:uncertain"}', ""),
-                (7, "confirmed", "ai", "confirmed", "TERM-001", "visible", "visible",
+                (7, "confirmed", "ai", "confirmed", "TERM-001", "", "visible", "visible",
                  "{}", ""),
             ]
 
