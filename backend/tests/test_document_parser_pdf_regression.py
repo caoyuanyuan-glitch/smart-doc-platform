@@ -65,7 +65,10 @@ def test_clean_pdf_text_normalizes_operator_spacing_and_units():
     cleaned = document_parser.clean_pdf_text(raw)
 
     assert "Cytoactivity < 5%" in cleaned
-    assert "6 μL" in cleaned
+    # 数字与单位连写本身就是要审核的缺陷（DOC-SPACE-003/HR004），
+    # 解析阶段不能替作者补空格，否则规则从输入里永远看不到连写。
+    assert "6μL" in cleaned
+    assert "6 μL" not in cleaned
     assert "Cat. No.: ABC-001" in cleaned
     assert "4℃" in cleaned
 
