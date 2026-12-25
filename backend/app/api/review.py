@@ -683,7 +683,7 @@ _AI_SEMANTIC_HINT = re.compile(
 )
 _AI_SEMANTIC_CATEGORY = re.compile(r"术语|用词|语法|拼写|terminolog|grammar|spelling", re.IGNORECASE)
 _AI_SEMANTIC_PROMOTE_BLOCK = re.compile(
-    r"操作步骤|界面|按钮|图标|流程|顺序|表格|编号|引用|数字|单位|空格|标点|括号|格式|密码|合规|视觉|"
+    r"操作步骤|界面|按钮|图标|流程|顺序|表格|术语表|编号|引用|数字|单位|空格|标点|句号|括号|格式|密码|合规|视觉|"
     r"operation|button|icon|table|reference|password|format",
     re.IGNORECASE,
 )
@@ -732,7 +732,10 @@ def _promote_high_precision_ai_semantic_issues(issues):
             continue
         if not _AI_SEMANTIC_HINT.search(" ".join([category, rule, description])):
             continue
-        if _AI_SEMANTIC_PROMOTE_BLOCK.search(" ".join([category, rule])):
+        if _AI_SEMANTIC_PROMOTE_BLOCK.search(" ".join([category, rule, description, original, suggestion])):
+            continue
+        # 仅增删空白属于分隔/排版校对，不作为高置信语义问题自动提级。
+        if re.sub(r"\s+", "", original) == re.sub(r"\s+", "", suggestion):
             continue
         if pipeline_hallucinated_substitution_term(issue):
             continue

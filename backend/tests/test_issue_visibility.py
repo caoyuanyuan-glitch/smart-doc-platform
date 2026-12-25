@@ -519,6 +519,29 @@ def test_ai_semantic_promotion_only_for_minimal_safe_edits():
             "original_text": "避免产生气泡或溢出到其它孔位", "suggestion": "避免产生气泡或溢出到其他孔位",
             "confidence": 65, "publish_state": "hold", "hold_reason": "ai:default_hold",
         },
+        {
+            "source": "ai", "rule": "符号标题与说明之间缺少分隔", "category": "术语一致性",
+            "original_text": "【WLAN】 网络接口连接网络", "suggestion": "【WLAN】 网络接口 连接网络",
+            "description": "术语之间缺少分隔", "confidence": 70,
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "错别字/文本残留", "category": "术语一致性",
+            "original_text": "操作区操作区四标和按钮说明如下:", "suggestion": "操作区图标和按钮说明如下：",
+            "description": "错别字", "confidence": 70,
+            "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "中文句号与英文句号混用", "category": "术语一致性",
+            "original_text": "ssDNA 单链DNA. UPS 不间断电源。", "suggestion": "ssDNA 单链DNA。UPS 不间断电源。",
+            "confidence": 80, "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
+        {
+            "source": "ai", "rule": "术语表条目缺少英文术语名称", "category": "术语一致性",
+            "original_text": "测序超前。这种多合成碱基的情况就称为 Runon。",
+            "suggestion": "Runon 测序超前。这种多合成碱基的情况就称为 Runon。",
+            "confidence": 70, "publish_state": "hold", "hold_reason": "ai:default_hold",
+        },
     ]
 
     review_api._promote_high_precision_ai_semantic_issues(issues)
