@@ -827,7 +827,9 @@ _OCR_LINE_CONFUSABLES = str.maketrans({
 def _ocr_line_fingerprint(line: str) -> str:
     key = re.sub(r"\s+", "", str(line or ""))
     key = re.sub(r"[^\w]+", "", key, flags=re.UNICODE)
-    return key.translate(_OCR_LINE_CONFUSABLES).lower()
+    # 不做 O/o→0、I/l/|→1 折叠：OCR 合并去重若折叠形近字，会把仅差 1 位数字的
+    # 型号/批号行误判为重复并吞掉。只做去空白标点 + 大小写归一。
+    return key.lower()
 
 
 def _ocr_line_within_one_edit(left: str, right: str) -> bool:
@@ -852,17 +854,9 @@ def _ocr_line_within_one_edit(left: str, right: str) -> bool:
 
 
 def _ocr_line_is_duplicate(key: str, seen: set[str]) -> bool:
-    if key in seen:
-        return True
-    # 短编号差 1 个字符可能是真不同（SN/货号）；单字符近似只用于较长行。
-    if len(key) < 10:
-        return False
-    for existing in seen:
-        if len(existing) < 10 or abs(len(existing) - len(key)) > 1:
-            continue
-        if _ocr_line_within_one_edit(existing, key):
-            return True
-    return False
+    # 仅精确指纹去重，不放宽单字符编辑距离：型号/批号常仅差 1 位数字，
+    # 近似判重会把真不同的行吞掉。
+    return key in seen
 
 
 def _merge_ocr_page_text(existing: str, ocr_text: str) -> str:
@@ -870,7 +864,7 @@ def _merge_ocr_page_text(existing: str, ocr_text: str) -> str:
 
     直接替换会把文本层里可靠的部分（页码、型号、参数）换成 OCR 的错字；
     只追加则能补齐图形排版里的正文，同时把重复内容控制住。
-    去重按去空白、去标点和常见 OCR 形近字归一化，并允许单字符差。
+    去重按去空白、去标点与大小写归一后的精确指纹，不做形近字折叠或编辑距离放宽。
     """
     base = str(existing or "")
     seen = {_ocr_line_fingerprint(line) for line in base.splitlines() if line.strip()}

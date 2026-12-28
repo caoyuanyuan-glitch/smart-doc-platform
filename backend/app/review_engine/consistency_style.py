@@ -27,13 +27,28 @@ _MAX_REPORTS_PER_PATTERN = 6
 _ORDER_RE = re.compile(
     r"\b([A-Za-z][A-Za-z]{2,})\s+and\s+([A-Za-z][A-Za-z]{2,})\b"
 )
+# 两侧单位必须捕获并纳入分组键：否则「20~80%」与「20 to 80 mL」因数字对
+# 相同被误判为「同一数值范围的两种写法」（实测误报并抹掉 mL）。长单位在前，
+# 避免 `m` 抢先匹配 `mL`/`min`。
+_UNIT = r"(?:%|℃|°C|mL|uL|μL|mg|ng|kg|mm|cm|min|sec|bp|kb|Mb|Gb|g|h|L|s|m)"
 _RANGE_TILDE_RE = re.compile(
-    r"\b(\d+(?:\.\d+)?)\s*(?:%|℃|°C)?\s*~\s*(\d+(?:\.\d+)?)\s*(?:%|℃|°C)?"
-)
-_RANGE_TO_RE = re.compile(
-    r"\b(\d+(?:\.\d+)?)\s*(?:%|℃|°C)?\s+to\s+(\d+(?:\.\d+)?)\s*(?:%|℃|°C)?",
+    rf"\b(\d+(?:\.\d+)?)\s*({_UNIT})?\s*~\s*(\d+(?:\.\d+)?)\s*({_UNIT})?",
     re.IGNORECASE,
 )
+_RANGE_TO_RE = re.compile(
+    rf"\b(\d+(?:\.\d+)?)\s*({_UNIT})?\s+to\s+(\d+(?:\.\d+)?)\s*({_UNIT})?",
+    re.IGNORECASE,
+)
+
+
+def _norm_unit(unit):
+    """按量纲类归一化：无量纲/百分比/温度兼容（沿用原口径），实体单位各自独立。
+
+    这样「20%~80%」与省略百分号的「20 to 80」仍可配对，而「20~80%」与
+    「20 to 80 mL」因 % 与 mL 量纲不同不会误配。
+    """
+    u = str(unit or "").strip().lower()
+    return "" if u in ("", "%", "℃", "°c") else u
 _ORDER_STOP = frozenset([
     "the", "for", "nor", "yet", "but", "not", "both", "each", "few", "more",
     "most", "other", "some", "such", "only", "own", "same", "than", "then",
@@ -113,14 +128,16 @@ def _scan_word_order(text: str) -> list[dict]:
 
 def _scan_range_notation(text: str) -> list[dict]:
     """同一数值对同时出现 A~B 与 A to B 时，只报少数写法。"""
-    grouped: dict[tuple[str, str], dict[str, list[tuple[int, int, str]]]] = defaultdict(
+    grouped: dict[tuple, dict[str, list[tuple[int, int, str]]]] = defaultdict(
         lambda: defaultdict(list)
     )
     for match in _RANGE_TILDE_RE.finditer(text):
-        key = (match.group(1), match.group(2))
+        key = (match.group(1), _norm_unit(match.group(2)),
+               match.group(3), _norm_unit(match.group(4)))
         grouped[key]["tilde"].append((match.start(), match.end(), match.group(0)))
     for match in _RANGE_TO_RE.finditer(text):
-        key = (match.group(1), match.group(2))
+        key = (match.group(1), _norm_unit(match.group(2)),
+               match.group(3), _norm_unit(match.group(4)))
         grouped[key]["to"].append((match.start(), match.end(), match.group(0)))
 
     issues: list[dict] = []

@@ -430,10 +430,13 @@ def test_report_location_display_returns_chapter_leaf_only():
 
 
 def test_report_location_falls_back_to_nearest_previous_section():
-    section_index = {3: [(1, "Safety", 0, "Safety")]}
+    # P1-3 修复：仅回溯最近 3 页，避免大纲稀疏时跨章节误归属。
+    near_index = {7: [(1, "Safety", 0, "Safety")]}
+    far_index = {3: [(1, "Safety", 0, "Safety")]}
     issue = {"original_text": "x", "position": '{"start": 0, "end": 1, "page_number": 9}'}
 
-    assert review_api._report_location_display(issue, "body", section_index) == "Safety"
+    assert review_api._report_location_display(issue, "body", near_index) == "Safety"
+    assert review_api._report_location_display(issue, "body", far_index) == "全文（未定位到章节）"
 
 
 def test_chinese_context_halfwidth_punctuation_is_reported():

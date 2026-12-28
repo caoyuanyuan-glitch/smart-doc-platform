@@ -376,9 +376,11 @@ def test_merge_ocr_page_text_drops_near_duplicate_lines():
 
     merged = document_parser._merge_ocr_page_text(existing, ocr)
 
-    assert "Version RO1" not in merged
-    assert "Installatlon" not in merged
-    assert merged.count("Version") == 1
+    # P1-1 修复：仅精确指纹去重，不再折叠形近字/放宽单字符编辑距离，
+    # 避免把仅差 1 位的型号行（R01/RO1、Installation/Installatlon）吞掉。
+    assert "Version RO1" in merged
+    assert "Installatlon" in merged
+    assert merged.count("Do not open the cover") == 1
     assert "Load the DNB mixture into the cartridge" in merged
 
 

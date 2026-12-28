@@ -3633,6 +3633,24 @@ def _hold_style_baseline_issues(issues):
     return issues
 
 
+def _hold_unverified_consistency_order_issues(issues):
+    """词序体例多数基准仅作线索，语境中并列词序常各有含义，默认转 HOLD 待人工裁定。
+
+    DET-CONSIST-ORDER-001 由确定性规则产出（source=rule），不受
+    _style_baseline_held 降级；显式转 HOLD 避免正常英文并列词序直达 confirmed。
+    """
+    held = 0
+    for issue in issues or []:
+        if str(_issue_value(issue, "publish_state", "") or "") == "hold":
+            continue
+        if str(_issue_value(issue, "rule", "") or "").upper() == "DET-CONSIST-ORDER-001":
+            _mark_issue_hold(issue, "consistency:order_unverified")
+            held += 1
+    if held:
+        print(f"[审核] 词序体例线索转HOLD: {held} 个")
+    return issues
+
+
 def _should_drop_low_value_review_issue(issue, rule_counts):
     rule = str(_issue_value(issue, 'rule', '') or '').upper()
     source = str(_issue_value(issue, 'source', '') or '').lower()
@@ -4125,6 +4143,7 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     issues = _sanitize_issue_suggestions(issues)
     ai_filter_diagnostics["after_sanitize_ai"] = _count_ai_issues(issues)
     issues = _hold_style_baseline_issues(issues)
+    issues = _hold_unverified_consistency_order_issues(issues)
 
     use_legacy_post_filters = _review_env_bool('REVIEW_USE_LEGACY_POST_FILTERS', False)
     ai_filter_diagnostics["legacy_post_filters_enabled"] = use_legacy_post_filters
@@ -4221,6 +4240,22 @@ def _finalize_review_issues(issues, content, false_positive_signatures, document
     issues = _hold_ai_suggestions_by_default(issues)
     issues = _suppress_low_confidence_ai_issues(issues)
     issues = _promote_high_precision_ai_semantic_issues(issues)
+    # 参考 dify-MCP 的输出层硬门禁（四档分流 + G1 外部语料隔离 + 输出层自洽）：
+    # 只作用于 AI 来源，确定性规则不动；DROP→suppressed 留痕、DOWNGRADE→hold 归风格建议，
+    # 18 条 selftest 护栏守住标点前空格/词重复/℃单位空格等真问题不被误删。
+    if _review_env_bool('REVIEW_DIFY_OUTPUT_GUARD', True):
+        try:
+            from app.review_engine import dify_output_guard as _dify_guard
+            issues, _dg_stats = _dify_guard.apply_dify_output_guard(
+                issues, mark_hold=_mark_issue_hold, mark_suppressed=_mark_issue_suppressed
+            )
+            ai_filter_diagnostics["dify_output_guard"] = _dg_stats
+            _d = _dg_stats.get("tiers", {})
+            if _d.get("DROP_ARTIFACT") or _d.get("DROP_RULED") or _d.get("DOWNGRADE"):
+                print(f"[审核] dify输出层门禁: 丢弃伪影/免报 {_d.get('DROP_ARTIFACT', 0)}/{_d.get('DROP_RULED', 0)} "
+                      f"个, 风格降级 {_d.get('DOWNGRADE', 0)} 个")
+        except Exception as _dg_err:
+            print(f"[审核] dify输出层门禁加载失败(非致命): {_dg_err}")
     issues = _attach_snippet_anchors(issues, content)
     return issues, ai_filter_diagnostics
 
@@ -4844,6 +4879,23 @@ def _apply_page_kind_policy(issues, page_metadata):
     return counts
 
 
+# 纯像素排版特征：真实显示形态（缩进/加粗/线宽/符号形状/引号方向/对齐等）
+# 在 PDF 文本层读不出来，必须看渲染页才能判定。_should_visual_verify_issue
+# （配 key 时决定送哪些 issue 去复核）与 _issue_requires_visual_evidence
+# （无 key 时决定哪些必须转 HOLD）共用此集合，保证两处口径一致，
+# 避免“配 key 能复核、无 key 却当文本层 confirmed”的错配。
+# 只收“文本层确实读不出真实显示形态”的特征：
+# - 全角/半角括号、乘号字符本身在文本层可读，属文本可判定，不得纳入（1187/1409 教训）；
+# - 英文 alignment 会误命中 “alignment pins” 这类语法/术语题，也不纳入。
+_VISUAL_PIXEL_MARKERS = (
+    '缩进', '加粗', '字重', '线宽', '线条粗细', '框线', '边框',
+    '页边距', '留白', '重叠', '遮挡', '裁切', '溢出',
+    '样式不统一', '行距', '段距', '图片显示不全', '图片尺寸', '白边', '颜色异常',
+    'indent', 'bold', 'font weight', 'line width', 'margin', 'style mismatch',
+)
+_TEXT_VERIFIABLE_RULE_RE = re.compile(r'^DOC-(?:SPACE|PUNCT|BRACKET|QUOTE|CLI)', re.IGNORECASE)
+
+
 def _should_visual_verify_issue(issue, file_type):
     if str(file_type or '').lower() != 'pdf':
         return False
@@ -4853,6 +4905,16 @@ def _should_visual_verify_issue(issue, file_type):
     rule = str(_issue_value(issue, 'rule', '') or '').upper()
     description = str(_issue_value(issue, 'description', '') or '')
     blob = ' '.join([category, rule, description]).lower()
+
+    # 确定性文本可自证规则号（空格/标点/括号/引号/命令行）一律不进视觉复核，
+    # 即便描述顺带提到“缩进/表格/版式”也不放行——避免把这些真问题转视觉
+    # HOLD 造成成批漏检（1187/1409 教训）。守卫必须放在最前，覆盖下方兜底。
+    if _TEXT_VERIFIABLE_RULE_RE.match(rule):
+        return False
+
+    # 纯像素视觉特征豁免 text_markers：描述里即便顺带出现“标点/格式”也需看图。
+    if source == 'ai' and any(marker in blob for marker in _VISUAL_PIXEL_MARKERS):
+        return True
 
     text_markers = (
         'grammar', 'spelling', 'punctuation', 'terminology',
@@ -4910,7 +4972,8 @@ def _issue_requires_visual_evidence(issue, file_type):
     visual_layout_terms = (
         r'(?:居中|对齐|缩进|间距|行距|字号|字体|颜色|加粗|斜体|下划线|分栏|分页|跨页|'
         r'页眉|页脚|页边距|留白|空白页|重叠|遮挡|裁切|溢出|边框|表格线|单元格错位|'
-        r'图片缺失|插图缺失|示意图缺失|截图缺失)'
+        r'线宽|粗细|框线|字重|段距|样式不统一|'
+        r'图片显示不全|图片尺寸|白边|图片缺失|插图缺失|示意图缺失|截图缺失)'
     )
     visual_rule_markers = ('PDF-VISUAL', 'LAYOUT', 'VISUAL')
     # 前置守卫：空格 / 标点 / 单位空格 / 粘连是纯文本可核验的确定性缺陷，
@@ -4952,6 +5015,10 @@ def _issue_requires_visual_evidence(issue, file_type):
         if re.search(visual_layout_terms, blob):
             return True
     if any(marker in rule.upper() for marker in visual_rule_markers):
+        return True
+    # 纯像素排版特征即使 category 不是“版式”（如被归到“标点/格式排版”），
+    # 也必须看渲染页；与 _should_visual_verify_issue 共用同一集合，保证两处口径一致。
+    if any(marker in blob for marker in _VISUAL_PIXEL_MARKERS):
         return True
 
     return False
@@ -5092,9 +5159,14 @@ def _decode_visual_bbox(raw):
 def _visual_provider_available(provider: str) -> bool:
     name = str(provider or "").strip().lower()
     if name == "kimi":
-        return bool(getattr(ai_client, "kimi_client", None))
+        # 专用 Kimi VL 客户端（KIMI_VL_BASE_URL）优先，回退通用 kimi 客户端
+        return bool(getattr(ai_client, "kimi_vl_client", None) or getattr(ai_client, "kimi_client", None))
     if name == "qwen":
-        return bool(getattr(ai_client, "qwen_client", None) or getattr(ai_client, "dashscope_client", None))
+        return bool(
+            getattr(ai_client, "qwen_vl_client", None)
+            or getattr(ai_client, "qwen_client", None)
+            or getattr(ai_client, "dashscope_client", None)
+        )
     if name == "visual":
         # 通用 OpenAI 兼容视觉插槽（VISUAL_API_KEY / VISUAL_BASE_URL / VISUAL_MODEL）
         return bool(getattr(ai_client, "visual_client", None))
@@ -7694,6 +7766,9 @@ def _extra_visual_issue_category(issue_type: str) -> str:
         "crowded": "表格/版式",
         "thick_lines": "表格/版式",
         "style_mismatch": "表格/版式",
+        "indent": "表格/版式",
+        "bold": "表格/版式",
+        "symbol_shape": "表格/版式",
         "image_off_center": "图片/图表",
         "color": "图片/图表",
         "content_missing": "结构完整性",
@@ -7707,6 +7782,9 @@ def _extra_visual_issue_description(issue_type: str, reason: str) -> str:
         "image_off_center": "图片未居中",
         "color": "图片颜色异常",
         "style_mismatch": "同类元素样式不统一",
+        "indent": "段落/列表缩进不齐",
+        "bold": "字号/字重（加粗）与同级内容不一致",
+        "symbol_shape": "乘号/括号形状等符号显示异常",
         "content_missing": "文字说明与图标/内容不符或缺失",
     }
     label = descriptions.get(issue_type, "版式疑点")
@@ -10873,7 +10951,9 @@ def _report_location_leaf(location):
     for part in reversed(parts):
         if _chapter_title_usable(part):
             return part
-    return parts[-1] if parts else ''
+    # 全部节点均不可用（图注/版权行）时返回空串，交给 _report_location_display
+    # 出「全文（未定位到章节）」，不要把末尾图注当章节名露出。
+    return ''
 
 
 def _nearest_section_title(section_index, page_no):
@@ -10883,7 +10963,8 @@ def _nearest_section_title(section_index, page_no):
     """
     if not section_index or not page_no:
         return ''
-    for page in range(int(page_no), 0, -1):
+    # 限制向前回溯页距，避免大纲稀疏时把问题跨章节归到几十页前的一节。
+    for page in range(int(page_no), max(0, int(page_no) - 3), -1):
         for item in reversed(section_index.get(page) or []):
             if isinstance(item, (tuple, list)) and len(item) >= 4:
                 path = str(item[3] or item[1] or '')

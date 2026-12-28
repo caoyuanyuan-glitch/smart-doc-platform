@@ -644,16 +644,16 @@
     <el-dialog
       v-model="issueDialogVisible"
       :title="`问题详情 - 任务#${currentTaskId}`"
-      :width="issuePdfPreviewVisible ? '96%' : '95%'"
+      width="95%"
       top="5vh"
       body-class="issue-detail-dialog-body"
     >
       <div class="issue-dialog-toolbar">
-        <el-input v-model="issueFilter.keyword" placeholder="搜索原文 / 建议 / 规则 / 章节 / 页码" style="width:300px" clearable />
+        <el-input v-model="issueFilter.keyword" placeholder="搜索原文 / 建议 / 规则 / 章节" style="width:300px" clearable />
         <el-select v-model="issueFilter.category" placeholder="分类" clearable style="width:140px;margin-left:8px">
           <el-option v-for="cat in dialogCategories" :key="cat" :label="cat" :value="cat" />
         </el-select>
-          <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
+        <el-select v-model="issueFilter.status" placeholder="状态" clearable style="width:140px;margin-left:8px">
           <el-option label="待确认" value="pending" />
           <el-option label="已确认" value="confirmed" />
           <el-option label="误报" value="false_positive" />
@@ -677,15 +677,6 @@
           <el-badge v-if="auditTraces.length > 0 && !showAuditTraces" :value="auditTraces.length" class="trace-badge" />
         </el-button>
         <span style="margin-left:auto">
-          <el-button
-            v-if="currentReviewIsPdf"
-            size="small"
-            :type="issuePdfPreviewVisible ? 'primary' : 'info'"
-            plain
-            @click="toggleIssuePdfPreview"
-          >
-            {{ issuePdfPreviewVisible ? '隐藏 PDF 定位' : 'PDF 定位' }}
-          </el-button>
           <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="openParsedTextDialog">查看解析文本</el-button>
           <el-button size="small" type="info" plain :disabled="!currentTaskId" @click="compareGoldAnswer">对比标准答案</el-button>
           <el-button size="small" type="warning" plain @click="openManualIssueDialog">补充上报</el-button>
@@ -1018,15 +1009,13 @@
         </template>
       </el-alert>
 
-      <div class="issue-detail-layout" :class="{ 'with-pdf': issuePdfPreviewVisible }">
+      <div class="issue-detail-layout">
       <div class="issue-detail-list">
       <el-table
         :data="pagedDialogIssues"
         border
         height="60vh"
         @selection-change="onIssueSelectionChange"
-        @row-click="onIssueRowClick"
-        :row-class-name="issueRowClassName"
         ref="issueTableRef"
         row-key="id"
         class="issue-detail-table"
@@ -1035,21 +1024,6 @@
         <el-table-column label="ID" width="70">
           <template #default="scope">
             {{ formatIssueDisplayId(scope.$index) }}
-          </template>
-        </el-table-column>
-        <el-table-column v-if="currentReviewIsPdf" label="定位" width="92">
-          <template #default="scope">
-            <el-button
-              v-if="issuePageNumber(scope.row)"
-              size="small"
-              type="primary"
-              link
-              @click.stop="focusIssueOnPdf(scope.row)"
-            >
-              {{ issuePageLabel(scope.row) }}
-              <span v-if="issueHasBBox(scope.row)"> · 框选</span>
-            </el-button>
-            <span v-else class="locate-muted">无页码</span>
           </template>
         </el-table-column>
         <el-table-column prop="severity" label="级别" width="150">
@@ -1131,29 +1105,6 @@
           </template>
         </el-table-column>
       </el-table>
-      </div>
-      <div v-if="issuePdfPreviewVisible" class="issue-detail-pdf">
-        <div class="issue-pdf-toolbar">
-          <span class="issue-pdf-title">
-            {{ issuePdfSourceName || '原始 PDF' }}
-            <el-tag v-if="issuePdfSourceLoading" size="small" type="info" effect="plain">加载中</el-tag>
-            <el-tag v-else-if="issuePdfSourceError" size="small" type="danger" effect="plain">{{ issuePdfSourceError }}</el-tag>
-          </span>
-          <span class="issue-pdf-hint">点击左侧「定位」跳转到对应页面并框选</span>
-        </div>
-        <div class="issue-pdf-frame">
-          <PdfPreview
-            v-if="issuePdfPreviewVisible && issuePdfSourceUrl && !issuePdfSourceError"
-            ref="issuePdfPreviewRef"
-            :pdf-url="issuePdfSourceUrl"
-            :file-name="issuePdfSourceName || 'document.pdf'"
-            :initial-page="issuePdfHighlightPage || 1"
-            :highlight-page="issuePdfHighlightPage"
-            :overlays="issuePdfOverlays"
-            @loaded="onIssuePdfLoaded"
-          />
-          <el-empty v-else-if="!issuePdfSourceLoading" description="未找到可预览的 PDF" :image-size="72" />
-        </div>
       </div>
       </div>
       <div class="dialog-footer">
@@ -1547,7 +1498,6 @@ import { useRoute, useRouter } from 'vue-router'
 import { documentAPI, reviewAPI, rulesAPI, getAPIErrorMessage, getBlobErrorMessage } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
-import PdfPreview from '@/components/PdfPreview.vue'
 
 defineOptions({ name: 'Review' })
 
@@ -1576,14 +1526,6 @@ let sseConnections = new Map()  // reviewId → EventSource
 // 问题详情弹窗
 const issueDialogVisible = ref(false)
 const currentTaskId = ref(null)
-const issuePdfPreviewVisible = ref(false)
-const issuePdfPreviewRef = ref(null)
-const issuePdfSourceUrl = ref('')
-const issuePdfSourceName = ref('')
-const issuePdfSourceLoading = ref(false)
-const issuePdfSourceError = ref('')
-const issuePdfHighlightPage = ref(0)
-const issuePdfHighlightKey = ref('')
 const issueViewTab = ref('visible')
 const issueFilter = reactive({ keyword: '', category: '', status: '', severity: '', source: '' })
 const selectedIssueIds = ref([])
@@ -1628,6 +1570,7 @@ const dialogSources = computed(() => {
   }
   return Array.from(set).sort()
 })
+const ISSUE_SEVERITY_RANK = { fatal: 0, serious: 1, general: 2, suggestion: 3 }
 const filteredDialogIssues = computed(() => {
   const list = taskIssues[currentTaskId.value] || []
   const holdView = issueViewTab.value === 'hold'
@@ -1642,6 +1585,12 @@ const filteredDialogIssues = computed(() => {
     }
     if (hideSuspectedFalsePositives.value && issueHasFlag(i, 'possible_false_positive')) return false
     return true
+  }).sort((a, b) => {
+    // 默认排序：严重度优先，同级高置信度优先（纯呈现层，不改判定）。
+    const sa = ISSUE_SEVERITY_RANK[String(a.severity || '').toLowerCase()] ?? 9
+    const sb = ISSUE_SEVERITY_RANK[String(b.severity || '').toLowerCase()] ?? 9
+    if (sa !== sb) return sa - sb
+    return Number(b.confidence || 0) - Number(a.confidence || 0)
   })
 })
 const pagedDialogIssues = computed(() => {
@@ -1892,8 +1841,7 @@ function issueSearchHaystack(issue) {
   const category = String(issue?.category || '')
   const rule = String(issue?.rule || '')
   const source = sourceLabel(issue?.source)
-  const page = issuePageLabel(issue)
-  return `${shownOriginal} ${suggestion} ${description} ${chapter} ${page} ${category} ${rule} ${source}`.toLowerCase()
+  return `${shownOriginal} ${suggestion} ${description} ${chapter} ${category} ${rule} ${source}`.toLowerCase()
 }
 
 function percentText(value) {
@@ -3409,109 +3357,6 @@ function issuePositionMeta(issue) {
   return parsed && typeof parsed === 'object' ? parsed : {}
 }
 
-function issuePageNumber(issue) {
-  const top = Number(issue?.page_number || issue?.page || issue?.page_no)
-  if (Number.isFinite(top) && top > 0) return top
-  const meta = issuePositionMeta(issue)
-  const nested = Number(meta.page_number || meta.page || meta.page_no)
-  if (Number.isFinite(nested) && nested > 0) return nested
-  return null
-}
-
-function issuePageLabel(issue) {
-  const page = issuePageNumber(issue)
-  return page ? `第${page}页` : ''
-}
-
-function parseBBox(raw) {
-  if (!raw) return null
-  let value = raw
-  if (typeof value === 'string') {
-    try {
-      value = JSON.parse(value)
-    } catch {
-      return null
-    }
-  }
-  if (value && !Array.isArray(value) && typeof value === 'object') {
-    value = value.bbox || value.rect || null
-  }
-  if (!Array.isArray(value) || value.length < 4) return null
-  const box = value.slice(0, 4).map((item) => Number(item))
-  if (!box.every(Number.isFinite)) return null
-  if (box[2] <= box[0] || box[3] <= box[1]) return null
-  return box
-}
-
-function issueBBox(issue) {
-  if (!issue) return null
-  const direct = parseBBox(issue.anchor_bbox)
-  if (direct) return direct
-  const meta = issuePositionMeta(issue)
-  const positionObject = meta.position_object || {}
-  const anchor = meta.anchor || {}
-  return parseBBox(meta.bbox)
-    || parseBBox(meta.rect)
-    || parseBBox(anchor.bbox)
-    || parseBBox(positionObject.bbox)
-}
-
-function issueHasBBox(issue) {
-  return Boolean(issueBBox(issue))
-}
-
-function issueVisualVerification(issue) {
-  const meta = issuePositionMeta(issue)
-  const raw = meta.visual_verification
-  if (!raw) return null
-  if (typeof raw === 'object') return raw
-  return parseMaybeJson(raw)
-}
-
-function issuePdfFocusKey(issue) {
-  if (!issue) return ''
-  return String(issue.id ?? issue.__rowKey ?? issue.key ?? '')
-}
-
-const currentReviewIsPdf = computed(() => {
-  const fromReport = String(currentReport.value?.document_file_type || '').toLowerCase()
-  if (fromReport) return fromReport === 'pdf'
-  const fromReview = reviews.value.find(item => item.id === currentTaskId.value)
-  return String(fromReview?.document_file_type || '').toLowerCase() === 'pdf'
-})
-
-const issuePdfOverlays = computed(() => {
-  const list = taskIssues[currentTaskId.value] || []
-  const overlays = []
-  for (const issue of list) {
-    const page = issuePageNumber(issue)
-    if (!page) continue
-    const key = issuePdfFocusKey(issue)
-    const bbox = issueBBox(issue)
-    if (bbox) {
-      overlays.push({
-        key: `anchor-${key}`,
-        page,
-        bbox,
-        kind: 'anchor',
-        label: key === issuePdfHighlightKey.value ? `#${key} ${issue.category || ''}`.trim() : ''
-      })
-    }
-    const visual = issueVisualVerification(issue)
-    const visualBBox = parseBBox(visual?.bbox)
-    if (!bbox && visualBBox) {
-      overlays.push({
-        key: `visual-${key}`,
-        page: Number(visual?.evidence_page || page),
-        bbox: visualBBox,
-        kind: 'visual',
-        label: key === issuePdfHighlightKey.value ? '视觉证据区域' : ''
-      })
-    }
-  }
-  return overlays
-})
-
 // 章节字段是否像正文句子/图注（不是真章节标题）——与报告 _is_prose_chapter_text 对齐。
 function isProseChapterText(text) {
   const s = String(text || '').replace(/\s+/g, ' ').trim()
@@ -3572,12 +3417,9 @@ function chapterFormTrusted(text) {
 
 function issueChapterLabel(issue) {
   const chapter = String(issue?.chapter || '').trim()
-  const pageText = issuePageLabel(issue)
-  // 与报告 _report_location 同口径：多级编号 / Chapter / 标准章节词（Safety 等）都可信，
-  // 仅过滤表格片段、图注、正文句子与样板句，避免详情页把合法章节砍成纯页码。
+  // 与交付口径一致：可信章节名只返回章节名本身，不拼页码；不可信返回 -，不回退页码。
   const trustworthy = chapter && chapterFormTrusted(chapter)
-  if (trustworthy) return pageText ? `${chapter}（${pageText}）` : chapter
-  return pageText || '-'
+  return trustworthy ? chapter : '-'
 }
 
 function issueHasFlag(issue, flag) {
@@ -3593,81 +3435,6 @@ function issueVisibility(issue) {
   if (state === 'suppressed' || status === 'ignored' || status === 'false_positive') return 'hidden'
   if (state === 'hold') return 'hold'
   return 'visible'
-}
-
-function issueRowClassName({ row }) {
-  const key = issuePdfFocusKey(row)
-  return key && key === issuePdfHighlightKey.value ? 'issue-row-focused' : ''
-}
-
-function releaseIssuePdfSource() {
-  if (issuePdfSourceUrl.value) {
-    try {
-      URL.revokeObjectURL(issuePdfSourceUrl.value)
-    } catch (e) {}
-  }
-  issuePdfSourceUrl.value = ''
-  issuePdfSourceName.value = ''
-  issuePdfSourceError.value = ''
-  issuePdfHighlightPage.value = 0
-  issuePdfHighlightKey.value = ''
-}
-
-async function ensureIssuePdfSource() {
-  if (!currentTaskId.value || !currentReviewIsPdf.value) return false
-  if (issuePdfSourceUrl.value || issuePdfSourceLoading.value) return Boolean(issuePdfSourceUrl.value)
-  issuePdfSourceLoading.value = true
-  issuePdfSourceError.value = ''
-  try {
-    const response = await reviewAPI.getSourcePdf(currentTaskId.value)
-    const blob = response?.data instanceof Blob
-      ? response.data
-      : new Blob([response?.data || ''], { type: 'application/pdf' })
-    issuePdfSourceUrl.value = URL.createObjectURL(blob)
-    const report = currentReport.value || reviews.value.find(item => item.id === currentTaskId.value)
-    issuePdfSourceName.value = String(report?.document_name || 'document.pdf')
-    return true
-  } catch (error) {
-    issuePdfSourceError.value = await getBlobErrorMessage(error, 'PDF 加载失败')
-    return false
-  } finally {
-    issuePdfSourceLoading.value = false
-  }
-}
-
-async function toggleIssuePdfPreview() {
-  if (!currentReviewIsPdf.value) return
-  issuePdfPreviewVisible.value = !issuePdfPreviewVisible.value
-  if (issuePdfPreviewVisible.value) {
-    await ensureIssuePdfSource()
-  }
-}
-
-async function focusIssueOnPdf(issue) {
-  const page = issuePageNumber(issue)
-  if (!page) {
-    ElMessage.info('该问题没有页码定位信息')
-    return
-  }
-  issuePdfPreviewVisible.value = true
-  issuePdfHighlightPage.value = page
-  issuePdfHighlightKey.value = issuePdfFocusKey(issue)
-  await ensureIssuePdfSource()
-}
-
-function onIssueRowClick(row) {
-  if (!currentReviewIsPdf.value) return
-  if (issuePageNumber(row)) {
-    focusIssueOnPdf(row)
-  }
-}
-
-function onIssuePdfLoaded(info) {
-  const total = Number(info?.totalPages || 0)
-  if (!total) return
-  if (issuePdfHighlightPage.value > total) {
-    issuePdfHighlightPage.value = total
-  }
 }
 
 function issueOccurrenceCount(issue) {
@@ -3733,8 +3500,6 @@ function reviewStatusText(statusInfo) {
 async function openIssueDialog(row) {
   currentTaskId.value = row.id
   currentReport.value = row
-  releaseIssuePdfSource()
-  issuePdfPreviewVisible.value = String(row?.document_file_type || '').toLowerCase() === 'pdf'
   issueFilter.keyword = ''
   issueFilter.category = ''
   issueFilter.status = ''
@@ -3751,9 +3516,6 @@ async function openIssueDialog(row) {
   showTerminology.value = false
   issueDialogVisible.value = true
   await loadReviewIssues(row.id)
-  if (issuePdfPreviewVisible.value) {
-    ensureIssuePdfSource()
-  }
   loadAuditTraces(row.id)
   loadCoverage(row.id)
   loadTerminology(row.id)
@@ -3769,13 +3531,8 @@ async function openIssueDialogByDoc(documentId) {
   }
   const reviewId = status.review_id
   currentTaskId.value = reviewId
-  releaseIssuePdfSource()
   const matchedReview = reviews.value.find(item => item.id === reviewId)
   currentReport.value = matchedReview || currentReport.value
-  issuePdfPreviewVisible.value = String(matchedReview?.document_file_type || '').toLowerCase() === 'pdf'
-  if (issuePdfPreviewVisible.value) {
-    ensureIssuePdfSource()
-  }
   issueFilter.keyword = ''
   issueFilter.category = ''
   issueFilter.status = ''
@@ -4077,9 +3834,9 @@ function csvCell(value) {
 }
 
 function exportFilteredIssuesCsv() {
-  const headers = ['ID', '级别', '分类', '规则', '章节', '页码', '原文', '建议', '状态', 'publish_state']
+  const headers = ['ID', '级别', '分类', '规则', '章节', '原文', '建议', '状态', 'publish_state']
   const rows = (filteredDialogIssues.value || []).map(i => [
-    i.id, i.severity, i.category, i.rule, i.chapter, i.page_number,
+    i.id, i.severity, i.category, i.rule, i.chapter,
     i.original_text, i.suggestion, i.status, i.publish_state
   ].map(csvCell).join(','))
   const csv = '\ufeff' + [headers.map(csvCell).join(','), ...rows].join('\r\n')
@@ -4605,7 +4362,6 @@ function escapeHtml(text) {
 onUnmounted(() => {
   stopReviewsPolling()
   stopSnippetProgressPolling()
-  releaseIssuePdfSource()
 })
 </script>
 
@@ -5361,78 +5117,9 @@ onUnmounted(() => {
   flex: 1 1 100%;
   min-width: 0;
 }
-.issue-detail-layout.with-pdf .issue-detail-list {
-  flex: 1 1 56%;
-  max-width: 56%;
-}
-.issue-detail-pdf {
-  flex: 1 1 44%;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid #e4e7ed;
-  border-radius: 6px;
-  overflow: hidden;
-  background: #fff;
-}
-.issue-pdf-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  border-bottom: 1px solid #e4e7ed;
-  background: #f5f7fa;
-}
-.issue-pdf-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #303133;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.issue-pdf-hint {
-  font-size: 12px;
-  color: #909399;
-  white-space: nowrap;
-}
-.issue-pdf-frame {
-  height: 60vh;
-  min-height: 360px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.issue-pdf-frame :deep(.pdf-preview) {
-  width: 100%;
-  height: 100%;
-  border-radius: 0;
-}
-.issue-detail-table :deep(.issue-row-focused) > td {
-  background: #ecf5ff !important;
-}
-.locate-muted {
-  font-size: 12px;
-  color: #a8abb2;
-}
 @media (max-width: 1100px) {
   .issue-detail-layout {
     flex-direction: column;
-  }
-  .issue-detail-layout.with-pdf .issue-detail-list {
-    flex: 1 1 auto;
-    max-width: 100%;
-  }
-  .issue-detail-pdf {
-    width: 100%;
-  }
-  .issue-pdf-frame {
-    height: 52vh;
   }
 }
 .hold-category-summary {
