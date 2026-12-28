@@ -57,6 +57,7 @@ from app.review_engine.unit_spacing import check_units_and_spacing
 from app.review_engine.bilingual_compare import detect_language as detect_bilingual_language
 from app.review_engine.bilingual_audit import run_bilingual_audit
 from app.review_engine.term_baseline import check_term_baseline
+from app.review_engine.consistency_style import check_consistency_style
 from app.review_engine.canonical_writing import check_canonical_writing
 from app.review_engine.cn_typo import check_cn_typos
 from app.review_engine.learned_patch import check_learned_patches
@@ -1979,7 +1980,7 @@ def _issue_review_value_score(issue):
     if low_value_pattern.search(original) or low_value_pattern.search(blob):
         score -= 55
 
-    if rule_upper in {"R029", "R035", "HR009", "TENSE-001", "PUNCT-002", "R002", "R003"}:
+    if rule_upper in {"R029", "R035", "HR009", "TENSE-001", "R002", "R003"}:
         score -= 35
     if source == "ai" and category.lower() in {"spelling", "grammar", "punctuation"} and not high_value_pattern.search(blob):
         # 可验证的 AI 文本问题（有原文+建议、白名单类目、confidence>=70）不扣分
@@ -2612,7 +2613,7 @@ def _should_drop_known_false_positive_issue(issue):
         return False
     if rule == 'SAFE-001' and re.search(r'缺少对应中文|双语安全提示', description):
         return True
-    if rule in {'HR009', 'TENSE-001', 'R036', 'PUNCT-002', 'R002', 'R003'}:
+    if rule in {'HR009', 'TENSE-001', 'R036', 'R002', 'R003'}:
         return True
     if source == 'ai' and rule == '信息完整性：关键章节内容缺失' and '待补充' in original:
         return True
@@ -3727,7 +3728,7 @@ def _should_drop_low_value_review_issue(issue, rule_counts):
     if rule == 'R029':
         return True
 
-    if rule in {'HR009', 'TENSE-001', 'PUNCT-002', 'R002', 'R003'}:
+    if rule in {'HR009', 'TENSE-001', 'R002', 'R003'}:
         return True
 
     if rule == 'GRAMMAR-002' and re.fullmatch(r'after\s+login', original, re.IGNORECASE):
@@ -14344,7 +14345,8 @@ def _run_english_heuristic_audit(content, file_type=None):
             suggestion = f"建议改为 {original[0]} {original[1:]}" if len(original) == 2 else "建议在句号后补一个空格"
             add_issue_by_span(match.start(), min(len(content), match.start() + len(original)), original, "HR003", "标点符号", suggestion, "英文正文中的句号后应保留空格。", "英文技术文档写作规范 - 标点与空格")
 
-    for match in re.finditer(r"\s+,", content):
+    # 原文必须带上逗号前的词，否则 strip 后只剩 ","，会被标点切片伪影过滤器整类丢掉。
+    for match in re.finditer(r"[A-Za-z0-9\u4e00-\u9fff]+[ \t]+,", content):
         add_issue(match, "PUNCT-002", "标点符号", "建议删除逗号前空格", "逗号前不应有空格。", "英文技术文档写作规范 - 标点与空格")
 
     unit_pattern = r"(?:ng/μL|ng/uL|μL|uL|mL|mg|ng|g|kg|mm|cm|min|sec|hr|bp)"
@@ -17413,6 +17415,11 @@ def _run_reference_and_term_consistency_audit(db: Session, content, doc_id: str 
         issues.extend(check_term_baseline(content))
     except Exception as e:
         print(f"[审核] 文档内术语基线规则执行失败: {e}")
+
+    try:
+        issues.extend(check_consistency_style(content))
+    except Exception as e:
+        print(f"[审核] 文档内体例一致性规则执行失败: {e}")
 
     try:
         issues.extend(check_canonical_writing(content))

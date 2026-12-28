@@ -227,6 +227,10 @@ def ai_suggestion_changes_protected_meaning(original: Any, suggestion: Any) -> b
         return True
     if "contact the technical support" in original and re.search(r"\bdefault\s+credentials\b|\bauthorized\s+login\b", suggestion, re.IGNORECASE):
         return True
+    if "contact the technical support" in original and re.search(
+        r"\bcontact\s+technical\s+support\b", suggestion, re.IGNORECASE
+    ) and not re.search(r"\bcontact\s+the\s+technical\s+support\b", suggestion, re.IGNORECASE):
+        return True
     if "split barcode" in original and re.search(r"\byes\b.+\bselected\s+by\s+default\b|\bselected\s+by\s+default\b", suggestion, re.IGNORECASE):
         return True
     if "automatically filled in" in original and re.search(r"\bprevents?\s+proceeding\b|\bdisplays?\s+an\s+error\b|\bfails?\s+validation\b|\binvalid\s+or\s+expired\b", suggestion, re.IGNORECASE):

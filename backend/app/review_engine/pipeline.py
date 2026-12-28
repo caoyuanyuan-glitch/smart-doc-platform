@@ -21,7 +21,6 @@ LOW_VALUE_RULES = {
     "R035",
     "R036",
     "HR009",
-    "PUNCT-002",
     "TENSE-001",
 }
 
@@ -769,7 +768,12 @@ def is_noise(issue: Any, counters: Counter | None = None) -> bool:
         return True
     if source == "ai" and re.search(r"\[[^\]]*(?:table content|company name|address|contact details)[^\]]*\]", suggestion, re.IGNORECASE):
         return True
-    if source == "ai" and category.lower() in {"format", "punctuation"} and re.search(r"space\s+before\s+colon|remove\s+space\s+before\s+colon|punctuation", issue_blob(data), re.IGNORECASE):
+    if (
+        source == "ai"
+        and category.lower() in {"format", "punctuation"}
+        and re.search(r"space\s+before\s+colon|remove\s+space\s+before\s+colon|punctuation", issue_blob(data), re.IGNORECASE)
+        and not re.search(r"[A-Za-z0-9\u4e00-\u9fff][ \t]+[,.;:)]", original)
+    ):
         return True
     if rule.startswith("CYY-CN-UNIT-") and str(data["severity"] or "").lower() in {"general", "suggestion"}:
         return True

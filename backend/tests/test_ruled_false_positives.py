@@ -12,6 +12,7 @@ from app.review_engine.ruled_false_positives import (
     is_ruled_icon_artifact,
     is_ruled_learned_patch_overfit,
     is_ruled_politeness,
+    is_ruled_punctuation_only_artifact,
     is_ruled_spacing_style,
     is_ruled_ui_identifier_space,
     is_ruled_unit_zh_connect,
@@ -766,6 +767,51 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         for issue in kept:
             self.assertFalse(should_drop_ruled_fp(issue),
                              f"不应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_space_before_punctuation_kept(self):
+        """标点前空格是真问题，不能整类当排版风格丢掉。"""
+        samples = [
+            {
+                "source": "ai",
+                "original_text": "Minimize , Exit , Log , and About .",
+                "description": "逗号和句号前有多余空格",
+                "suggestion": "改为 Minimize, Exit, Log, and About.",
+            },
+            {
+                "source": "ai",
+                "original_text": "Tap Clean .",
+                "description": "句号前不应有空格",
+                "suggestion": "改为 Tap Clean.",
+            },
+            {
+                "source": "ai",
+                "original_text": "POS26 )",
+                "description": "右括号前有多余空格",
+                "suggestion": "改为 POS26)",
+            },
+            {
+                "source": "ai",
+                "original_text": "Sample Amount ; otherwise",
+                "description": "分号前不应有空格",
+                "suggestion": "改为 Sample Amount; otherwise",
+            },
+        ]
+        for issue in samples:
+            self.assertFalse(is_ruled_spacing_style(issue), issue["original_text"])
+            self.assertFalse(should_drop_ruled_fp(issue), issue["original_text"])
+
+    def test_isolated_comma_punctuation_artifact_still_dropped(self):
+        """原文只剩一个逗号仍是文本层切片伪影。"""
+        issue = {
+            "source": "rule",
+            "rule": "PUNCT-002",
+            "original_text": ",",
+            "description": "逗号前不应有空格。",
+            "suggestion": "建议删除逗号前空格",
+        }
+        self.assertTrue(is_ruled_punctuation_only_artifact(issue))
+
+
 
 
 if __name__ == "__main__":

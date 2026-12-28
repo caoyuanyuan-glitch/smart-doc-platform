@@ -449,6 +449,8 @@ def is_ruled_spacing_style(issue: Any) -> bool:
     suggestion = _val(issue, "suggestion")
     if _NUM_UNIT_TIGHT.search(original) or _PAREN_SPACE_TIGHT.search(original):
         return False  # 数字与单位空格、括号前空格：人工要求上报
+    if re.search(r"[A-Za-z0-9\u4e00-\u9fff][ \t]+[,.;:)]", original):
+        return False  # 标点前空格是真问题，不能整类当排版风格丢掉
     if (
         _UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion)
     ) and _CJK_NUM_UNIT_EDGE.search(original):
