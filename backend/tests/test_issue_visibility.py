@@ -430,10 +430,10 @@ def test_report_location_display_returns_chapter_leaf_only():
 
 
 def test_report_location_falls_back_to_nearest_previous_section():
-    # P1-3 修复：仅回溯最近 3 页，避免大纲稀疏时跨章节误归属。
-    near_index = {7: [(1, "Safety", 0, "Safety")]}
+    # 过渡期默认回溯 10 页（方案 §7）；超窗仍不跨章节误归属。
+    near_index = {18: [(1, "Safety", 0, "Safety")]}
     far_index = {3: [(1, "Safety", 0, "Safety")]}
-    issue = {"original_text": "x", "position": '{"start": 0, "end": 1, "page_number": 9}'}
+    issue = {"original_text": "x", "position": '{"start": 0, "end": 1, "page_number": 20}'}
 
     assert review_api._report_location_display(issue, "body", near_index) == "Safety"
     assert review_api._report_location_display(issue, "body", far_index) == "全文（未定位到章节）"
@@ -702,3 +702,11 @@ def test_issue_context_html_keeps_document_start_span():
 
     assert 'class="ctx-hit"' in html
     assert "the first sentence" in html
+
+
+def test_max_backfill_pages_defaults_to_10_and_overridable(monkeypatch):
+    assert review_api._max_backfill_pages() == 10
+    monkeypatch.setenv("REVIEW_MAX_BACKFILL_PAGES", "4")
+    assert review_api._max_backfill_pages() == 4
+    monkeypatch.setenv("REVIEW_MAX_BACKFILL_PAGES", "bad")
+    assert review_api._max_backfill_pages() == 10

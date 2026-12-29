@@ -6424,13 +6424,13 @@ def _pick_section_title(titles, issue, content, page_no):
         return _report_location_path_text(candidates[0][3] or candidates[0][1])
     pages = str(content or "").split("\f")
     if not (1 <= page_no <= len(pages)):
-        return _report_location_path_text(candidates[0][3] or candidates[0][1])
+        return ''  # D3：页码越界命中位置未知，标章节不确定，不猜该页首个标题
     # PDF 抽取的页面文本换行位置不可预测，原文常跨行；先折叠空白再定位，
     # 否则 find 失败会退回「该页第一个标题」，在多标题页产生系统性偏差。
     raw_page_text = str(pages[page_no - 1] or "")
     anchor = str(_issue_value(issue, "original_text", "") or "").strip()
     if not anchor:
-        return _report_location_path_text(candidates[0][3] or candidates[0][1])
+        return ''  # D3：无原文锚点无法确定命中位置，标章节不确定
     anchor_pos = raw_page_text.find(anchor)
     use_normalized_offsets = False
     if anchor_pos < 0:
@@ -6441,7 +6441,7 @@ def _pick_section_title(titles, issue, content, page_no):
         if anchor_pos < 0 and len(anchor) > 16:
             anchor_pos = page_text.find(anchor[:16])
     if anchor_pos < 0:
-        return _report_location_path_text(candidates[0][3] or candidates[0][1])
+        return ''  # D3：原文在该页找不到命中位置，标章节不确定
     offset_candidates = []
     for level, title, offset, path in candidates:
         title_pos = offset
@@ -6453,7 +6453,7 @@ def _pick_section_title(titles, issue, content, page_no):
         offset_candidates.append((level, title, title_pos, path))
     preceding = [pair for pair in offset_candidates if pair[2] <= anchor_pos]
     if not preceding:
-        return _report_location_path_text(offset_candidates[-1][3] or offset_candidates[-1][1])
+        return ''  # D3：命中位置之前没有标题，标章节不确定
     chosen = max(preceding, key=lambda pair: (pair[2], pair[0]))
     return _report_location_path_text(chosen[3] or chosen[1])
 
@@ -10961,6 +10961,15 @@ def _report_location_leaf(location):
     return ''
 
 
+def _max_backfill_pages():
+    """D4/§7：章节回溯页数上限，过渡期默认 10，可经环境变量覆盖。"""
+    try:
+        value = int(os.getenv('REVIEW_MAX_BACKFILL_PAGES', '10'))
+    except (TypeError, ValueError):
+        return 10
+    return value if value > 0 else 10
+
+
 def _nearest_section_title(section_index, page_no):
     """大纲里该页取不到可用锚点时，向前回溯最近的一节作为归属章节。
 
@@ -10969,7 +10978,9 @@ def _nearest_section_title(section_index, page_no):
     if not section_index or not page_no:
         return ''
     # 限制向前回溯页距，避免大纲稀疏时把问题跨章节归到几十页前的一节。
-    for page in range(int(page_no), max(0, int(page_no) - 3), -1):
+    # 过渡期默认 10 页，上线后用 12-23 错标样本反推后写死（方案 §7）。
+    window = _max_backfill_pages()
+    for page in range(int(page_no), max(0, int(page_no) - window), -1):
         for item in reversed(section_index.get(page) or []):
             if isinstance(item, (tuple, list)) and len(item) >= 4:
                 path = str(item[3] or item[1] or '')

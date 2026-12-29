@@ -703,6 +703,37 @@ def test_report_location_prefers_trusted_outline_path():
     assert "第2页" not in location
 
 
+def test_section_picker_returns_empty_when_anchor_missing():
+    """D3：原文找不到时不回退该页第一个标题，标章节不确定。"""
+    issue = {
+        "rule": "TERM-001",
+        "original_text": "this sentence is not present",
+        "page_number": 2,
+    }
+    titles = [
+        (1, "Network requirements", 0, "Site requirements > Network requirements"),
+        (1, "Site requirements", 100, "Site requirements"),
+    ]
+    assert review_api._pick_section_title(titles, issue, "page one\fnetwork text", 2) == ""
+
+
+def test_section_picker_uses_last_heading_before_anchor():
+    """D3：取命中位置之前最后一个标题，不取页内最后一个标题。"""
+    page = "0.1 Safety\nGeneral text\nNetwork requirements\nISO 12345 applies here.\nAppendix"
+    content = "cover\f" + page
+    issue = {
+        "rule": "TERM-001",
+        "original_text": "ISO 12345 applies here.",
+        "page_number": 2,
+    }
+    titles = [
+        (1, "Safety", 0, "Safety"),
+        (2, "Network requirements", 30, "Safety > Network requirements"),
+        (1, "Appendix", 80, "Appendix"),
+    ]
+    assert review_api._pick_section_title(titles, issue, content, 2) == "Safety > Network requirements"
+
+
 def test_report_location_strips_legacy_page_references():
     assert review_api._report_location_path_text("Site requirements（第47页）") == "Site requirements"
     assert review_api._report_location_path_text("Site requirements (page 40)") == "Site requirements"
