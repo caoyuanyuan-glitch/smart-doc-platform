@@ -132,11 +132,11 @@ class _FakeDB:
 
 def test_judgment_stats_map_matches_visible_issue_scope():
     db = _FakeDB([
-        (7, 'confirmed', 'ai', 'confirmed', 'TERM-001', 'alpha', 'alpha', '{}', ''),
-        (7, 'false_positive', 'rule', 'confirmed', 'TERM-001', 'beta', 'beta', '{}', ''),
-        (7, 'pending', 'manual', 'confirmed', 'TERM-001', 'gamma', 'gamma', '{}', ''),
-        (7, 'pending', 'ai', 'hold', 'AI-PAGE-REVIEW', 'delta', 'delta', '{}', ''),
-        (7, 'ignored', 'ai', 'confirmed', 'TERM-001', 'epsilon', 'epsilon', '{}', ''),
+        (7, 'confirmed', 'ai', 'confirmed', 'TERM-001', '', 'alpha', 'alpha', '{}', ''),
+        (7, 'false_positive', 'rule', 'confirmed', 'TERM-001', '', 'beta', 'beta', '{}', ''),
+        (7, 'pending', 'manual', 'confirmed', 'TERM-001', '', 'gamma', 'gamma', '{}', ''),
+        (7, 'pending', 'ai', 'hold', 'AI-PAGE-REVIEW', '', 'delta', 'delta', '{}', ''),
+        (7, 'ignored', 'ai', 'confirmed', 'TERM-001', '', 'epsilon', 'epsilon', '{}', ''),
     ])
 
     stats = review_api._judgment_stats_map(db, [7])
@@ -147,6 +147,16 @@ def test_judgment_stats_map_matches_visible_issue_scope():
     assert stats[7]['manual'] == 1
     assert stats[7]['visible'] == 2
     assert stats[7]['hold'] == 1
+
+
+def test_judgment_stats_treats_fatal_suppressed_as_visible():
+    """致命级即使历史 publish_state=suppressed，列表统计与详情须同判 visible。"""
+    db = _FakeDB([
+        (7, 'pending', 'ai', 'suppressed', 'R010', 'fatal', 'x', 'x', '{}', 'ruled_fp:strict'),
+    ])
+    stats = review_api._judgment_stats_map(db, [7])
+    assert stats[7]['visible'] == 1
+    assert stats[7]['hold'] == 0
 
 
 class ReviewReportFalsePositiveTestCase(unittest.TestCase):

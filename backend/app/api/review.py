@@ -629,6 +629,9 @@ def _mark_issue_hold(issue, reason=""):
 
 def _mark_issue_suppressed(issue, reason=""):
     """把机器判定低价值的 issue 标成 suppressed，保留留痕供 scope=all 与评测。"""
+    # 致命级必须是明确的已确认阻断项，不能落入隐藏区（与 _mark_issue_hold / issue_visibility 对齐）。
+    if str(_issue_value(issue, "severity", "") or "").strip().lower() == "fatal":
+        return issue
     reason = str(reason or "suppressed").strip() or "suppressed"
     _set_issue_value(issue, "publish_state", "suppressed")
     _set_issue_value(issue, "hold_reason", reason)
@@ -1590,6 +1593,7 @@ def _judgment_stats_map(db: Session, review_ids):
             IssueModel.source,
             IssueModel.publish_state,
             IssueModel.rule,
+            IssueModel.severity,
             IssueModel.original_text,
             IssueModel.context,
             IssueModel.position,
@@ -1598,7 +1602,7 @@ def _judgment_stats_map(db: Session, review_ids):
         .filter(IssueModel.review_id.in_(list(stats.keys())))
         .all()
     )
-    for review_id, status, source, publish_state, rule, original_text, context, position, hold_reason in rows:
+    for review_id, status, source, publish_state, rule, severity, original_text, context, position, hold_reason in rows:
         bucket = stats.get(int(review_id))
         if not bucket:
             continue
@@ -1606,6 +1610,7 @@ def _judgment_stats_map(db: Session, review_ids):
             "publish_state": publish_state,
             "status": status,
             "rule": rule,
+            "severity": severity,
             "original_text": original_text,
             "context": context,
             "position": position,
@@ -4832,6 +4837,11 @@ def _page_kind_by_page(page_metadata):
         if page_no:
             kinds[page_no] = str(page.get("page_kind") or "body")
     return kinds
+
+
+def _page_kind_policy_enabled():
+    """非正文区页面分类策略总开关，默认关闭（灰度验证召回影响后再开启）。"""
+    return _review_env_bool('REVIEW_PAGE_KIND_POLICY_ENABLED', False)
 
 
 def _apply_page_kind_policy(issues, page_metadata):
@@ -18468,8 +18478,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填(去重前): {filled} 条")
-            region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
-            print(f"[审核] 非正文区策略: 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
+            if _page_kind_policy_enabled():
+                region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
+                print(f"[审核] 非正文区策略: 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
 
         if (
             _page_review_enabled()
@@ -18481,7 +18492,7 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 page_review_stats["placement"] = "before_finalize"
                 _fused_issues = _run_page_level_review(
                     review_id, content, issues, document.filename or '', stats_out=page_review_stats,
-                    page_kinds=_page_kind_by_page(pdf_page_metadata),
+                    page_kinds=_page_kind_by_page(pdf_page_metadata) if _page_kind_policy_enabled() else None,
                 )
                 if _fused_issues:
                     issues.extend(_fused_issues)
@@ -18512,8 +18523,9 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
             filled = _backfill_issue_page_numbers(issues, content)
             if filled:
                 print(f"[审核] 页码回填: {filled} 条")
-            region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
-            print(f"[审核] 非正文区策略(终检): 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
+            if _page_kind_policy_enabled():
+                region_counts = _apply_page_kind_policy(issues, pdf_page_metadata)
+                print(f"[审核] 非正文区策略(终检): 保留 {region_counts['visible']} 条, 转 HOLD {region_counts['hold']} 条")
 
         if (
             _page_review_enabled()
@@ -18525,12 +18537,13 @@ def _run_review_background(review_id: int, document_id: int, mode: str, provider
                 page_review_stats["placement"] = "after_finalize"
                 page_level_issues = _run_page_level_review(
                     review_id, content, issues, document.filename or '', stats_out=page_review_stats,
-                    page_kinds=_page_kind_by_page(pdf_page_metadata),
+                    page_kinds=_page_kind_by_page(pdf_page_metadata) if _page_kind_policy_enabled() else None,
                 )
                 if page_level_issues:
                     print(f"[审核] 逐页送审新增问题: {len(page_level_issues)} 个（规则 AI-PAGE-REVIEW）")
                     issues.extend(page_level_issues)
-                _apply_page_kind_policy(issues, pdf_page_metadata)
+                if _page_kind_policy_enabled():
+                    _apply_page_kind_policy(issues, pdf_page_metadata)
             except Exception as page_level_err:
                 print(f"[审核] 逐页送审失败(非致命): {page_level_err}")
         if page_review_stats:
