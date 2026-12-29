@@ -106,7 +106,7 @@ def external_reference(x):
         text = str(x.get(field) or "")
         for term in EXT_TERMS:
             if term.lower() in text.lower() and term.lower() not in q.lower():
-                return "G1 外部语料「%s」" % term
+                return f"G1 外部语料「{term}」"
     return None
 
 
@@ -121,7 +121,7 @@ def triage(x):
     if SELFDENY_RE.search(p):
         return "DROP_ARTIFACT", "自述不报却输出", "problem 含自我否决表述"
     if p in VAGUE_PROBLEM or len(p) <= 4:
-        return "DROP_ARTIFACT", "problem 无实质内容", "problem=%r" % p
+        return "DROP_ARTIFACT", "problem 无实质内容", f"problem={p!r}"
     ext = external_reference(x)
     if ext:
         return "DROP_ARTIFACT", ext, ""
@@ -201,7 +201,7 @@ def apply_dify_output_guard(issues, mark_hold=None, mark_suppressed=None):
         if p in ("suppressed", "hidden"):
             stats["already_suppressed"] += 1
             continue
-        tier, why, note = triage(issue)
+        tier, why, _note = triage(issue)
         stats[tier] += 1
         if why:
             why_stat[tier][why] += 1

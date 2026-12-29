@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """视觉通路就绪度守卫（IT 补 key 后生效，无 key 可回归）。
 
 覆盖：
@@ -19,8 +18,8 @@ from unittest.mock import MagicMock, patch
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
-from app.api import review as review_api  # noqa: E402
-from app.utils import ai_client as ai_client_mod  # noqa: E402
+from app.api import review as review_api
+from app.utils import ai_client as ai_client_mod
 
 
 def _issue(category="", description="", rule="", source="ai", original_text="", context=""):
@@ -105,7 +104,6 @@ def test_dedicated_vl_clients_recognized_by_availability():
 
 
 def test_visual_slot_does_not_inject_qwen_thinking():
-    client = ai_client_mod.OpenAIClient if hasattr(ai_client_mod, "OpenAIClient") else None
     # 直接测请求构造：visual 分支用纯标准 kwargs，不含 extra_body
     inst = ai_client_mod.AIClient.__new__(ai_client_mod.AIClient)
     inst.visual_timeout = 30

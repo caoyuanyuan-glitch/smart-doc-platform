@@ -2672,9 +2672,12 @@ def _should_drop_known_false_positive_issue(issue):
     # 只删这类精确匹配项，不碰真实问题；AI 黏连伪影需 content，走证据过滤。
     try:
         from app.review_engine.ruled_false_positives import (
+            is_ruled_electrical_spec_string,
             is_ruled_icon_artifact,
             is_ruled_learned_patch_overfit,
             is_ruled_politeness,
+            is_ruled_sd_cv_statistic,
+            is_ruled_symbol_table_definition,
             is_ruled_table_header_concat,
             is_ruled_ui_label_grammar,
             is_ruled_unit_zh_connect,
@@ -2683,7 +2686,9 @@ def _should_drop_known_false_positive_issue(issue):
         if (is_ruled_warning_template(issue) or is_ruled_icon_artifact(issue)
                 or is_ruled_table_header_concat(issue) or is_ruled_unit_zh_connect(issue)
                 or is_ruled_ui_label_grammar(issue) or is_ruled_learned_patch_overfit(issue)
-                or is_ruled_politeness(issue)):
+                or is_ruled_politeness(issue) or is_ruled_sd_cv_statistic(issue)
+                or is_ruled_electrical_spec_string(issue)
+                or is_ruled_symbol_table_definition(issue)):
             return True
     except ImportError:
         pass
