@@ -21,7 +21,6 @@ LOW_VALUE_RULES = {
     "R035",
     "R036",
     "HR009",
-    "PUNCT-002",
     "TENSE-001",
 }
 
@@ -392,7 +391,7 @@ def is_figure_illustration_word_order_noise(original: str, suggestion: str) -> b
 
 
 # 知识库中的“错词 → 正词”类纠错条目，如「试剂舱 → 试剂仓」
-_SUBSTITUTION_RULE_RE = re.compile(r"^\s*([\u4e00-\u9fff]{2,8})\s*(?:→|->|—>|➔|=>)\s*\S")
+_SUBSTITUTION_RULE_RE = re.compile(r"(?:^|[:：])\s*([\u4e00-\u9fff]{2,8})\s*(?:→|->|—>|➔|=>)\s*\S")
 
 
 def hallucinated_substitution_term(issue: Any) -> str | None:
@@ -400,9 +399,10 @@ def hallucinated_substitution_term(issue: Any) -> str | None:
 
     例如知识库条目「试剂舱 → 试剂仓」被套用到正文的“试剂槽”上。判定只依据
     original_text 与 context：rule/audit_basis 里本来就会写出该错词，不能作为证据。
+    规则名可能带“术语规则：”前缀，不能只从字符串开头匹配。
     """
     data = issue_to_mapping(issue)
-    match = _SUBSTITUTION_RULE_RE.match(str(data["rule"] or ""))
+    match = _SUBSTITUTION_RULE_RE.search(str(data["rule"] or ""))
     if not match:
         return None
     wrong = match.group(1)
@@ -768,7 +768,12 @@ def is_noise(issue: Any, counters: Counter | None = None) -> bool:
         return True
     if source == "ai" and re.search(r"\[[^\]]*(?:table content|company name|address|contact details)[^\]]*\]", suggestion, re.IGNORECASE):
         return True
-    if source == "ai" and category.lower() in {"format", "punctuation"} and re.search(r"space\s+before\s+colon|remove\s+space\s+before\s+colon|punctuation", issue_blob(data), re.IGNORECASE):
+    if (
+        source == "ai"
+        and category.lower() in {"format", "punctuation"}
+        and re.search(r"space\s+before\s+colon|remove\s+space\s+before\s+colon|punctuation", issue_blob(data), re.IGNORECASE)
+        and not re.search(r"[A-Za-z0-9\u4e00-\u9fff][ \t]+[,.;:)]", original)
+    ):
         return True
     if rule.startswith("CYY-CN-UNIT-") and str(data["severity"] or "").lower() in {"general", "suggestion"}:
         return True

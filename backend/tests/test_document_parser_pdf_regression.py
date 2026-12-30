@@ -65,7 +65,10 @@ def test_clean_pdf_text_normalizes_operator_spacing_and_units():
     cleaned = document_parser.clean_pdf_text(raw)
 
     assert "Cytoactivity < 5%" in cleaned
-    assert "6 μL" in cleaned
+    # 数字与单位连写本身就是要审核的缺陷（DOC-SPACE-003/HR004），
+    # 解析阶段不能替作者补空格，否则规则从输入里永远看不到连写。
+    assert "6μL" in cleaned
+    assert "6 μL" not in cleaned
     assert "Cat. No.: ABC-001" in cleaned
     assert "4℃" in cleaned
 
@@ -358,6 +361,36 @@ def test_pdf_table_context_unavailable_returns_note(monkeypatch):
 
     assert extracted["table_context"] == []
     assert "find_tables" in extracted["table_context_note"]
+
+
+def test_merge_ocr_page_text_drops_near_duplicate_lines():
+    from app.utils import document_parser
+
+    existing = "Version R01\nDo not open the cover.\nInstallation"
+    ocr = (
+        "Version RO1\n"
+        "Do not open the cover\n"
+        "Installatlon\n"
+        "Load the DNB mixture into the cartridge"
+    )
+
+    merged = document_parser._merge_ocr_page_text(existing, ocr)
+
+    # P1-1 修复：仅精确指纹去重，不再折叠形近字/放宽单字符编辑距离，
+    # 避免把仅差 1 位的型号行（R01/RO1、Installation/Installatlon）吞掉。
+    assert "Version RO1" in merged
+    assert "Installatlon" in merged
+    assert merged.count("Do not open the cover") == 1
+    assert "Load the DNB mixture into the cartridge" in merged
+
+
+def test_merge_ocr_page_text_keeps_short_serial_difference():
+    from app.utils import document_parser
+
+    merged = document_parser._merge_ocr_page_text("SNABC123", "SNABC124")
+
+    assert "SNABC123" in merged
+    assert "SNABC124" in merged
 
 
 def test_pdf_ocr_routing_only_replaces_image_only_and_richer_poor(monkeypatch):

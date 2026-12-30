@@ -241,3 +241,28 @@ def test_hold_reason_labels_cover_region_prefixes():
     assert review_api._hold_reason_label({"hold_reason": "region:table_heavy"}) == (
         "来自表格密集页的非术语/单位/数值问题，已隔离，待人工确认"
     )
+
+
+def test_classifier_accepts_numbered_toc_lines_only_with_contents_marker():
+    numbered = (
+        "Contents\n"
+        "1 Introduction 1\n"
+        "2.1 Installation 5\n"
+        "2.2 Operation 9\n"
+        "3 Maintenance 15"
+    )
+
+    assert classify_page_text(numbered)[0] == "toc"
+    # 同一批编号行若没有 Contents 标记，仍按数字表格行处理，避免误判正文表格页
+    assert classify_page_text("\n".join(numbered.splitlines()[1:]))[0] == "body"
+
+
+def test_page_kind_policy_counts_fatal_as_kept_not_hold():
+    metadata = {"pages": [{"page_number": 1, "page_kind": "toc"}]}
+    issue = {"rule": "TERM-EN-001", "page_number": 1, "severity": "fatal"}
+
+    counts = review_api._apply_page_kind_policy([issue], metadata)
+
+    assert counts["hold"] == 0
+    assert counts.get("kept_fatal") == 1
+    assert issue.get("publish_state") in (None, "")

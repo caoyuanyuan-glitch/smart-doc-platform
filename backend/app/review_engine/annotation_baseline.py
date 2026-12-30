@@ -492,7 +492,7 @@ def _matches_expected_rule_legacy(item: HumanAnnotation, issue: dict[str, Any], 
             return True
         # DET-TERM-BASELINE-001 / DET-TERM-CASE-001：文档内术语基线比对（P1 新增）
         # DET-TERM-CANON-001：外部规范写法库（P1 新增）
-        return rule.startswith("DOC-TERM") or rule.startswith("CYY-CN-CONSIST-") or rule.startswith("TERM-") or rule == "CYY-CN-NAV-001" or rule in {"STRUCT-TERM-001", "DET-TERM-BASELINE-001", "DET-TERM-CASE-001", "DET-TERM-CANON-001", "TERM-INCONSIST", "TERM-PAIR", "TERM-FORBIDDEN"} or "术语一致性" in category
+        return rule.startswith("DOC-TERM") or rule.startswith("CYY-CN-CONSIST-") or rule.startswith("TERM-") or rule == "CYY-CN-NAV-001" or rule in {"STRUCT-TERM-001", "DET-TERM-BASELINE-001", "DET-TERM-CASE-001", "DET-TERM-CANON-001", "DET-CONSIST-ORDER-001", "DET-CONSIST-RANGE-001", "TERM-INCONSIST", "TERM-PAIR", "TERM-FORBIDDEN"} or "术语一致性" in category
     if item.expected_rule == "AI-STYLE-001":
         return rule in {
             "DOC-MICRO-001", "DOC-PROC-001", "GRAMMAR-003", "GRAMMAR-004", "GRAMMAR-005",

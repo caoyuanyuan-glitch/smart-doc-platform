@@ -315,3 +315,20 @@ def test_ai_procedure_rewrite_is_kept_for_diagnostic():
     assert dropped == {}
     assert len(kept) == 1
     assert kept[0]['suggestion'].startswith('建议补充')
+
+
+
+def test_space_before_comma_is_reported():
+    from app.review_engine.pipeline import is_noise, select_review_issues
+    from app.api import review as review_api
+
+    issues = review_api._run_english_heuristic_audit(
+        "Tap Minimize , Exit , Log , and About to leave the screen.\n"
+    )
+    punct = [item for item in issues if item["rule"] == "PUNCT-002"]
+    assert punct, issues
+    assert all(" ," in item["original_text"] or item["original_text"].endswith(" ,") or " ," in item["original_text"] for item in punct)
+    assert all(item["original_text"].strip() != "," for item in punct)
+    kept = select_review_issues(punct)
+    assert kept
+    assert not any(is_noise(item) for item in punct)

@@ -39,7 +39,7 @@ def _toc_line_title(line: str) -> str:
     return value
 
 
-def _is_toc_line(line: str) -> bool:
+def _is_toc_line(line: str, allow_numbered_title: bool = False) -> bool:
     value = _clean_line(line)
     if not value or _PAGE_NUMBER_RE.match(value) or _CONTENTS_LINE_RE.match(value):
         return False
@@ -54,16 +54,19 @@ def _is_toc_line(line: str) -> bool:
         return False
     if len(title) > 90 or re.search(r"[。.!?；;:]$", title):
         return False
-    # Numeric table rows such as "1 Flow cell A 1" can resemble a title plus
-    # page number. Directory titles rarely contain bare numeric data columns.
-    if re.search(r"\d", title):
+    if not re.search(r"[A-Za-z\u4e00-\u9fff]", title):
         return False
-    return bool(re.search(r"[A-Za-z\u4e00-\u9fff]", title))
+    # Numeric table rows such as "1 Flow cell A 1" can resemble a title plus
+    # page number. 目录页带 Contents/目录 标记时，编号标题（"2.1 Installation 5"）
+    # 是正常写法，只在无标记页继续拒绝含数字标题。
+    if re.search(r"\d", title):
+        if not allow_numbered_title:
+            return False
+        return bool(re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", title))
+    return True
 
 
 def _page_toc_score(lines: list[str]) -> tuple[int, int, str]:
-    toc_lines = sum(1 for line in lines if _is_toc_line(line))
-    marker = sum(1 for line in lines[:3] if _CONTENTS_LINE_RE.match(_clean_line(line)))
     contents_marker_lines = [
         line for line in lines
         if _CONTENTS_LINE_RE.match(line) and not _INDEX_LINE_RE.match(line)
@@ -73,8 +76,12 @@ def _page_toc_score(lines: list[str]) -> tuple[int, int, str]:
         "",
     )
     repeated_marker = sum(1 for line in lines if _CONTENTS_LINE_RE.match(_clean_line(line)))
+    marker = sum(1 for line in lines[:3] if _CONTENTS_LINE_RE.match(_clean_line(line)))
     marker += repeated_marker
-    entries = [line for line in lines if _is_toc_line(line)]
+    # 有 Contents/目录/Index 标记时放宽编号标题，否则 "1 Flow cell A 1" 这类表格行会被误判。
+    allow_numbered = bool(marker_line)
+    entries = [line for line in lines if _is_toc_line(line, allow_numbered)]
+    toc_lines = len(entries)
     # PDF text extraction often emits a title and its printed page number as
     # separate lines. Count those adjacent pairs as toc entries as well.
     paired_lines = set()

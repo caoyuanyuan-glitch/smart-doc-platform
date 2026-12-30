@@ -594,9 +594,13 @@ class AIClient:
         visual_providers = {}
         for name in visual_chain:
             if name == "kimi":
-                available = bool(getattr(self, "kimi_client", None))
+                available = bool(getattr(self, "kimi_vl_client", None) or getattr(self, "kimi_client", None))
             elif name == "qwen":
-                available = bool(getattr(self, "qwen_client", None) or getattr(self, "dashscope_client", None))
+                available = bool(
+                    getattr(self, "qwen_vl_client", None)
+                    or getattr(self, "qwen_client", None)
+                    or getattr(self, "dashscope_client", None)
+                )
             elif name == "visual":
                 available = bool(getattr(self, "visual_client", None))
             else:
@@ -608,9 +612,9 @@ class AIClient:
         visual_any_available = any(p.get("available") for p in visual_providers.values())
         visual_verify_enabled = os.getenv("REVIEW_PDF_VISUAL_VERIFY", "true").strip().lower() not in {"0", "false", "no", "off"}
         try:
-            visual_verify_limit = max(0, int(os.getenv("REVIEW_PDF_VISUAL_VERIFY_LIMIT", "6") or 0))
+            visual_verify_limit = max(0, int(os.getenv("REVIEW_PDF_VISUAL_VERIFY_LIMIT", "24") or 0))
         except Exception:
-            visual_verify_limit = 6
+            visual_verify_limit = 24
 
         return {
             "total_providers": len(results),
@@ -1982,10 +1986,12 @@ class AIClient:
 - 单元格内容贴近单元格边界、行高明显小于内容所需、单元格文字互相挤压；
 - 图片/图形明显偏离列中心或页面中心，且未与其他列对齐；
 - 相邻单元格或相邻行的列宽/行高明显不一致；
-- 同类元素（表头、图标、段落）样式不统一（粗细、字号、对齐不一致）。
+- 同类元素（表头、图标、段落）样式不统一（粗细、字号、对齐不一致）；
+- 段落/列表缩进明显不齐、字号或字重（加粗）与同级内容不一致、行距/段距明显异常；
+- 文本层显示 ✖/× 等乘号或全角/半角括号形状与页面渲染不符（以页面实际显示为准）。
 表格整体对齐整齐不能作为 reject 拥挤/粗线/未居中的理由；无法稳定判断时用 `uncertain`。
 对「表格/版式」：截图中只要有表格或图，且看不到提取伪影，不要因为“排版整齐”而 `reject`；证据不够强时用 `uncertain`。
-若该页除了上述主问题外，还肉眼可见其他独立的版式/图片问题（表格过挤、线条明显过粗、图片未居中、图片颜色异常、同类元素样式不统一、文字说明与图标内容不符等），请逐一填入 `extra_issues`，每项给出该问题在页面上的位置与现象；没有则填空数组。`extra_issues` 只列与主问题相互独立的问题，不要重复主问题本身。
+若该页除了上述主问题外，还肉眼可见其他独立的版式/图片问题（表格过挤、线条明显过粗、图片未居中、图片颜色异常、同类元素样式不统一、缩进/字号/加粗异常、文字说明与图标内容不符等），请逐一填入 `extra_issues`，每项给出该问题在页面上的位置与现象；没有则填空数组。`extra_issues` 只列与主问题相互独立的问题，不要重复主问题本身。
 
 已知优先按伪影或可接受差异处理的场景：
 - 双层文本层重复，例如同一句或同一短语重复叠加。
@@ -2002,7 +2008,7 @@ class AIClient:
   "is_extraction_artifact": false,
   "extra_issues": [
     {{
-      "type": "crowded|thick_lines|image_off_center|color|style_mismatch|content_missing",
+      "type": "crowded|thick_lines|image_off_center|color|style_mismatch|content_missing|indent|bold|symbol_shape",
       "reason": "一句话说明该问题在页面上的位置与现象",
       "confidence": 0
     }}
@@ -2029,6 +2035,16 @@ class AIClient:
                         max_tokens=800,
                         thinking="disabled",
                     )
+                )
+            elif provider == "visual":
+                # 通用 OpenAI 兼容视觉插槽（gpt-4o / doubao-vision / oneapi 等）：
+                # 严禁套用 _build_qwen_request_kwargs 的 enable_thinking 等 qwen 专有
+                # extra_body，否则非 qwen 端点会返回 400 参数错误。
+                response = client.with_options(timeout=self.visual_timeout, max_retries=0).chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": user_content}],
+                    max_tokens=800,
+                    temperature=0.3,
                 )
             else:
                 response = client.with_options(timeout=self.visual_timeout, max_retries=0).chat.completions.create(
@@ -2074,7 +2090,7 @@ class AIClient:
         extra_issues = []
         raw_extra = data.get("extra_issues")
         if isinstance(raw_extra, list):
-            known_types = {"crowded", "thick_lines", "image_off_center", "color", "style_mismatch", "content_missing"}
+            known_types = {"crowded", "thick_lines", "image_off_center", "color", "style_mismatch", "content_missing", "indent", "bold", "symbol_shape"}
             for item in raw_extra[:6]:
                 if not isinstance(item, dict):
                     continue
@@ -2700,7 +2716,31 @@ MANDATORY CONTENT CHECKS (report as serious/fatal when violated, with evidence):
 - ❌ Excerpt-boundary artifacts reported as completeness defects: missing sections, headings without body text, truncated sentences, table header cells whose rows fall outside the excerpt, table-of-contents lines, or "the document/excerpt is incomplete"
 - ❌ Low-value English rewrite issues that do not affect meaning, compliance, or user operation: article choices (a/the), gerund vs infinitive style, singular/plural variants, word-order or phrasing preferences, British/American spelling variants where both forms are standard, and subject-verb agreement variations where the sentence remains clearly understandable. Report these only when the variation changes the meaning, breaks a complete sentence, or affects release/compliance.
 
-Quality issues such as punctuation habit, spacing, abbreviation expansion, gerund vs noun, and style preferences SHOULD be reported ONLY when they affect formatting compliance or operability, and as severity=suggestion. Do not report acceptable, unambiguous variants for padding.
+Quality issues such as abbreviation expansion, gerund vs noun, and style preferences SHOULD be reported ONLY when they affect formatting compliance or operability, and as severity=suggestion. Do not report acceptable, unambiguous variants for padding.
+
+SPACING / REPETITION / CASING THREE-WAY CLASSIFICATION (dify v5 精修，按形态判，不按"有没有空格"一刀切):
+- Spacing — REPORT as severity=general (typographic error, NOT a style preference):
+  (A) space BEFORE punctuation: `Shut down , and`, `Maintenance .`, `No .`, `Read standards ,`, `Sample Amount ;` — comma/period/semicolon/colon/closing-paren preceded by a space;
+  (B) glued words missing a space: `reagentsand`, `supplyor`, `Carriermodule`, `communicationport`, `Tubebarcode`, `thetechnical`;
+  (C) missing space between a number and a unit (e.g. `5mL`, `40℃` where a space is required by the house style).
+- Spacing — DO NOT report (PDF extraction artifacts):
+  (C) letter-by-letter spaced text `E n s u re  t h a t` (font/ToUnicode mapping artifact);
+  (D) space after a bullet symbol or between a button name and its description (` 18 Megohms`, `Green: the device is running`) — the bullet/icon itself is missing from the text layer.
+- Repetition — REPORT as severity=general: (A) adjacent word/short-phrase duplication `mains supply supply`, `For For Research Use Only`, `the the device` — a real error even in a repeated footer block; report it ONCE per document.
+- Repetition — DO NOT report: (B) a heading or whole sentence appearing twice in one excerpt (`FCC statement` / `FCC statement User Manual 4`) — header+body concatenation artifact.
+- Casing — REPORT only normative references (`part 15`→`Part 15`, `section 5`→`Section 5`, `table 3`→`Table 3`, `figure 2`→`Figure 2`, `chapter 4`→`Chapter 4`) and the same proper noun written two ways on ONE page where a majority form exists. DO NOT report title-case vs body-case of ordinary nouns, index/TOC entry casing (follow actual body usage), or sentence-initial capitalization.
+
+BASELINE & EVIDENCE HARD CONSTRAINTS (violation invalidates the issue):
+1. The excerpt text is the ONLY source of truth. Numbers, specs, addresses, and term spellings not present in the excerpt are NOT comparison baselines. The sole exception: within-excerpt consistency of multiple writings of the same term — count majority vs minority inside the excerpt and report ONLY the minority form.
+2. NEVER compare against: Chinese/other-language volume, other models, other market versions, knowledge base, historical annotations, historical reports, or other part numbers. An issue mentioning "Chinese version…" / "knowledge base shows…" / "annotation mentions…" is invalid.
+3. Every quote must be a verbatim contiguous substring of the excerpt, with 3–6 words of context on both sides; never an isolated word or a stitched `...` fragment. Location must be the real section heading (chapter>section>subsection), never a PDF/page/line number.
+4. Do not use a diagnosis signal (poor/OCR page, garble ratio, image ratio) to assert "missing section/parameter" or assign high confidence — only to sort or flag for human review.
+
+PRE-OUTPUT SELF-CHECK (delete the line if ANY hits; never keep "for reference only"):
+⑨ The problem text says "do not report / not an issue / normal / no change needed / keep as is" → self-denial, DELETE the whole line.
+⑩ The problem is an empty phrase ("formatting", "same as above", "spelling error") or has no concrete fix → COMPLETE or DELETE.
+⑪ Same defect type repeated at multiple spots in one excerpt → MERGE into one line, list locations separated by `<br>`.
+⑫ The quote is a document-wide footer declaration (`For For Research Use Only`) → report ONCE, never repeat within the same excerpt.
 
 ADJUDICATION PROTOCOL (run before finalizing the severity of ANY issue):
 1. Four checks: (a) consistency claims must compare the SAME object — differences across different standard systems, different models, or different configuration items are NOT inconsistency; (b) search for fallback declarations such as "subject to the actual purchased instrument" or "the following shows the most complete configuration" — such statements greatly weaken any "misleading content" claim; (c) for suspected numeric conflicts, verify arithmetic self-consistency first — when the sum of module-level values (per-module power/dimensions) equals the system-level value, do NOT report a conflict, at most report missing standard/optional labels as severity=suggestion; (d) would the user actually fail to complete the task? If not, downgrade or drop.
@@ -2837,7 +2877,29 @@ Return all issues with confidence >= 50. Do not return an empty issues array onl
 - UI 状态/切换描述：界面状态切换（暂停/继续、启动/停止、选中）缺少触发动作，或仅凭文本无法判断切换后的状态时报告，category=操作步骤或信息不完整。
 - 故障排查内容：故障排查步骤没有给出解决动作就结束，或引用了用户继续操作所必需的表格/图/步骤但该对象不存在时报告，category=信息不完整或编号引用。
 
-标点习惯、空格、缩写展开、动名词形式和风格偏好等质量类问题，仅当影响排版规范或可操作性时才报告，severity=suggestion；不得为凑数而报告无歧义的可接受变体。
+空格 / 重复 / 大小写三分类精修（按形态判，不按"有没有空格"一刀切；对齐 dify v5）：
+- 空格——按 general 报告（排版错误，不是风格偏好）：
+  (A) 标点前多余空格：`Shut down , and`、`Maintenance .`、`No .`、`Sample Amount ;`，逗号/句号/分号/冒号/右括号前有空格；
+  (B) 词内粘连缺空格：`reagentsand`、`Carriermodule`、`communicationport`、`Tubebarcode` 等两个词粘成一个；
+  (C) 数字与单位间缺空格（按规范应为 `5 mL`、`40 ℃` 的位置）。
+- 空格——不报（PDF 提取伪影）：
+  (C) 逐字母散开 `E n s u re  t h a t`（字体/ToUnicode 映射伪影）；
+  (D) 项目符号与正文之间的空格、按钮名与描述间的分隔空格（图标本身在文本层取不到）。
+- 重复——按 general 报告：(A) 词/短语紧邻重复 `mains supply supply`、`For For`、`the the device`，即使在页脚固定块也是真错，全册报一次即可。
+- 重复——不报：(B) 章节标题或整句在片段中出现两次（`FCC statement` 与 `FCC statement User Manual 4`），属页眉与正文拼接伪影。
+- 大小写——只报规范引用（`part 15`→`Part 15`、`section 5`→`Section 5`、`table 3`→`Table 3`、`figure 2`→`Figure 2`）及同页内同一专有名词两种写法且能数出多数；普通名词标题式大写、索引/目录词条大小写（跟随正文实际写法）、句首大写一律不报。
+
+对照基准硬约束（违反即作废）：
+1. 本节选文本是唯一事实来源；节选未出现的数值、规格、地址、写法不得作为对照基准。唯一例外：本节选内同一术语出现两种写法时，先数多数/少数，只报少数那处。
+2. 禁止比对中文册/英文册、其他型号、其他市场版本、知识库、历史批注、历史报告、其他料号；输出出现"中文版…""知识库显示…""批注提及…"即该条作废。
+3. 引文须逐字复制本节选连续文本并带前后各 3–6 词上下文；位置只写真实章节名（章>节>小节），不写 PDF 页码/印刷页/行号。
+4. 诊断信号（poor/OCR 页、乱码率、图片块占比）只用于排序或挂待复核，不得据此断言"缺章节/缺参数"或定高置信。
+
+输出前强制自检（命中任一项即删整行，不得"仅供参考"保留）：
+⑨ problem 里出现"不报""不构成问题/不构成不一致""属正常""无需修改""可忽略""按规范保留""建议删除该条"等自我否决表述 → 删。
+⑩ problem 只有"格式""同上""拼写错误""需核实"等无信息短语、或 suggestion 为空且无具体改法 → 补全或删。
+⑪ 同一片段内同类问题多处 → 合并为一条，位置用 `<br>` 分隔。
+⑫ 引文是整册页脚固定声明（`For For Research Use Only` 类）→ 全册报一次，同一片段内不重复。
 
 裁定程序（每条问题定级前执行）：
 1. 四问自检：① 一致性指控的两个写法是否指向同一对象——不同标准体系、不同型号、不同配置项的写法差异不算"前后不统一"；② 是否存在兜底声明——"以实际购买的仪器为准""以下为最全配置模块"类声明会削弱误导性指控，定级前必须检索；③ 数值矛盾是否加和自洽——各分块参数之和与整机参数一致时不报矛盾，最多按 suggestion 报"分块未标注标配/选配"；④ 用户实际使用是否会失败。
