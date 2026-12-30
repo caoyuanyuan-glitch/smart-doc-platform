@@ -198,6 +198,15 @@ Word 转 DITA 批量转换基线规则
   - 当前环境若缺少测试依赖，先安装 `backend/requirements.txt`，并补装 `pytest` 与 `httpx`
   - `strict_precision` 口径不动；`manual_review_ratio = needs_human_review 条数 / 同一 issue 池`，报告必须同时给出 `strict_precision`、`manual_review_ratio`、`recall`，不得为人工确认 issue 单开宽松匹配
   - 旧 goldset 补跑状态只能是 `rerun` / `missing_pdf` / `db_unavailable` / `no_review_id`；`e25rs_en` 守门：`strict_recall ≥ 0.85` 且 issue ≤ 17，issue ≥ 18 即破线
+
+稀疏检出与知识库种子恢复
+- Date: 2026-12-21
+- Context: Agent 在排查重启后知识库为空时发现
+- Category: 环境配置
+- Instructions:
+  - 本工作区使用 sparse checkout；`backend/seed` 默认未检出，后端启动会报 `No module named 'seed'`，并导致知识库种子和润色文档种子无法写入
+  - 恢复命令为 `git sparse-checkout add backend/seed`；该目录约 27MB，需在后台终端执行并等待完成
+  - 恢复 `backend/seed` 后必须重启后端（uvicorn 无 `--reload`），随后确认日志出现 `[seed] 增量同步完成` 并核对 `/api/knowledge/tree`
   - G99 成本实测必须钉在 `(REVIEW_PDF_VISUAL_VERIFY_LIMIT=6, LAYOUT_LIMIT=6, PAGE_BUDGET=0)`，同时记录 token、时延、分块数、页级 issue 条数、疑点页数
   - 真实文档端到端审核测试：`cd /workspace/backend && PYTHONPATH=/workspace/backend uvicorn app.main:app --host 127.0.0.1 --port 8000`；启动时会自动建表、种子默认/外部评审规则与预置误报记忆
   - 开发环境启动后自动创建引导管理员 `admin` / `admin123`（`APP_ENV` 非生产时密码会被强制校正为该值）

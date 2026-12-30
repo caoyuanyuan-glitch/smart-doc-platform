@@ -147,6 +147,7 @@ RULE_FAMILY_RULES: dict[str, tuple[str, ...]] = {
         "DOC-TERM-001", "DOC-TERM", "DOC-SPELL-001", "DOC-PROPER",
         # P0/P1 新增：文档内术语基线比对（整体写法 + 大小写变体）
         "STRUCT-TERM-001", "DET-TERM-BASELINE-001", "DET-TERM-CASE-001",
+        "DET-CONSIST-ORDER-001", "DET-CONSIST-RANGE-001",
         # P1 新增：外部规范写法库（与通行写法不一致）
         "DET-TERM-CANON-001",
     ),

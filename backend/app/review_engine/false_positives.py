@@ -69,6 +69,15 @@ def rulebook_false_positive_reason(issue: Any) -> str | None:
     if _is_english_email_only_contact_noise(original, context, complaint, blob):
         return "english_manual_email_only_contact"
 
+    if _is_catalogue_spelling_variant_noise(original, complaint):
+        return "catalogue_catalog_variant"
+
+    if _is_company_technical_support_article_noise(original, complaint):
+        return "company_fixed_phrase_technical_support"
+
+    if _is_all_caps_warning_article_noise(original, complaint):
+        return "all_caps_warning_banner_article"
+
     if _is_figure_placeholder_mask_noise(issue):
         return "figure_placeholder_mask"
 
@@ -141,6 +150,43 @@ def _is_product_output_filename_noise(original: str, complaint: str) -> bool:
     if not re.search(r"连写|文件名|filename|concatenat", complaint, re.IGNORECASE):
         return False
     return bool(re.search(r"\b[A-Z]{3,}[A-Za-z0-9]+\.(?:csv|tsv|xlsx|txt|json)\b", original))
+
+
+def _is_catalogue_spelling_variant_noise(original: str, complaint: str) -> bool:
+    """catalogue/catalog 目录号拼写差异是已裁定免报项，不是拼写错误。"""
+    evidence = original.casefold()
+    if not re.search(r"\bcatalog(?:ue)?(?:\s+number)?\b", evidence):
+        return False
+    if not re.search(
+        r"catalog(?:ue)?|拼写|spelling|一致|inconsist|british|american",
+        complaint,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(re.search(r"catalogue", complaint, re.IGNORECASE) or "catalogue" in evidence)
+
+
+def _is_company_technical_support_article_noise(original: str, complaint: str) -> bool:
+    """contact the technical support 是我方专用写法，不报多余定冠词 the。"""
+    if "contact the technical support" not in original.casefold():
+        return False
+    return bool(re.search(
+        r"多余定冠词|定冠词|冠词|extra\s+the|redundant\s+the|unnecessary\s+the"
+        r"|omit(?:ting)?\s+the|remove(?:\s+the)?\s+article|contact technical support",
+        complaint,
+        re.IGNORECASE,
+    ))
+
+
+def _is_all_caps_warning_article_noise(original: str, complaint: str) -> bool:
+    """全大写警示条（HOME HEALTHCARE ENVIRONMENT）缺冠词属页眉/警示块伪影。"""
+    compact = re.sub(r"\s+", " ", original).strip()
+    letters = re.sub(r"[^A-Za-z]", "", compact)
+    if len(letters) < 8 or not letters.isupper():
+        return False
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9 /&:,.-]{7,}", compact):
+        return False
+    return bool(re.search(r"缺冠词|missing article|冠词|add(?:ing)?\s+the\b", complaint, re.IGNORECASE))
 
 
 def _is_english_email_only_contact_noise(original: str, context: str, complaint: str, _blob: str) -> bool:

@@ -186,3 +186,79 @@ def test_pdf_trademark_text_layer_is_false_positive():
     assert rulebook_false_positive_reason(issues[0]) == "pdf_trademark_text_layer"
     assert rulebook_false_positive_reason(issues[1]) == "pdf_trademark_text_layer"
     assert review_pipeline.select_review_issues(issues) == []
+
+
+
+def test_catalogue_spelling_variant_is_false_positive():
+    issue = {
+        "source": "ai",
+        "rule": "AI-STYLE-001",
+        "category": "拼写/用词错误",
+        "severity": "general",
+        "original_text": "Catalogue number",
+        "context": "Indicates the catalogue number of the device.",
+        "suggestion": "Change Catalogue to Catalog for American spelling consistency.",
+        "description": "British/American spelling inconsistency: catalogue vs catalog",
+        "audit_basis": "style",
+        "confidence": 88,
+    }
+    assert rulebook_false_positive_reason(issue) == "catalogue_catalog_variant"
+    assert review_pipeline.select_review_issues([issue]) == []
+
+
+def test_company_technical_support_article_is_false_positive():
+    issue = {
+        "source": "ai",
+        "rule": "AI-GRAMMAR-001",
+        "category": "Grammar",
+        "severity": "general",
+        "original_text": "If an alarm occurs, contact the technical support.",
+        "context": "If an alarm occurs, contact the technical support.",
+        "suggestion": "Remove extra the: contact technical support",
+        "description": "多余定冠词 the",
+        "audit_basis": "grammar",
+        "confidence": 86,
+    }
+    assert rulebook_false_positive_reason(issue) == "company_fixed_phrase_technical_support"
+    assert review_pipeline.select_review_issues([issue]) == []
+
+
+def test_all_caps_warning_article_is_false_positive():
+    issue = {
+        "source": "ai",
+        "rule": "AI-GRAMMAR-001",
+        "category": "Grammar",
+        "severity": "general",
+        "original_text": "HOME HEALTHCARE ENVIRONMENT",
+        "context": "used in a HOME HEALTHCARE ENVIRONMENT",
+        "suggestion": "Add the article: the HOME HEALTHCARE ENVIRONMENT",
+        "description": "missing article before the environment name",
+        "audit_basis": "grammar",
+        "confidence": 84,
+    }
+    assert rulebook_false_positive_reason(issue) == "all_caps_warning_banner_article"
+
+
+def test_sentence_case_article_issue_is_kept():
+    issue = {
+        "source": "ai",
+        "rule": "AI-GRAMMAR-001",
+        "category": "Grammar",
+        "severity": "general",
+        "original_text": "Provides stable support",
+        "context": "Provides stable support for the flow cell.",
+        "suggestion": "Add article: Provides a stable support",
+        "description": "missing article",
+        "audit_basis": "grammar",
+        "confidence": 84,
+    }
+    assert rulebook_false_positive_reason(issue) is None
+
+
+
+def test_stripping_the_from_company_support_phrase_is_protected():
+    from app.review_engine.validation import ai_suggestion_changes_protected_meaning
+    assert ai_suggestion_changes_protected_meaning(
+        "If an alarm occurs, contact the technical support.",
+        "If an alarm occurs, contact technical support.",
+    ) is True

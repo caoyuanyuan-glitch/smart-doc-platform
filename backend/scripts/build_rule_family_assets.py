@@ -178,6 +178,7 @@ LEGACY_MATCH = {
         "exact_rules": [
             "CYY-CN-NAV-001", "STRUCT-TERM-001",
             "DET-TERM-BASELINE-001", "DET-TERM-CASE-001", "DET-TERM-CANON-001",
+            "DET-CONSIST-ORDER-001", "DET-CONSIST-RANGE-001",
             "TERM-INCONSIST", "TERM-PAIR", "TERM-CONSISTENCY-001", "TERM-FORBIDDEN",
         ],
         "category_keywords": ["术语一致性"],

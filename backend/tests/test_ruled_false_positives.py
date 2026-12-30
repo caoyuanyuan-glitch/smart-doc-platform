@@ -12,10 +12,16 @@ from app.review_engine.ruled_false_positives import (
     is_ruled_icon_artifact,
     is_ruled_learned_patch_overfit,
     is_ruled_politeness,
+    is_ruled_punctuation_only_artifact,
     is_ruled_spacing_style,
     is_ruled_ui_identifier_space,
     is_ruled_unit_zh_connect,
     is_ruled_warning_template,
+    is_ruled_sd_cv_statistic,
+    is_ruled_electrical_spec_string,
+    is_ruled_symbol_table_definition,
+    is_ruled_uncertain_spellcheck,
+    is_ruled_external_corpus_reference,
 )
 from app.api.review import _detect_page_number_sequence_issues
 
@@ -766,6 +772,187 @@ class RuledFalsePositiveTestCase(unittest.TestCase):
         for issue in kept:
             self.assertFalse(should_drop_ruled_fp(issue),
                              f"不应丢弃: {issue['original_text']} / {issue.get('description')}")
+
+    def test_space_before_punctuation_kept(self):
+        """标点前空格是真问题，不能整类当排版风格丢掉。"""
+        samples = [
+            {
+                "source": "ai",
+                "original_text": "Minimize , Exit , Log , and About .",
+                "description": "逗号和句号前有多余空格",
+                "suggestion": "改为 Minimize, Exit, Log, and About.",
+            },
+            {
+                "source": "ai",
+                "original_text": "Tap Clean .",
+                "description": "句号前不应有空格",
+                "suggestion": "改为 Tap Clean.",
+            },
+            {
+                "source": "ai",
+                "original_text": "POS26 )",
+                "description": "右括号前有多余空格",
+                "suggestion": "改为 POS26)",
+            },
+            {
+                "source": "ai",
+                "original_text": "Sample Amount ; otherwise",
+                "description": "分号前不应有空格",
+                "suggestion": "改为 Sample Amount; otherwise",
+            },
+        ]
+        for issue in samples:
+            self.assertFalse(is_ruled_spacing_style(issue), issue["original_text"])
+            self.assertFalse(should_drop_ruled_fp(issue), issue["original_text"])
+
+    def test_isolated_comma_punctuation_artifact_still_dropped(self):
+        """原文只剩一个逗号仍是文本层切片伪影。"""
+        issue = {
+            "source": "rule",
+            "rule": "PUNCT-002",
+            "original_text": ",",
+            "description": "逗号前不应有空格。",
+            "suggestion": "建议删除逗号前空格",
+        }
+        self.assertTrue(is_ruled_punctuation_only_artifact(issue))
+
+
+
+    def test_sd_cv_statistic_necessity_not_reported(self):
+        """C1：CV=SD/mean 接近属统计必然，不报数据混淆。"""
+        issue = {
+            "source": "ai",
+            "original_text": "SD 1.2, CV 1.2%",
+            "description": "标准差与变异系数数值接近，疑似数据混淆",
+            "suggestion": "核对 SD 与 CV 是否写反",
+        }
+        self.assertTrue(is_ruled_sd_cv_statistic(issue))
+        self.assertTrue(should_drop_ruled_fp(issue))
+
+    def test_sd_cv_real_mixup_still_reported(self):
+        """C1 反例：确有两个指标互换的实质问题时保留。"""
+        issue = {
+            "source": "ai",
+            "original_text": "mean 12.5, SD 0.3",
+            "description": "DS 与 SD 两列标题写反导致数据错位",
+            "suggestion": "交换两列表头",
+        }
+        self.assertFalse(is_ruled_sd_cv_statistic(issue))
+
+    def test_electrical_spec_string_not_reported(self):
+        """C2：250VAC10A / 250VAC, 10A fuse 整体专有名，不按缺空格定级。"""
+        for original in ("Power cord 250VAC10A fuse", "250VAC, 10A fuse"):
+            issue = {
+                "source": "ai",
+                "original_text": original,
+                "description": "电气规格数字与单位之间缺空格",
+                "suggestion": "改为 250 VAC 10 A",
+            }
+            self.assertTrue(is_ruled_electrical_spec_string(issue), original)
+            self.assertTrue(should_drop_ruled_fp(issue), original)
+
+    def test_real_missing_space_unit_still_reported(self):
+        """C2 反例：普通数字单位缺空格仍保留。"""
+        issue = {
+            "source": "ai",
+            "original_text": "incubate at 37℃ for 5min",
+            "description": "数字与单位之间缺空格",
+            "suggestion": "改为 37 ℃ for 5 min",
+        }
+        self.assertFalse(is_ruled_electrical_spec_string(issue))
+
+    def test_symbol_table_definition_not_reported(self):
+        """C3：符号表「符号名+标准释义」复现不算冗余。"""
+        issue = {
+            "source": "ai",
+            "original_text": "General warning sign Signifies a general warning",
+            "description": "符号表中的 sign 与 Signifies 语义重复冗余",
+            "suggestion": "删除重复的 sign",
+        }
+        self.assertTrue(is_ruled_symbol_table_definition(issue))
+        self.assertTrue(should_drop_ruled_fp(issue))
+
+    def test_symbol_table_hazard_definition_not_reported(self):
+        """C3：hazard 在标准释义中复现，不报冗余。"""
+        issue = {
+            "source": "ai",
+            "original_text": "Warning: biological hazard Warns of a hazard from a biological hazard",
+            "description": "图例表中 hazard 重复出现，属语义冗余",
+            "suggestion": "精简释义",
+        }
+        self.assertTrue(is_ruled_symbol_table_definition(issue))
+
+    def test_valid_professional_words_not_flagged(self):
+        """C5：digestive/openssl/precisely/Don't 是合法词，拼写命中不等于错拼。"""
+        for word in ("digestive", "openssl", "precisely", "Don't"):
+            issue = {
+                "source": "rule",
+                "rule": "SPELL",
+                "original_text": word,
+                "description": f"疑似错误词：{word}",
+                "suggestion": "建议修改词",
+            }
+            self.assertTrue(is_ruled_uncertain_spellcheck(issue), word)
+            self.assertTrue(should_drop_ruled_fp(issue), word)
+
+    def test_real_spelling_error_still_reported(self):
+        """C5 反例：真实拼写错误（Disgestive）仍保留。"""
+        issue = {
+            "source": "rule",
+            "rule": "SPELL",
+            "original_text": "Disgestive",
+            "description": "疑似错误词：Disgestive；建议修改词：Digestive",
+            "suggestion": "Digestive",
+        }
+        self.assertFalse(is_ruled_uncertain_spellcheck(issue))
+
+    def test_external_corpus_reference_not_reported(self):
+        """C6：拿其他型号/中文版本/批注当基准的对照条目不作为本册缺陷。"""
+        samples = [
+            "与中文版本相比，此处温度范围不一致",
+            "其他型号此处为 4 ℃，本册为 2 ℃",
+            "历史批注中已标注该处缺少 the",
+        ]
+        for desc in samples:
+            issue = {
+                "source": "ai",
+                "original_text": "Operate at 2 ℃ to 8 ℃",
+                "description": desc,
+                "suggestion": "改为 4 ℃",
+            }
+            self.assertTrue(is_ruled_external_corpus_reference(issue), desc)
+            self.assertTrue(should_drop_ruled_fp(issue), desc)
+
+    def test_rule_basis_knowledge_word_not_misclassified(self):
+        """C6 反例：规则来源 audit_basis 写「知识库术语库」不是跨语料对照。"""
+        issue = {
+            "source": "rule",
+            "rule": "XLS-TERM-001",
+            "original_text": "foo",
+            "description": "译文与术语库标准译法不一致",
+            "audit_basis": "知识库术语库",
+        }
+        self.assertFalse(is_ruled_external_corpus_reference(issue))
+
+    def test_intra_document_conflict_still_reported(self):
+        """C6 反例：本册内部两个值互相矛盾仍要报。"""
+        issue = {
+            "source": "ai",
+            "original_text": "Sample volume 50 μL",
+            "description": "本节写 50 μL，其他章节写 200 μL，本册内部前后矛盾",
+            "suggestion": "统一为 50 μL",
+        }
+        self.assertFalse(is_ruled_external_corpus_reference(issue))
+
+    def test_real_redundant_body_sentence_still_reported(self):
+        """C3 反例：正文同义反复不是符号表释义，保留。"""
+        issue = {
+            "source": "ai",
+            "original_text": "The warning warns users about a warning.",
+            "description": "正文表达重复冗余",
+            "suggestion": "改写为 The warning alerts users.",
+        }
+        self.assertFalse(is_ruled_symbol_table_definition(issue))
 
 
 if __name__ == "__main__":

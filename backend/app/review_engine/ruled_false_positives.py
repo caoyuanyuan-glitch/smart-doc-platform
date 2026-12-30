@@ -449,6 +449,8 @@ def is_ruled_spacing_style(issue: Any) -> bool:
     suggestion = _val(issue, "suggestion")
     if _NUM_UNIT_TIGHT.search(original) or _PAREN_SPACE_TIGHT.search(original):
         return False  # 数字与单位空格、括号前空格：人工要求上报
+    if re.search(r"[A-Za-z0-9\u4e00-\u9fff][ \t]+[,.;:)]", original):
+        return False  # 标点前空格是真问题，不能整类当排版风格丢掉
     if (
         _UNIT_IN_TEXT.search(original) or _UNIT_IN_TEXT.search(suggestion)
     ) and _CJK_NUM_UNIT_EDGE.search(original):
@@ -818,7 +820,9 @@ def is_ruled_trademark_symbol_requirement(issue: Any) -> bool:
 # 其余"疑似错误词"候选（Async、IController 等）是真问题，必须保留。
 _KNOWN_VALID_TERMS = re.compile(
     r"(?:vortexed|unphosphorylated|tetrahydrate|NaClO|disodium|"
-    r"Tris.?hydroxymethyl|aminomethane|Sequenase)",
+    r"Tris.?hydroxymethyl|aminomethane|Sequenase|"
+    # C5 2026-12-21 实测裁定：拼写器命中 ≠ 错拼。
+    r"digestive|openssl|precisely|don['’]t)",
     re.IGNORECASE,
 )
 
@@ -835,10 +839,12 @@ def is_ruled_uncertain_spellcheck(issue: Any) -> bool:
     )
     uncertain = "是否确定：疑似" in blob or (
         "疑似错误词" in blob and "建议修改词" in blob
-    )
+    ) or "拼写" in _val(issue, "rule") or "spell" in _val(issue, "rule").lower()
     if not uncertain:
         return False
-    return bool(_KNOWN_VALID_TERMS.search(original) or _KNOWN_VALID_TERMS.search(blob))
+    # 只认原文片段里的词；suggestion 里是正确替换词，不能在 suggestion 上匹配
+    # 白名单，否则真实错拼（Disgestive→Digestive）会被正确词误豁免。
+    return bool(_KNOWN_VALID_TERMS.search(original))
 
 
 def is_ruled_watermark_text(issue: Any) -> bool:
@@ -943,6 +949,128 @@ def is_ruled_unit_word_style(issue: Any) -> bool:
     )
 
 
+# ── 9. 统计必然 / 电气规格 / 符号表释义（2026-12-21 基线 C1/C2/C3） ──
+# 用户逐条裁定不算误报的三类：
+#   C1 SD≈CV：CV=SD/mean×100%，mean≈100 时 CV%≈SD，是统计必然，不是"数据混淆"；
+#   C2 电气规格型号串：250VAC10A / 250VAC, 10A fuse 是整体专有名，不按缺空格定级；
+#   C3 符号表释义复现：General warning sign Signifies a general warning 的
+#      sign/signifies、hazard 属符号表固定措辞，不按"语义冗余"上报。
+_SPEC_TOKEN_RE = re.compile(r"\b(?:SD|CV|C\.V\.)\b", re.IGNORECASE)
+_SPEC_CONFUSE_HINT = re.compile(
+    r"混淆|混用|误用|混为|重复|冗余|不一致|confus|mix(?:ed|up)|misus",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_sd_cv_statistic(issue: Any) -> bool:
+    """C1：CV=SD/mean×100% 的统计必然，不报数据混淆。"""
+    original = _val(issue, "original_text").strip()
+    if not original or not _SPEC_TOKEN_RE.search(original):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    return bool(_SPEC_CONFUSE_HINT.search(blob))
+
+
+# 电气规格：电压/电流/功率单位与保险丝、电源、插座等词连写或逗号并列，属专有名。
+_ELEC_SPEC_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:kV|mV|VAC|VDC|V|mA|A|kVA|VA|kW|W|Hz)",
+    re.IGNORECASE,
+)
+_ELEC_CONTEXT_HINT = re.compile(
+    r"fuse|power\s*cord|power\s*supply|socket|plug|rated"
+    r"|保险丝|电源|插头|插座|额定",
+    re.IGNORECASE,
+)
+_SPACE_DEFECT_HINT = re.compile(
+    r"空格|间距|连写|粘连|space|spacing",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_electrical_spec_string(issue: Any) -> bool:
+    """C2：250VAC10A / 250VAC, 10A fuse 整体专有名，不按缺空格定级。"""
+    original = _val(issue, "original_text").strip()
+    if not original:
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not (_SPACE_DEFECT_HINT.search(blob) or _ELEC_CONTEXT_HINT.search(blob)):
+        return False
+    return len(_ELEC_SPEC_TOKEN.findall(original)) >= 2
+
+
+# 符号表标准释义：载体词 + 规范释义词（signifies/warns/indicates/represents…）。
+_SYMBOL_DESC_VERB = re.compile(
+    r"\b(?:signifies|warns|indicates|represents|denotes|means|alerts)\b"
+    r"|释义|表示|指示",
+    re.IGNORECASE,
+)
+# 符号表标准释义的动词首字母大写（Signifies / Warns …），正文句子多为小写，
+# 用它把「符号名 + 释义动词」的表格行与正文同义反复区分开。
+_SYMBOL_DESC_VERB_CAP = re.compile(
+    r"\b(?:Signifies|Warns|Indicates|Represents|Denotes|Means|Alerts)\b"
+)
+_SYMBOL_REDUNC_HINT = re.compile(
+    r"重复|冗余|同义反复|语义重复|赘余|redundan|duplicat|repetition|tautolog",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_symbol_table_definition(issue: Any) -> bool:
+    """C3：符号表 / 图例表的「符号名 + 标准释义」措辞，不报冗余。"""
+    original = _val(issue, "original_text").strip()
+    if not original or not _SYMBOL_DESC_VERB.search(original):
+        return False
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "rule")
+    )
+    if not _SYMBOL_REDUNC_HINT.search(blob):
+        return False
+    if re.search(r"符号表|图例|legend|symbol", blob, re.IGNORECASE):
+        return True
+    return bool(_SYMBOL_DESC_VERB_CAP.search(original))
+
+
+# C6 跨语料对照隔离：不得拿其他料号/其他型号/知识库规格当作本册基准。
+# 只认"对照来源词"，且不认本册原文中本来就存在的描述，避免把正常的
+# 本册内前后不一致误伤掉。
+_EXTERNAL_CORPUS_TERMS = (
+    "中文版", "中文册", "中文说明书", "知识库", "历史批注", "人工批注",
+    "锚点原文", "历史报告", "其他料号", "另一料号", "其他型号", "另一型号",
+    "其他市场", "另一市场", "其他版本", "另一版本", "其他文件",
+    "其他文档", "相近文档", "同系列文档", "另一产品", "其他产品",
+)
+_EXTERNAL_CORPUS_EN = re.compile(
+    r"\b(?:other\s+(?:model|version|market|document|product)"
+    r"|another\s+(?:model|version|market|document|product)"
+    r"|compared\s+with\s+the\s+chinese\s+version"
+    r"|chinese\s+version|knowledge\s*base|other\s+part\s+number)\b",
+    re.IGNORECASE,
+)
+
+
+def is_ruled_external_corpus_reference(issue: Any) -> bool:
+    """C6：AI 依据/建议引用非本册语料时降级，不作为本册缺陷定级。
+
+    只作用于 AI 输出；规则来源的 audit_basis 常写「知识库术语库」等合法
+    依据，不能按字面误伤。本册原文里本就出现的词不算外部引用。
+    """
+    if _val(issue, "source").strip().lower() != "ai":
+        return False
+    original = _val(issue, "original_text")
+    blob = " ".join(
+        _val(issue, key) for key in ("description", "suggestion", "audit_basis")
+    )
+    if not blob:
+        return False
+    if _EXTERNAL_CORPUS_EN.search(blob):
+        return True
+    return any(term in blob and term not in original for term in _EXTERNAL_CORPUS_TERMS)
+
+
 # ── 总入口 ─────────────────────────────────────────────────────────
 # 第 11 节：001423 专用新增规则（REVIEW_RULED_FP_STRICT 控制，默认开启）。
 # 这批规则只针对 PDF 抽取伪影/体例争议，实测可能误伤 goldset 的单位空格、
@@ -986,6 +1114,11 @@ def should_drop_ruled_fp(issue: Any, content: str = "") -> bool:
         or is_ruled_vague_term_claim(issue)
         or is_ruled_positive_verdict(issue)
         or is_ruled_ai_glued_word(issue, content)
+        or is_ruled_sd_cv_statistic(issue)
+        or is_ruled_electrical_spec_string(issue)
+        or is_ruled_symbol_table_definition(issue)
+        or is_ruled_uncertain_spellcheck(issue)
+        or is_ruled_external_corpus_reference(issue)
     )
     if base:
         return True
